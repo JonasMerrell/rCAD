@@ -83,10 +83,24 @@ packages; the release workflow (`.github/workflows/release.yml`) installs these 
 
 Then:
 
-    cargo build --release        # the first build compiles OpenCascade (about 20 minutes)
+    cargo build --release
     ./target/release/rcad [part.json]
 
-OpenCascade is built once into `target/OCCT` and reused by later builds. The web-page viewer is a
+OpenCascade (7.8.1) is the slow part of a first build. The build gets it, in this order:
+
+1. `RCAD_OCCT_DIR`, if you set it: an OCCT 7.8 install of your own, e.g. a conda env's prefix after
+   `conda install -c conda-forge occt=7.8` (a shared-library install needs its `lib` folder on the
+   loader's path when rcad runs).
+2. A copy in your user cache (`~/Library/Caches/rcad` on macOS, `~/.cache/rcad` on Linux,
+   `%LOCALAPPDATA%\rcad` on Windows, or `RCAD_OCCT_CACHE`), shared by every clone and worktree and
+   kept through `cargo clean`.
+3. A prebuilt copy for Windows x86-64, Linux x86-64 or macOS arm64, downloaded from this project's
+   `occt-7.8.1` release and checked against the SHA-256 pinned in
+   `crates/opencascade-sys/build.rs` (about a minute; `RCAD_OCCT_DOWNLOAD=0` turns it off).
+4. Otherwise it compiles OpenCascade from source (20 to 40 minutes), once per computer: the result goes
+   into the user cache.
+
+The web-page viewer is a
 separate program, so `rcad` itself doesn't need WebKitGTK:
 
     cargo build --release -p rcad-web     # Linux; needs libwebkit2gtk-4.1-dev (Fedora: webkit2gtk4.1-devel)
