@@ -27,13 +27,19 @@ pub const FOLDER_LIMIT: u64 = 2 << 30;
 /// Most sent from one computer after one save or open (the rest goes next time).
 pub const MAX_PUSH: u64 = 512 << 20;
 
+// The CAM caches' folders (`cam_build_cache`, `cam_sim_saves`, `cam_sim_cache`): every build passes
+// them on, a build without CAM too.
+pub const CAM_BUILD: &str = "cam-build";
+pub const CAM_OPS: &str = "cam-ops";
+pub const CAM_SIM: &str = "cam-sim";
+
 /// The kinds of entry: (subfolder, "" for the folder itself; extension after `<hex16>.`; first bytes
 /// unpacked, the key follows).
 const KINDS: [(&str, &str, &[&[u8; 8]]); 4] = [
     ("", crate::build_cache::EXT, &[crate::build_cache::MAGIC]),
-    (crate::cam_build_cache::SUB, "build.gz", &[b"RCADBLD1"]),
-    (crate::cam_sim_saves::SUB, "state.gz", &[b"RCADOPS1", b"RCADMVS1"]),
-    (crate::cam_sim_cache::SUB, "sim.gz", &[b"RCADSIM1"]),
+    (CAM_BUILD, "build.gz", &[b"RCADBLD1"]),
+    (CAM_OPS, "state.gz", &[b"RCADOPS1", b"RCADMVS1"]),
+    (CAM_SIM, "sim.gz", &[b"RCADSIM1"]),
 ];
 
 fn hex16(s: &str) -> Option<u64> {

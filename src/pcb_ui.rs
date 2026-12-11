@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Pos2, RichText, Sense, Stroke, Ui};
 
 use crate::app::{App, ToastKind};
-use crate::cam_ui::{row, section};
+use crate::theme::{row, section};
 use crate::pcb::{self, Hole, Issue, Label, LabelKind, Layer, Netlist, Pcb, Track, Via, WPad, Wire, Zone};
 use crate::pcb_export::{self, BoardView, Draw, Prim};
 use crate::pcb_lib::{self, GRID, P};

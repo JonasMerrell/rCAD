@@ -158,15 +158,18 @@ fn materials() -> Vec<&'static str> {
     crate::doc::MATERIALS.iter().map(|m| m.0).collect()
 }
 
+#[cfg(feature = "fea")]
 fn fea_materials() -> Vec<&'static str> {
     std::iter::once("").chain(crate::fea::MATERIALS.iter().map(|m| m.0)).collect()
 }
 
+#[cfg(feature = "cam")]
 fn cam_keys<T: Copy>(all: &[T], key: fn(T) -> &'static str) -> Vec<&'static str> {
     all.iter().map(|k| key(*k)).collect()
 }
 
 /// A property for each serialized field of a CAM struct that the tool overlays onto it.
+#[cfg(feature = "cam")]
 fn serde_fields<T: serde::Serialize>(v: &T, skip: &[&str], what: &str) -> Map<String, Value> {
     let mut out = Map::new();
     let Ok(Value::Object(m)) = serde_json::to_value(v) else { return out };
@@ -217,6 +220,7 @@ fn common(prop: &str) -> Option<Value> {
         "height" => height(600),
         "render" => t("boolean", "also return a PNG"),
         "rollback" => t("boolean", "undo the whole call when it leaves a feature failing (default false: the failing feature stays, and the result has ok:false and new_errors)"),
+        #[cfg(feature = "cam")]
         "post" => en(&cam_keys(&crate::cam::POSTS, |p| p.0), "G-code dialect"),
         "delete" => t("boolean", "delete it instead"),
         "hidden" => t("boolean", "hide it"),
@@ -480,7 +484,9 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
             }}),
             "items to add",
         ),
+        #[cfg(feature = "cam")]
         ("create_cam" | "edit_cam", "orient") => en(&crate::cam::ORIENTS, "the part side that faces the spindle"),
+        #[cfg(feature = "cam")]
         ("create_cam" | "edit_cam", "origin") => en(&cam_keys(&crate::cam::Origin::ALL, crate::cam::Origin::key), "work zero"),
         ("create_cam" | "edit_cam", "tilt") => xy("3+2 tilt [about X, about Y], degrees"),
         ("create_cam" | "edit_cam", "axis") => xyz("part direction to point at the spindle (instead of orient and tilt)"),
@@ -489,6 +495,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
             &[],
             "stock margins or size, and material",
         ),
+        #[cfg(feature = "cam")]
         ("create_cam" | "edit_cam" | "plan_part_job", "machine") => json!({"oneOf": [
             en(&crate::cam::MACHINES.iter().map(|m| m.0).collect::<Vec<_>>(), "a machine preset"),
             obj(json!({"name": t("string", "name"), "travel": xyz("travel x, y, z, mm"), "max_feed": t("number", "mm/min: no cutting move faster"), "link_feed": t("number", "mm/min for G1 moves that cut nothing (links through cleared ground, stay-down links, moves in air), found by simulating the setup; plunges, ramps and the last mm before a cut keep their feeds (0: max_feed)"), "rapid_z": t("number", "mm/min of G0 along Z, for the time estimates (rapid_rate is X/Y)"), "tool_changer": t("boolean", "automatic tool changer"), "spin_up": json!({"type": "number", "minimum": 0, "description": "seconds to wait after M3 (default 5)"}), "model": t("string", "machine model from cam_machine (empty: none)"), "spindle_power": t("number", "spindle's rated electrical input power, W (0: not known, 1500 assumed)"), "spindle_efficiency": t("number", "share of the input power at the shaft (default 0.78)"), "spindle_rated_rpm": t("number", "speed the rated power is at; below it the torque is constant (0: 24000)"), "max_cut_force": t("number", "most sideways force the machine takes at the tool, N (0: 700 assumed)"), "chip_clearing": t("string", "flood-low (default), flood, air or none"), "holder_stiffness": t("number", "holder and spindle stiffness at the tool, N/mm (20000 assumed)"), "tool_damping": t("number", "damping ratio of the tool's mode (0.03)"), "chatter_scale": t("number", "chatter margin scale (0: the built-in 0.078); import_cutlog sets it"), "spindle_rated_slip": t("number", "spindle speed droop at rated load (0.04)"), "spindle_never_exceed": t("number", "share of the spindle's power (power x efficiency: best its measured stall) no cut may exceed: a problem past it (default 1)"), "spindle_caution": t("number", "share past which a cut is a caution (default 0.85 x never_exceed)"), "spindle_low_rpm": t("number", "speed at which the pull-out torque has fallen to spindle_low_torque (0: constant torque under the rated speed)"), "spindle_low_torque": t("number", "share of the rated torque the spindle still has at spindle_low_rpm"), "spindle_above_rated": t("number", "over spindle_rated_rpm the power falls as (rated / rpm) to this power (0: constant; a VFD at its voltage ceiling: 1 in theory, the DMC2 0.76)"), "max_chamfer_cut": t("number", "widest chamfer (mm, as an op's chamfer width) a chamfer mill, V-bit or spot drill may take in one pass in chamfer and deburr ops; the simulation reports a pass over it as a chamfer_overload problem (default 0.75, 0: no check)")}), &[], "a machine")
@@ -571,6 +578,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         ("import_cutlog", "path") => t("string", "the <program>.cutlog.json rcnc wrote beside the program"),
         ("import_cutlog", "apply") => t("boolean", "write the suggested spindle efficiency and chatter scale into the setup's machine"),
         ("import_tool_library", "material") => t("string", "every imported tool is this material, whatever the file says (carbide, hss, cobalt)"),
+        #[cfg(feature = "cam")]
         ("cam_tool_library" | "cam_tool", "kind") => en(&cam_keys(&crate::cam::ToolKind::ALL, crate::cam::ToolKind::key), "tool kind"),
         ("cam_tool_library", "search") => t("string", "search words, e.g. '6 flat'"),
         ("cam_tool", "preset") => t("string", "library search, e.g. 'Ø6 flat end mill'"),
@@ -579,6 +587,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
             json!({"oneOf": [t("string", "a holder preset name"), json!({"type": "array", "items": xy("[diameter, height]"), "description": "outline from the holder's bottom up"})], "description": "tool holder"})
         }
         ("cam_tool", "material") => en(&["carbide", "hss", "cobalt"], "tool material"),
+        #[cfg(feature = "cam")]
         ("cam_op", "kind") => en(&cam_keys(&crate::cam::OpKind::ALL, crate::cam::OpKind::key), "operation kind (to add one)"),
         ("cam_op", "id") => t("integer", "edit (or delete) this operation"),
         ("cam_op", "tool") => t("integer", "tool id or tool number"),
@@ -673,6 +682,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
             "find_size": json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "rcnc Find stock: [x, y] size to check instead of the stock box's (ends machined to length in an earlier setup; on either stock probe)"})
         }}),
         ("cam_soft_jaws", "one_piece") => t("boolean", "printed only: one block between the vise jaws, squeezed round the part, instead of two jaws"),
+        #[cfg(feature = "cam")]
         ("cam_soft_jaws", "mount") => {
             let presets: Vec<&str> = crate::cam::JAW_MOUNTS.iter().map(|m| m.1).collect();
             let fields = serde_fields(&crate::cam::JawMount::default(), &[], "mount field");
@@ -743,11 +753,13 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         ("compare_gcode", "b") => t("string", "the second G-code file (e.g. the re-post)"),
         ("compare_gcode", "tolerance") => json!({"type": "number", "exclusiveMinimum": 0, "description": "mm a cutting path may stray and still count as the same (default 0.01)"}),
         ("compare_gcode", "all") => t("boolean", "also list the identical operations"),
+        #[cfg(feature = "fea")]
         ("create_simulation" | "edit_simulation", "material") => en(&fea_materials(), "material for every part (\"\" = each part's own)"),
         ("create_simulation" | "edit_simulation", "mesh_size") => json!({"type": ["number", "null"], "exclusiveMinimum": 0, "description": "element size, mm (null = auto)"}),
         ("create_simulation" | "edit_simulation", "mode") => en(&["simple", "advanced"], "simple: supports and loads; advanced: crackh3d's BCs and solver (static)"),
         ("create_simulation" | "edit_simulation", "solver") => en(&["iterative", "direct"], "advanced: CG+AMG (default) or sparse Cholesky"),
         ("create_simulation" | "edit_simulation", "gravity") => json!({"oneOf": [xyz("acceleration in g"), json!({"type": "null"})], "description": "advanced: acceleration of the whole part in g (null = none)"}),
+        #[cfg(feature = "fea")]
         ("create_simulation" | "edit_simulation", "bcs") => arr(
             json!({"type": "object", "properties": {
                 "type": en(&crate::fea_adv::BcType::KINDS, "what the BC does"),
@@ -873,9 +885,13 @@ pub(super) fn complete(tools: &mut [Value]) {
         let mut props = schema["properties"].as_object().cloned().unwrap_or_default();
         // fields the CAM tools copy onto their serde structs
         let extra = match name.as_str() {
+            #[cfg(feature = "cam")]
             "create_cam" | "edit_cam" => serde_fields(&crate::cam::Cam::default(), &["tools", "ops", "next_id", "soft_jaws", "jaws_of"], "setup field"),
+            #[cfg(feature = "cam")]
             "cam_tool" => serde_fields(&crate::cam::Tool::default(), &["id", "kind", "holder_name"], "tool field"),
+            #[cfg(feature = "cam")]
             "cam_op" => serde_fields(&crate::cam::Operation::default(), &["id", "kind", "tool", "edge_picks"], "operation field"),
+            #[cfg(feature = "cam")]
             "cam_soft_jaws" => serde_fields(&crate::cam::SoftJaws::default(), &[], "soft jaw field"),
             _ => Map::new(),
         };
@@ -1138,6 +1154,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "cam", feature = "fea"))]
     fn unknown_keys_and_enums() {
         let tools = crate::agent::tools();
         let schema = |n: &str| tools.as_array().unwrap().iter().find(|t| t["name"] == n).unwrap()["inputSchema"].clone();

@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use egui::{RichText, Ui};
 
 use crate::app::{App, ToastKind};
-use crate::cam_ui::row;
+use crate::theme::row;
 use crate::digikey::{self, Job, Product, Reply, Settings};
 use crate::pcb_ui::{self, Sel, Tool};
 use crate::theme;

@@ -798,7 +798,7 @@ impl Session {
                 v["bytes"] = json!(text.len());
                 v
             }
-            _ => return self.pcb_call(name, a),
+            _ => return self.after_fea_call(name, a),
         };
         Ok((v, None))
     }

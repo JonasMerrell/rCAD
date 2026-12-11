@@ -627,30 +627,12 @@ pub(crate) fn fit(app: &mut App) {
 
 // ---------------------------------------------------------------- sidebar
 
-pub(crate) fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(title.to_uppercase()).color(theme::muted()).size(11.0).strong());
-        ui.add_space(4.0);
-        add(ui);
-    });
-    let r = ui.max_rect();
-    let y = ui.cursor().top();
-    ui.painter().hline(r.x_range(), y, Stroke::new(1.0, theme::border()));
-}
+// (the sidebar's rows are `theme::row`, shared with the other tabs)
+pub(crate) use crate::theme::row;
 
 /// A field's width: `max`, or what is left of the row when the panel is narrower.
 fn fw(ui: &Ui, max: f32) -> f32 {
     (ui.available_width() - 28.0).clamp(40.0, max)
-}
-
-pub(crate) fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        // a narrow panel gives the label less room, not the field
-        let w = (ui.available_width() * 0.36).clamp(64.0, 96.0);
-        ui.add_sized([w, 18.0], egui::Label::new(RichText::new(label).color(theme::muted()).size(12.0)).truncate());
-        add(ui);
-    });
 }
 
 fn num(ui: &mut Ui, label: &str, v: &mut f64, unit: &str, range: std::ops::RangeInclusive<f64>, speed: f64) {
@@ -1637,15 +1619,7 @@ fn side_name(base: &str, cams: &[Cam]) -> String {
     (2..).map(|k| format!("{base} side {k}")).find(|n| !cams.iter().any(|c| &c.name == n)).unwrap_or_default()
 }
 
-/// Make sure a Part Studio's parts have been built.
-pub fn ensure_built(app: &mut App, studio: usize) {
-    if studio != app.cur_studio && !app.studio_results.contains_key(&studio) && studio < app.ws.studios.len() {
-        let d = app.ws.studios[studio].doc.clone();
-        let docs = app.studio_docs();
-        app.kernel.set_studios(docs);
-        app.kernel.rebuild(studio, &d);
-    }
-}
+pub use crate::app::ensure_built;
 
 pub(crate) fn kind_icon(k: OpKind) -> &'static str {
     match k {

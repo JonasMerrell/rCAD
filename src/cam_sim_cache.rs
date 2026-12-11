@@ -24,7 +24,7 @@ use crate::cam_stock::StockMap;
 /// Bump when the simulator's results change in a way the app version doesn't capture.
 const FORMAT: u32 = 2;
 /// The folder inside a build-cache folder.
-pub const SUB: &str = "cam-sim";
+pub const SUB: &str = crate::cache_sync::CAM_SIM;
 const EXT: &str = "sim.gz";
 const MAGIC: &[u8; 8] = b"RCADSIM1";
 /// Most one folder may hold before the least recently used entries go.
@@ -43,26 +43,7 @@ pub fn dirs_for(doc: Option<&Path>) -> Vec<PathBuf> {
     dirs(&crate::build_cache::dirs_for(doc))
 }
 
-/// FNV-1a, 64 bit: stable across runs, builds and platforms.
-pub struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Fnv {
-        Fnv(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl std::hash::Hasher for Fnv {
-    fn write(&mut self, buf: &[u8]) {
-        for b in buf {
-            self.0 ^= *b as u64;
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
+pub use crate::build_cache::FnvHasher as Fnv;
 
 /// The key of the run `Sim::new(cam, part, stock, paths, resolution)` (then `start_from(start)`, and the
 /// setup's machine) makes, with `extra` for anything else it depends on (a job's stations). None when
@@ -105,7 +86,7 @@ pub fn key(cam: &Cam, part: &Part, stock: (DVec3, DVec3), paths: &[Toolpath], st
         let path = crate::cam_machine::path_of(&cam.machine.model)?;
         h.write(&std::fs::read(path).ok()?);
     }
-    Some(h.0.max(1))
+    Some(h.finish().max(1))
 }
 
 fn file_name(key: u64) -> String {

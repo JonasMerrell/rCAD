@@ -27,7 +27,7 @@ pub fn dirs_for(doc: Option<&Path>) -> Vec<PathBuf> {
 /// The key of a flow study on these parts. `gpu`: the device class (their results differ in the last digits).
 pub fn key(flow: &Flow, input: &Input, gpu: bool) -> u64 {
     use std::hash::Hasher;
-    let mut h = crate::cam_sim_cache::Fnv::default();
+    let mut h = crate::build_cache::FnvHasher::default();
     h.write(format!("rcad cfd {FORMAT} {}\n", if gpu { "gpu" } else { "cpu" }).as_bytes());
     h.write(serde_json::to_string(flow).unwrap_or_default().as_bytes());
     h.write(&(input.tris.len() as u64).to_le_bytes());

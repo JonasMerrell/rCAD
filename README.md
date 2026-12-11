@@ -93,6 +93,28 @@ separate program, so `rcad` itself doesn't need WebKitGTK:
 
 `cargo test --release` runs the tests.
 
+### Build options
+
+The large optional areas are Cargo features, all on by default, so `cargo build --release` builds
+the full program. To build only the core (Part Studios, sketches, assemblies, drawings, STEP/IGES/STL
+import and export, the viewport, `rcad run`, `rcad mcp` and `rcad script`), leave them out:
+
+    cargo build --release --no-default-features
+
+and add back the ones you need with `--features`, e.g. `--no-default-features --features cam,fea`.
+
+| feature | what it adds |
+|---|---|
+| `cam` | Manufacture tabs: toolpaths, stock simulation, G-code posts, setup sheets, rCNC |
+| `fea` | Simulation tabs: FEA, flow (CFD) and topology optimization (crackh3d-fe, faer) |
+| `pcb` | PCB tabs: schematic, board, circuit simulation, KiCad libraries, DigiKey; turns on `cam` |
+| `gsim` | 3D printer G-code motion simulation (`simulate_gcode`) |
+| `photo` | Scan from photos (photogrammetry through COLMAP and OpenMVS) |
+| `claude` | The Claude chat panel and `rcad chat` |
+
+A build without a feature still opens and saves documents that use it: their tabs are kept as they
+are, just not shown, and a tool call for a left-out area fails with an error naming the feature.
+
 ## A tour of the workspaces
 
 ### Part Studio

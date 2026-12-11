@@ -913,9 +913,14 @@ fn editor_context(app: &App) -> String {
         Tab::Studio(i) => format!("Part Studio {i} \"{}\"", app.ws.studios.get(i).map(|s| s.name.as_str()).unwrap_or("")),
         Tab::Assembly(i) => format!("Assembly {i} \"{}\"", app.ws.assemblies.get(i).map(|s| s.name.as_str()).unwrap_or("")),
         Tab::Drawing(i) => format!("Drawing {i} \"{}\"", app.ws.drawings.get(i).map(|s| s.name.as_str()).unwrap_or("")),
+        #[cfg(feature = "cam")]
         Tab::Cam(i) => format!("Manufacture {i} \"{}\"", app.ws.cams.get(i).map(|s| s.name.as_str()).unwrap_or("")),
+        #[cfg(feature = "fea")]
         Tab::Sim(i) => format!("Simulation {i} \"{}\"", app.ws.sims.get(i).map(|s| s.name.as_str()).unwrap_or("")),
+        #[cfg(feature = "pcb")]
         Tab::Pcb(i) => format!("PCB {i} \"{}\"", app.ws.pcbs.get(i).map(|s| s.name.as_str()).unwrap_or("")),
+        #[cfg(not(all(feature = "cam", feature = "fea", feature = "pcb")))]
+        _ => String::new(),
     };
     let mut lines = vec![format!("Open tab: {tab}"), format!("Units: {}", app.doc.units.label())];
     match &app.path {

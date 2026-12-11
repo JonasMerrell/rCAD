@@ -27,7 +27,7 @@ use crate::cam_sim_cache::Fnv;
 /// Bump when the simulator's state or results change in a way the app version doesn't capture.
 const FORMAT: u32 = 2;
 /// The folder inside a build-cache folder.
-pub const SUB: &str = "cam-ops";
+pub const SUB: &str = crate::cache_sync::CAM_OPS;
 const EXT: &str = "state.gz";
 const MAGIC: &[u8; 8] = b"RCADOPS1";
 /// Moves worked out from a run (`keep_moves`).

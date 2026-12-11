@@ -637,6 +637,7 @@ impl App {
             back.restores_studio = Some((i, hist));
         }
         let n = s.ws.studios.len();
+        #[cfg(feature = "pcb")]
         let pcb_before = crate::pcb_ui::history_pcb(self);
         self.ws = s.ws;
         self.studio_undo.retain(|k, _| *k < n);
@@ -659,9 +660,16 @@ impl App {
         // hover, menus, interference results and the isolation name the old instances too
         crate::asm_ui::leave(self);
         self.isolation = None;
-        self.cam = Default::default();
-        self.fea = Default::default();
+        #[cfg(feature = "cam")]
+        {
+            self.cam = Default::default();
+        }
+        #[cfg(feature = "fea")]
+        {
+            self.fea = Default::default();
+        }
         // the PCB editor keeps its history and view while its tab is still there
+        #[cfg(feature = "pcb")]
         crate::pcb_ui::ws_replaced(self, pcb_before, false);
         self.renaming_tab = None;
         self.changed();
@@ -925,6 +933,7 @@ fn recover_prompt(app: &mut App, ctx: &egui::Context) {
             match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| Workspace::from_json(&s)) {
                 Ok(ws) => {
                     app.kernel.cache_dirs = crate::build_cache::dirs_for(orig.as_deref());
+                    #[cfg(feature = "cam")]
                     crate::cam_sim_saves::set_doc(orig.as_deref());
                     app.load_workspace(ws);
                     app.path = orig;
@@ -971,9 +980,11 @@ pub fn delete_effects(app: &App, t: Tab) -> Vec<String> {
                     out.push(format!("{}: {} removed", d.name, plural(n, "view", "views")));
                 }
             }
+            #[cfg(feature = "cam")]
             for c in ws.cams.iter().filter(|c| c.studio == i) {
                 out.push(format!("{}: loses its part selection", c.name));
             }
+            #[cfg(feature = "fea")]
             for s in ws.sims.iter().filter(|s| s.studio == i) {
                 out.push(format!("{}: loses its parts, supports and loads", s.name));
             }
@@ -1003,12 +1014,15 @@ pub fn delete_effects(app: &App, t: Tab) -> Vec<String> {
                 }
             }
         }
+        #[cfg(feature = "cam")]
         Tab::Cam(i) => {
             let name = &ws.cams[i].name;
             for c in ws.cams.iter().filter(|c| c.follows == *name) {
                 out.push(format!("{}: no longer continues from it", c.name));
             }
         }
+        #[cfg(not(feature = "cam"))]
+        Tab::Cam(_) => {}
         Tab::Drawing(_) | Tab::Sim(_) | Tab::Pcb(_) => {}
     }
     out
@@ -1034,9 +1048,14 @@ fn tab_name(app: &App, t: Tab) -> String {
         Tab::Studio(i) => ws.studios.get(i).map(|s| s.name.clone()),
         Tab::Assembly(i) => ws.assemblies.get(i).map(|s| s.name.clone()),
         Tab::Drawing(i) => ws.drawings.get(i).map(|s| s.name.clone()),
+        #[cfg(feature = "cam")]
         Tab::Cam(i) => ws.cams.get(i).map(|s| s.name.clone()),
+        #[cfg(feature = "fea")]
         Tab::Sim(i) => ws.sims.get(i).map(|s| s.name.clone()),
+        #[cfg(feature = "pcb")]
         Tab::Pcb(i) => ws.pcbs.get(i).map(|s| s.name.clone()),
+        #[cfg(not(all(feature = "cam", feature = "fea", feature = "pcb")))]
+        _ => None,
     }
     .unwrap_or_default()
 }

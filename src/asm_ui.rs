@@ -163,6 +163,7 @@ pub struct Motion {
 }
 
 /// The simulation results' mate traces for assembly `ai`, with their times.
+#[cfg(feature = "pcb")]
 fn motion_data(app: &App, ai: usize) -> Option<(&[f64], Vec<&crate::circuit_mech::MateTrace>)> {
     let out = app.pcb.sim.out.as_ref()?;
     let tr: Vec<_> = out.mates.iter().filter(|m| m.assembly == ai).collect();
@@ -170,6 +171,7 @@ fn motion_data(app: &App, ai: usize) -> Option<(&[f64], Vec<&crate::circuit_mech
 }
 
 /// Start playing the last simulation in assembly `ai` (from the start).
+#[cfg(feature = "pcb")]
 pub fn play_motion(app: &mut App, ai: usize) {
     let Some((x, _)) = motion_data(app, ai) else { return };
     let stop = *x.last().unwrap();
@@ -183,6 +185,7 @@ pub fn play_motion(app: &mut App, ai: usize) {
 }
 
 /// Advance the playback and move the parts to it.
+#[cfg(feature = "pcb")]
 fn motion_tick(app: &mut App, ctx: &egui::Context) {
     let Some(ai) = asm_index(app) else { return };
     if app.asm.motion.as_ref().map(|m| m.asm != ai).unwrap_or(true) {
@@ -223,6 +226,7 @@ fn motion_tick(app: &mut App, ctx: &egui::Context) {
     app.asm.scene_dirty = true;
 }
 
+#[cfg(feature = "pcb")]
 fn motion_ui(app: &mut App, ui: &mut Ui, ai: usize) {
     let Some((end, names)) = motion_data(app, ai).map(|(x, tr)| (*x.last().unwrap(), tr.iter().map(|m| m.name.clone()).collect::<Vec<_>>())) else { return };
     let movers: Vec<String> = app.pcb.sim.out.as_ref().map(|o| o.mech.iter().filter(|p| p.role.map(|r| r.drives()).unwrap_or(false)).map(|p| p.reference.clone()).collect()).unwrap_or_default();
@@ -1157,6 +1161,7 @@ pub fn fit(app: &mut App) {
 // ---------------------------------------------------------------- sidebar
 
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
+    #[cfg(feature = "pcb")]
     motion_tick(app, &ui.ctx().clone());
     crate::asm_anim_ui::tick(app, &ui.ctx().clone());
     if app.phone {
@@ -1385,6 +1390,7 @@ fn structure_page(app: &mut App, ui: &mut Ui) {
 /// Motions and animations, the PCB simulation's motion, the exploded view.
 fn motion_page(app: &mut App, ui: &mut Ui) {
     let Some(ai) = asm_index(app) else { return };
+    #[cfg(feature = "pcb")]
     if motion_data(app, ai).is_some() {
         fold_section(
             app,

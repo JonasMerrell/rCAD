@@ -18,21 +18,26 @@ use crate::regions::find_regions;
 use crate::sketch::{Constraint, Dim, Frame, Geom, Id, Sketch};
 use crate::worker::KernelClient;
 
+#[cfg(feature = "cam")]
 #[path = "agent_cam.rs"]
 pub(crate) mod cam;
 #[path = "agent_ws.rs"]
 mod ws;
+#[cfg(feature = "fea")]
 #[path = "agent_fea.rs"]
 mod fea;
+#[cfg(feature = "pcb")]
 #[path = "agent_pcb.rs"]
 mod pcb;
+#[cfg(feature = "pcb")]
 #[path = "agent_circuit.rs"]
 mod circuit;
 #[path = "agent_anim.rs"]
 mod anim;
+#[cfg(feature = "gsim")]
 #[path = "agent_gsim.rs"]
 mod gsim;
-#[cfg(test)]
+#[cfg(all(test, feature = "pcb"))]
 pub(crate) use pcb::connect as pcb_connect;
 #[path = "agent_query.rs"]
 pub(crate) mod query;
@@ -74,14 +79,18 @@ pub struct Session {
     /// Built setups (parts, toolpaths, the stock they start from), keyed by everything they depend on: the
     /// setups of their chain and what each machines. Every CAM query (info, simulation, render, export,
     /// sheet, the setups that follow) used to regenerate them all from scratch.
+    #[cfg(feature = "cam")]
     pub(crate) cam_cache: HashMap<usize, CamBuild>,
     /// Finished stock simulations of built setups and jobs, by their build keys and resolution: the pictures,
     /// simulate_cam and the export gate of the same toolpaths share one run instead of each simulating.
+    #[cfg(feature = "cam")]
     pub(crate) sim_cache: HashMap<(u64, usize), (crate::cam::Cam, crate::cam_paths::Part, Vec<crate::cam_paths::Toolpath>, crate::cam_sim::Sim)>,
     /// The last FEA solve, keyed by its study and the Part Studio it analyses: render_simulation after
     /// solve_simulation (one picture per field or mode) reuses it instead of meshing and solving again.
+    #[cfg(feature = "fea")]
     pub(crate) fea_cache: Option<(u64, crate::fea::Study, std::sync::Arc<crate::fea::Outcome>)>,
     /// The last flow study solved (by its cache key).
+    #[cfg(feature = "fea")]
     pub(crate) flow_cache: Option<(u64, std::sync::Arc<crate::cfd::study::FlowResult>)>,
     /// Build-cache keys (`build_cache`) of the Part Studios as they were opened or last saved: their built
     /// geometry is kept on disk, so the next session that opens the same document reads it back instead of
@@ -103,6 +112,7 @@ pub struct Session {
 
 /// One setup built: its key, the parts, the toolpaths, the stock the setups before it leave, and the stock
 /// boxes the chain's link sets on each setup it passes (`stock.carried`).
+#[cfg(feature = "cam")]
 #[derive(Clone)]
 pub(crate) struct CamBuild {
     pub key: u64,
@@ -133,9 +143,13 @@ impl Session {
             solved: HashMap::new(),
             cancel: None,
             crashed: false,
+            #[cfg(feature = "cam")]
             cam_cache: HashMap::new(),
+            #[cfg(feature = "cam")]
             sim_cache: HashMap::new(),
+            #[cfg(feature = "fea")]
             fea_cache: None,
+            #[cfg(feature = "fea")]
             flow_cache: None,
             saved_keys: Default::default(),
             defer: false,
@@ -178,7 +192,7 @@ impl Session {
         let env_text = format!("{units:?} {}", serde_json::to_string(&(&self.doc.variables, &self.doc.configs, &self.doc.active_config)).unwrap_or_default());
         let stamp = |sketch: &Sketch| {
             use std::hash::Hasher;
-            let mut h = crate::cam_sim_cache::Fnv::default();
+            let mut h = crate::build_cache::FnvHasher::default();
             h.write(env_text.as_bytes());
             h.write(serde_json::to_string(sketch).unwrap_or_default().as_bytes());
             h.finish()
@@ -431,6 +445,7 @@ impl Session {
                 self.doc.units = serde_json::from_value(json!(units)).map_err(|_| "units must be mm, cm, m, in or ft")?;
                 self.path = None;
                 self.saved_keys.clear();
+                #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(None);
                 self.rebuild()?;
                 json!({"ok": true})
@@ -452,6 +467,7 @@ impl Session {
                 self.cur = 0;
                 self.built.clear();
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));
+                #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
                 self.path = Some(path.clone());
                 self.saved_keys = self.studio_keys();
@@ -471,6 +487,7 @@ impl Session {
                 write_out(&path, self.ws.to_json())?;
                 if self.path.as_deref() != Some(path.as_str()) {
                     self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));
+                    #[cfg(feature = "cam")]
                     crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
                 }
                 self.path = Some(path.clone());
@@ -976,6 +993,7 @@ impl Session {
                 }
                 v
             }
+            #[cfg(feature = "photo")]
             "scan_photos" => {
                 use crate::photogrammetry as pg;
                 let photos = std::path::PathBuf::from(self.input_path(&str_arg(a, "photos")?));
@@ -1500,11 +1518,79 @@ fn check_args(name: &str, a: &Value) -> R<()> {
     let schemas = SCHEMAS.get_or_init(|| {
         tools().as_array().into_iter().flatten().map(|t| (t["name"].as_str().unwrap_or("").to_string(), t["inputSchema"].clone())).collect()
     });
+    if !schemas.contains_key(name) {
+        if let Some(f) = left_out_feature(name) {
+            return Err(format!("{name}: {}", crate::missing_feature(f)));
+        }
+    }
     let schema = schemas.get(name).ok_or_else(|| format!("unknown tool {name}{}", schema::did_you_mean(name, schemas.keys().map(|k| k.as_str()))))?;
     if !a.is_object() {
         return Err("arguments must be an object".into());
     }
     schema::validate(schema, a, "").map_err(|e| format!("{name}: {e}"))
+}
+
+/// The tools of each optional feature, to tell a call to one this build leaves out from a mistyped
+/// name (`tools_of_each_feature` checks the list against the tools).
+const FEATURE_TOOLS: &[(&str, &[&str])] = &[
+    (
+        "cam",
+        &[
+            "create_cam", "edit_cam", "import_tool_library", "cam_tool_library", "cam_tool", "cam_op", "cam_info", "simulate_cam", "render_cam", "cam_template", "cam_soft_jaws",
+            "cam_machine", "import_cutlog", "export_cam_simulation", "export_setup_sheet", "export_gcode", "plan_part_job", "compare_gcode", "verify_gcode",
+        ],
+    ),
+    ("fea", &["create_simulation", "edit_simulation", "solve_simulation", "export_simulation_web", "render_simulation"]),
+    (
+        "pcb",
+        &[
+            "create_pcb", "pcb_add_parts", "pcb_connect", "pcb_edit", "pcb_route", "pcb_info", "check_pcb", "render_pcb", "export_pcb", "kicad_search", "digikey_search",
+            "pcb_digikey", "pcb_library", "pcb_traces", "pcb_3d", "pcb_sim_setup", "simulate_pcb",
+        ],
+    ),
+    ("gsim", &["simulate_gcode"]),
+    ("photo", &["scan_photos"]),
+];
+
+/// The optional feature tool `name` belongs to, when this build leaves that feature out.
+fn left_out_feature(name: &str) -> Option<&'static str> {
+    let enabled = |f: &str| match f {
+        "cam" => cfg!(feature = "cam"),
+        "fea" => cfg!(feature = "fea"),
+        "pcb" => cfg!(feature = "pcb"),
+        "gsim" => cfg!(feature = "gsim"),
+        "photo" => cfg!(feature = "photo"),
+        _ => true,
+    };
+    FEATURE_TOOLS.iter().find(|(f, names)| !enabled(f) && names.contains(&name)).map(|(f, _)| *f)
+}
+
+impl Session {
+    // Tools the workspace tools don't handle go to CAM, then simulation, then PCB (the last arm of each
+    // hands on to the next), past the areas this build leaves out.
+    fn after_ws_call(&mut self, name: &str, a: &Value) -> R<(Value, Option<Vec<u8>>)> {
+        #[cfg(feature = "cam")]
+        return self.cam_call(name, a);
+        #[cfg(not(feature = "cam"))]
+        self.after_cam_call(name, a)
+    }
+
+    fn after_cam_call(&mut self, name: &str, a: &Value) -> R<(Value, Option<Vec<u8>>)> {
+        #[cfg(feature = "fea")]
+        return self.fea_call(name, a);
+        #[cfg(not(feature = "fea"))]
+        self.after_fea_call(name, a)
+    }
+
+    fn after_fea_call(&mut self, name: &str, a: &Value) -> R<(Value, Option<Vec<u8>>)> {
+        #[cfg(feature = "pcb")]
+        return self.pcb_call(name, a);
+        #[cfg(not(feature = "pcb"))]
+        {
+            let _ = a;
+            Err(format!("unknown tool {name}"))
+        }
+    }
 }
 
 /// Create the folder of an output file.
@@ -2296,12 +2382,19 @@ pub(crate) fn tools() -> Value {
     .as_array()
     .cloned()
     .map(|mut v| {
+        #[cfg(feature = "cam")]
         v.extend(cam::tools());
+        #[cfg(feature = "fea")]
         v.extend(fea::tools());
+        #[cfg(feature = "pcb")]
         v.extend(pcb::tools());
+        #[cfg(feature = "pcb")]
         v.extend(circuit::tools());
         v.extend(anim::tools());
+        #[cfg(feature = "gsim")]
         v.extend(gsim::tools());
+        #[cfg(not(feature = "photo"))]
+        v.retain(|t| t["name"] != "scan_photos");
         schema::complete(&mut v);
         Value::Array(v)
     })
@@ -2529,6 +2622,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
     eprintln!("rcad mcp: {} changed; handing over to it", exe.display());
     // the kernel worker is stopped (and reaped) with its session; the new program starts its own
     let had_session = s.take().is_some();
+    #[cfg(feature = "cam")]
     crate::cam_sim_saves::flush(std::time::Duration::from_secs(120));
     let err = restart::exec(exe, &file);
     // still here: carry on with this build
@@ -2686,4 +2780,22 @@ fn apply_stock(p: &mut crate::doc::PartProps, a: &Value) -> R<()> {
     }
     p.stock = (s != crate::stock_size::StockPref::default()).then_some(s);
     Ok(())
+}
+
+#[cfg(all(test, feature = "cam", feature = "fea", feature = "pcb", feature = "gsim", feature = "photo"))]
+mod feature_tools_tests {
+    use super::*;
+
+    #[test]
+    fn tools_of_each_feature() {
+        let names = |v: Vec<Value>| -> Vec<String> { v.iter().map(|t| t["name"].as_str().unwrap_or("").to_string()).collect() };
+        let listed = |f: &str| -> Vec<String> { FEATURE_TOOLS.iter().find(|x| x.0 == f).unwrap().1.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(names(cam::tools()), listed("cam"));
+        assert_eq!(names(fea::tools()), listed("fea"));
+        assert_eq!([names(pcb::tools()), names(circuit::tools())].concat(), listed("pcb"));
+        assert_eq!(names(gsim::tools()), listed("gsim"));
+        assert!(tools().as_array().unwrap().iter().any(|t| t["name"] == "scan_photos"));
+        // every build knows them all, so a call to one it leaves out says which feature it needs
+        assert!(FEATURE_TOOLS.iter().all(|(_, n)| n.iter().all(|t| left_out_feature(t).is_none())));
+    }
 }

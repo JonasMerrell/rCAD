@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 
 use crate::app::{App, ToastKind};
-use crate::cam_ui::{row, section};
+use crate::theme::{row, section};
 use crate::circuit::{self, Kind, Sig, SimOut, Source, si};
 use crate::circuit_plot::{self, COLORS};
 use crate::pcb::{self, Netlist, Pcb};

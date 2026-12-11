@@ -4,7 +4,7 @@
 use egui::{RichText, Ui};
 
 use crate::app::App;
-use crate::cam_ui::row;
+use crate::theme::row;
 use crate::pcb::{self, Layer};
 use crate::pcb_trace::{self as tr, Calc, LineKind, NetReport, StackKind};
 use crate::theme;

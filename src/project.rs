@@ -173,7 +173,7 @@ fn collect(dir: &Path, prefix: &str, history: bool, skip: &Path, out: &mut Vec<(
             continue;
         }
         // CAM simulations are large and quick to remake: the built geometry goes along, they don't
-        if t.is_dir() && name == crate::cam_sim_cache::SUB && dir.file_name().is_some_and(|d| d == crate::build_cache::DIR) {
+        if t.is_dir() && name == crate::cache_sync::CAM_SIM && dir.file_name().is_some_and(|d| d == crate::build_cache::DIR) {
             continue;
         }
         let path = format!("{prefix}{name}");
@@ -318,9 +318,9 @@ mod tests {
         std::fs::write(doc.parent().unwrap().join("cam/op1.tap"), "G0 X0\n".repeat(100)).unwrap();
         // the built geometry goes along, the CAM simulations don't
         let cache = doc.parent().unwrap().join(crate::build_cache::DIR);
-        std::fs::create_dir_all(cache.join(crate::cam_sim_cache::SUB)).unwrap();
+        std::fs::create_dir_all(cache.join(crate::cache_sync::CAM_SIM)).unwrap();
         std::fs::write(cache.join("00000000000000aa.part.gz"), b"geometry").unwrap();
-        std::fs::write(cache.join(crate::cam_sim_cache::SUB).join("00000000000000bb.sim.gz"), b"sim").unwrap();
+        std::fs::write(cache.join(crate::cache_sync::CAM_SIM).join("00000000000000bb.sim.gz"), b"sim").unwrap();
         assert_eq!(folder_of(&doc).as_deref(), doc.parent());
         let git = crate::vcs::version().is_some();
         if git {
@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(into.join("Robot- arm/cam/op1.tap")).unwrap(), "G0 X0\n".repeat(100));
         let got_cache = into.join("Robot- arm").join(crate::build_cache::DIR);
         assert!(got_cache.join("00000000000000aa.part.gz").is_file());
-        assert!(!got_cache.join(crate::cam_sim_cache::SUB).exists());
+        assert!(!got_cache.join(crate::cache_sync::CAM_SIM).exists());
         if git {
             let s = crate::vcs::status(&got).unwrap();
             assert!(!s.changed);
