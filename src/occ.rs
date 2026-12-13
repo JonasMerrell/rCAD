@@ -94,10 +94,27 @@ pub fn checked(s: Shape, what: &str, hint: &str) -> R<Shape> {
         return Err(format!("{what} produced a solid with no volume{hint}"));
     }
     let s = if v < 0.0 { reversed(&s)? } else { s };
-    if !is_valid(&s) {
-        return Err(format!("{what} produced invalid geometry{hint}"));
+    if is_valid(&s) {
+        return Ok(s);
     }
-    Ok(s)
+    // OCCT sometimes gets the bookkeeping wrong on a good shape: a fillet running over a kink
+    // can leave one fillet face flagged with the wrong orientation, so the shell reads as open
+    // though the geometry is right. Keep ShapeFix's repair when it is valid and nothing moved.
+    if let Some(f) = repaired(&s, v.abs()) {
+        return Ok(f);
+    }
+    Err(format!("{what} produced invalid geometry{hint}"))
+}
+
+/// `s` mended by ShapeFix, if that makes it valid without changing its solids or volume.
+fn repaired(s: &Shape, vol: f64) -> Option<Shape> {
+    let p = ex::ex_fixed(&s.inner);
+    if p.is_null() || p.IsNull() {
+        return None;
+    }
+    let f = Shape::from_shape(&p);
+    let fv = mass_props(&f, 0).ok()?.0;
+    (is_valid(&f) && count(&f, SOLID) == count(s, SOLID) && (fv - vol).abs() <= 1e-6 * vol.max(1.0)).then_some(f)
 }
 
 pub fn thicken(s: &Shape, t: f64) -> R<Shape> {
