@@ -5724,4 +5724,22 @@ mod revolve_tests {
         let faced: std::collections::HashSet<u32> = b.tri_face.iter().copied().collect();
         assert_eq!(faced.len(), b.faces.len(), "faces without triangles");
     }
+
+    /// A drafted column with a straight tube on top, r=2 fillets on all eight corner edges. OCCT
+    /// runs each column edge on up the tube edge (a 3.8° kink) and, at two of the four corners,
+    /// leaves the tube's fillet face flagged unorientable: "invalid geometry (radius too large?)".
+    #[test]
+    fn fillet_over_a_draft_kink_builds() {
+        let doc = Document::from_json(include_str!("../tests/fillet-kink.json")).unwrap();
+        let r = rebuild(&doc, &[], |_| {});
+        for f in &r.features {
+            assert!(f.error.is_none(), "{:?}", f.error);
+        }
+        assert_eq!(r.bodies.len(), 1);
+        let bodies = build_bodies(&doc);
+        assert!(occ::is_valid(&bodies[0].shape));
+        // four r=2 fillet chains, each ~183 mm³ off the 500301 mm³ part
+        let v = volume(&bodies[0].shape);
+        assert!((v - 499_570.0).abs() < 5.0, "volume {v}");
+    }
 }
