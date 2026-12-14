@@ -813,8 +813,7 @@ fn snap(app: &App, s: Pos2, rect: egui::Rect, raw: DVec2, exclude: &HashSet<Id>)
     // model corners and edge midpoints, projected onto the sketch plane
     for b in app.result.bodies.iter().filter(|b| !app.part_hidden(b.id)) {
         for e in &b.edges {
-            let ends = [e.pts.first(), e.pts.last()].map(|p| p.map(|p| glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)));
-            for w in ends.into_iter().flatten().chain(std::iter::once(glam::DVec3::from(e.mid))) {
+            for w in e.end_points().into_iter().chain(std::iter::once(glam::DVec3::from(e.mid))) {
                 let m = fr.to_local(w);
                 let d = (to_screen(m) - s).length();
                 if d < 7.0 && best.as_ref().map(|b| d < b.0).unwrap_or(true) {
@@ -1324,8 +1323,7 @@ fn model_point_near(app: &App, s: Pos2, rect: egui::Rect, origin: bool) -> Optio
     }
     for b in app.result.bodies.iter().filter(|b| !app.part_hidden(b.id)) {
         for e in &b.edges {
-            let ends = [e.pts.first(), e.pts.last()].map(|p| p.map(|p| glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)));
-            for w in ends.into_iter().flatten().chain(std::iter::once(glam::DVec3::from(e.mid))) {
+            for w in e.end_points().into_iter().chain(std::iter::once(glam::DVec3::from(e.mid))) {
                 let m = fr.to_local(w);
                 let d = (to_screen(m) - s).length();
                 if d < 8.0 && best.map(|b| d < b.0).unwrap_or(true) {
@@ -2835,7 +2833,7 @@ fn project_at(app: &mut App, _raw: DVec2) {
     let local = glam::Vec2::new(pos.x - app.viewport_rect.min.x, pos.y - app.viewport_rect.min.y);
     let cam = app.camera.clone();
     let (_, fr) = app.sk();
-    let mut best: Option<(f32, Vec<[f32; 3]>, bool, Option<([f64; 3], [f64; 3], f64)>)> = None;
+    let mut best: Option<(f32, &crate::kernel::EdgeInfo)> = None;
     for b in &app.result.bodies {
         for e in &b.edges {
             let pts: Vec<glam::Vec2> = e.pts.iter().map(|p| cam.project(Vec3::from(*p))).collect();
@@ -2844,17 +2842,24 @@ fn project_at(app: &mut App, _raw: DVec2) {
                 let t = if d.length_squared() < 1e-9 { 0.0 } else { ((local - w[0]).dot(d) / d.length_squared()).clamp(0.0, 1.0) };
                 let dist = (w[0] + d * t - local).length();
                 if dist < 7.0 && best.as_ref().map(|b| dist < b.0).unwrap_or(true) {
-                    best = Some((dist, e.pts.clone(), e.linear, e.circle));
+                    best = Some((dist, e));
                 }
             }
         }
     }
-    let Some((_, pts, linear, circle)) = best else {
+    let Some((_, e)) = best else {
         app.flash("Click a model edge to project it", ToastKind::Info);
         return;
     };
+    let (linear, circle) = (e.linear, e.circle);
+    let mut pts: Vec<glam::DVec3> = e.pts.iter().map(|p| Vec3::from(*p).as_dvec3()).collect();
+    // the ends exactly (the drawn points are f32), so lines meet the model's faces
+    if let (Some([a, b]), n @ 2..) = (e.ends, pts.len()) {
+        pts[0] = a.into();
+        pts[n - 1] = b.into();
+    }
     app.sk_checkpoint();
-    let local: Vec<DVec2> = pts.iter().map(|p| fr.to_local(glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64))).collect();
+    let local: Vec<DVec2> = pts.iter().map(|p| fr.to_local(*p)).collect();
     let closed = local.len() > 2 && (local[0] - *local.last().unwrap()).length() < 1e-5;
     let n = fr.normal();
     let sk = app.sk_mut();

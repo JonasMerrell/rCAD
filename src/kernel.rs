@@ -37,7 +37,12 @@ pub struct FaceInfo {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EdgeInfo {
+    /// The edge as drawn (f32, for display only).
     pub pts: Vec<[f32; 3]>,
+    /// The exact ends, for snapping: `pts` rounds -9.8 to -9.800000190734863, and a sketch
+    /// point fixed there misses the model's wall by more than the kernel's tolerance.
+    #[serde(default)]
+    pub ends: Option<[[f64; 3]; 2]>,
     pub mid: [f64; 3],
     pub linear: bool,
     pub circular: bool,
@@ -45,6 +50,16 @@ pub struct EdgeInfo {
     /// Centre, axis and radius of circular edges.
     #[serde(default)]
     pub circle: Option<([f64; 3], [f64; 3], f64)>,
+}
+
+impl EdgeInfo {
+    /// The edge's two ends, exact when known.
+    pub fn end_points(&self) -> Vec<glam::DVec3> {
+        match self.ends {
+            Some(e) => e.iter().map(|p| glam::DVec3::from(*p)).collect(),
+            None => [self.pts.first(), self.pts.last()].into_iter().flatten().map(|p| glam::Vec3::from(*p).as_dvec3()).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -3293,6 +3308,7 @@ fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
         let circle = if circular && pts.len() >= 3 { circle_from_points(&pts).map(|(c, n)| (c.into(), n.into(), (pts[0] - c).length())) } else { None };
         out.edges.push(EdgeInfo {
             pts: pts.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect(),
+            ends: Some([pts[0].into(), pts[pts.len() - 1].into()]),
             mid: mid.into(),
             linear: ty == opencascade::primitives::EdgeType::Line,
             circular,
@@ -5723,6 +5739,29 @@ mod revolve_tests {
         assert!((tri_area - b.area).abs() < 0.02 * b.area, "triangles cover {tri_area} of {}", b.area);
         let faced: std::collections::HashSet<u32> = b.tri_face.iter().copied().collect();
         assert_eq!(faced.len(), b.faces.len(), "faces without triangles");
+    }
+
+    /// Tabs with strips on top whose sketch was snapped to the tab corners before 0.19, when the
+    /// snap came from the f32 mesh: Fix at -9.800000190734863 put the strip's wall 2e-7 mm off the
+    /// tab's, the corner stayed two edges with a step between, and an r=2 fillet on it failed.
+    #[test]
+    fn fillet_on_a_corner_snapped_through_f32_builds() {
+        let mut doc = Document::from_json(include_str!("../tests/fillet-f32-snap.json")).unwrap();
+        let (vars, _) = doc.var_values();
+        let units = doc.units;
+        for f in &mut doc.features {
+            if let Op::Sketch { sketch, .. } = &mut f.op {
+                assert!(sketch.solve(&crate::expr::Env { vars: &vars, units }, &[]).ok);
+            }
+        }
+        let r = rebuild(&doc, &[], |_| {});
+        for f in &r.features {
+            assert!(f.error.is_none(), "{:?}", f.error);
+        }
+        // and snapping now gets the model's corners exactly
+        let ends: Vec<DVec3> = r.bodies.iter().flat_map(|b| b.edges.iter().flat_map(|e| e.end_points())).collect();
+        // (f32 would put them 1.9e-7 off the x = -9.8 wall)
+        assert!(ends.iter().any(|p| (p.x + 9.8).abs() < 1e-12), "no exact end on the x = -9.8 wall");
     }
 
     /// A drafted column with a straight tube on top, r=2 fillets on all eight corner edges. OCCT
