@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+# OpenCascade goes in this folder (see crates/opencascade-sys/build.rs), which CI caches
+env:
+  RCAD_OCCT_CACHE: ${{ github.workspace }}/.occt-cache
+
 jobs:
   build:
     strategy:
@@ -31,8 +35,8 @@ jobs:
       # OpenCascade itself (the slow part): its installed headers and static libraries
       - uses: actions/cache@v4
         with:
-          path: target/OCCT
-          key: occt-7.8.1-${{ matrix.name }}-v1
+          path: .occt-cache
+          key: occt-7.8.1-${{ matrix.name }}-v2
       - name: Linux packages
         if: runner.os == 'Linux'
         run: |

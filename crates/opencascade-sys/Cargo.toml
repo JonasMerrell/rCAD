@@ -26,7 +26,7 @@ license = "LGPL-2.1"
 repository = "https://github.com/bschwind/opencascade-rs"
 
 [features]
-builtin = ["occt-sys"]
+builtin = ["occt-sys", "sha2"]
 
 [lib]
 name = "opencascade_sys"
@@ -55,4 +55,8 @@ version = "1"
 
 [build-dependencies.occt-sys]
 version = "7.8.1"
+optional = true
+
+[build-dependencies.sha2]
+version = "0.10"
 optional = true

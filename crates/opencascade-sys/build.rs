@@ -158,17 +158,7 @@ impl OcctConfig {
 
         // Add path to builtin OCCT
         #[cfg(feature = "builtin")]
-        {
-            // Building OCCT takes most of a clean build. Reuse an installed copy in
-            // target/OCCT when there is one (CI restores it from its cache).
-            let occt = occt_sys::occt_path();
-            let installed = occt.join("include").join("Standard_Handle.hxx").exists()
-                && std::fs::read_dir(occt.join("lib")).map(|mut d| d.next().is_some()).unwrap_or(false);
-            if !installed {
-                occt_sys::build_occt();
-            }
-            std::env::set_var("DEP_OCCT_ROOT", occt_sys::occt_path().as_os_str());
-        }
+        std::env::set_var("DEP_OCCT_ROOT", builtin::occt_root().as_os_str());
 
         let dst =
             std::panic::catch_unwind(|| cmake::Config::new("OCCT").register_dep("occt").build());
@@ -218,5 +208,167 @@ impl OcctConfig {
         } else {
             panic!("OpenCASCADE library found but something wrong with config.");
         }
+    }
+}
+
+/// Where the builtin OpenCASCADE comes from. Building it from source takes most of a clean
+/// build (half an hour or more), so a build looks, in order, for:
+///
+/// 1. `RCAD_OCCT_DIR`: an OCCT 7.8 install you point it at (one you built, or a conda env's
+///    prefix: `conda install -c conda-forge occt=7.8`; a shared-library install needs its
+///    `lib` folder on the loader's path at run time).
+/// 2. A copy in the per-user cache (`RCAD_OCCT_CACHE`, or the platform's cache folder), shared
+///    by every clone, worktree and `cargo clean`.
+/// 3. `target/OCCT` (CI restores it from its cache), copied into the user cache.
+/// 4. A prebuilt copy from the project's releases, checked against the SHA-256 pinned below,
+///    unpacked into the user cache. `RCAD_OCCT_DOWNLOAD=0` (or `CARGO_NET_OFFLINE`) skips it.
+/// 5. A build from source into `target/OCCT`, then copied into the user cache.
+#[cfg(feature = "builtin")]
+mod builtin {
+    use std::{
+        env,
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    const OCCT_VER: &str = "7.8.1";
+    const RELEASE_URL: &str = "https://github.com/JonasMerrell/rCAD/releases/download/occt-7.8.1";
+
+    /// The prebuilt archives (`occt-<ver>-<target>.tar.gz`, built by .github/workflows/occt.yml)
+    /// and their SHA-256. A target that isn't listed builds from source.
+    const PREBUILT: &[(&str, &str)] = &[];
+
+    pub fn occt_root() -> PathBuf {
+        for var in ["RCAD_OCCT_DIR", "RCAD_OCCT_CACHE", "RCAD_OCCT_DOWNLOAD", "RCAD_OCCT_URL", "CARGO_NET_OFFLINE"] {
+            println!("cargo:rerun-if-env-changed={var}");
+        }
+        if let Some(dir) = env::var_os("RCAD_OCCT_DIR").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(dir);
+            assert!(installed(&dir), "RCAD_OCCT_DIR={} has no OCCT install (include/ and lib/)", dir.display());
+            return dir;
+        }
+        let target = env::var("TARGET").unwrap();
+        let cache = cache_root().map(|c| c.join(format!("occt-{OCCT_VER}-{target}")));
+        if let Some(c) = cache.as_ref().filter(|c| installed(c)) {
+            return c.clone();
+        }
+        let local = occt_sys::occt_path();
+        if installed(&local) {
+            if let Some(c) = &cache {
+                store(&local, c);
+            }
+            return local;
+        }
+        if let Some(c) = &cache {
+            if let Some(sha) = PREBUILT.iter().find(|(t, _)| *t == target).map(|(_, s)| *s) {
+                let off = env::var("RCAD_OCCT_DOWNLOAD").is_ok_and(|v| v == "0")
+                    || env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true" || v == "1");
+                if !off {
+                    match download(&target, sha, c) {
+                        Ok(()) => return c.clone(),
+                        Err(e) => println!("cargo:warning=prebuilt OpenCASCADE not used ({e}); building it from source"),
+                    }
+                }
+            }
+        }
+        println!("cargo:warning=building OpenCASCADE {OCCT_VER} from source (once per machine; it is cached afterwards)");
+        occt_sys::build_occt();
+        if let Some(c) = &cache {
+            store(&local, c);
+        }
+        local
+    }
+
+    fn installed(dir: &Path) -> bool {
+        dir.join("include").join("Standard_Handle.hxx").exists()
+            && fs::read_dir(dir.join("lib")).map(|mut d| d.next().is_some()).unwrap_or(false)
+    }
+
+    fn cache_root() -> Option<PathBuf> {
+        if let Some(v) = env::var_os("RCAD_OCCT_CACHE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(v));
+        }
+        let home = || env::var_os("HOME").map(PathBuf::from);
+        // a build script runs on the host, so cfg! here is the host's: the cache is the builder's
+        let base = if cfg!(windows) {
+            env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else if cfg!(target_os = "macos") {
+            home().map(|h| h.join("Library").join("Caches"))
+        } else {
+            env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| home().map(|h| h.join(".cache")))
+        };
+        base.map(|b| b.join("rcad"))
+    }
+
+    /// Copy an install (without its cmake build tree) into the cache, through a temporary
+    /// folder and a rename so a second build running at the same time never sees half of it.
+    fn store(from: &Path, to: &Path) {
+        let tmp = to.with_extension(format!("tmp{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ok = fs::read_dir(from).map(|rd| {
+            rd.flatten().filter(|e| e.file_name() != "build").all(|e| copy_tree(&e.path(), &tmp.join(e.file_name())).is_ok())
+        });
+        if ok.unwrap_or(false) && fs::rename(&tmp, to).is_ok() {
+            return;
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+        if from.is_dir() {
+            fs::create_dir_all(to)?;
+            for e in fs::read_dir(from)? {
+                let e = e?;
+                copy_tree(&e.path(), &to.join(e.file_name()))?;
+            }
+            Ok(())
+        } else {
+            fs::copy(from, to).map(|_| ())
+        }
+    }
+
+    fn download(target: &str, sha: &str, to: &Path) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        let name = format!("occt-{OCCT_VER}-{target}.tar.gz");
+        let base = env::var("RCAD_OCCT_URL").unwrap_or_else(|_| RELEASE_URL.into());
+        let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let file = out.join(&name);
+        println!("cargo:warning=downloading prebuilt OpenCASCADE {OCCT_VER} ({name})");
+        let st = Command::new("curl")
+            .args(["-fsSL", "--retry", "3", "-o"])
+            .arg(&file)
+            .arg(format!("{base}/{name}"))
+            .status()
+            .map_err(|e| format!("curl: {e}"))?;
+        if !st.success() {
+            return Err(format!("curl exited with {st}"));
+        }
+        let got = format!("{:x}", Sha256::digest(fs::read(&file).map_err(|e| e.to_string())?));
+        if got != sha {
+            let _ = fs::remove_file(&file);
+            return Err(format!("{name}: SHA-256 {got}, expected {sha}"));
+        }
+        let tmp = to.with_extension(format!("tmp{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        // Windows: its own bsdtar (System32), not a GNU tar from Git that reads `C:\...` as a host name
+        let tar = env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .filter(|t| cfg!(windows) && t.exists())
+            .unwrap_or_else(|| PathBuf::from("tar"));
+        let st = Command::new(tar).arg("-xzf").arg(&file).arg("-C").arg(&tmp).status().map_err(|e| format!("tar: {e}"))?;
+        let _ = fs::remove_file(&file);
+        if !st.success() || !installed(&tmp) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!("{name}: could not unpack it"));
+        }
+        if fs::rename(&tmp, to).is_err() {
+            let _ = fs::remove_dir_all(&tmp);
+            if !installed(to) {
+                return Err(format!("could not move it into {}", to.display()));
+            }
+        }
+        Ok(())
     }
 }
