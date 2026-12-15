@@ -37,7 +37,8 @@ jobs:
         shell: bash
         run: |
           target=$(rustc -vV | sed -n 's/^host: //p')
-          ver=$(sed -n 's/^const OCCT_VER: &str = "\(.*\)";/\1/p' crates/opencascade-sys/build.rs)
+          ver=$(sed -n 's/^ *const OCCT_VER: &str = "\(.*\)";/\1/p' crates/opencascade-sys/build.rs)
+          test -n "$ver" && ls ".occt-cache/occt-$ver-$target/lib" >/dev/null
           name="occt-$ver-$target.tar.gz"
           tar -czf "$name" -C ".occt-cache/occt-$ver-$target" .
           if command -v sha256sum >/dev/null; then sum=$(sha256sum "$name" | cut -d' ' -f1); else sum=$(shasum -a 256 "$name" | cut -d' ' -f1); fi
