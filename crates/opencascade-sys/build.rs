@@ -237,7 +237,11 @@ mod builtin {
 
     /// The prebuilt archives (`occt-<ver>-<target>.tar.gz`, built by .github/workflows/occt.yml)
     /// and their SHA-256. A target that isn't listed builds from source.
-    const PREBUILT: &[(&str, &str)] = &[];
+    const PREBUILT: &[(&str, &str)] = &[
+        ("aarch64-apple-darwin", "b29744b93a067da5f88255feeb7165042f908311b8dfba9ad7a35dac2def4a43"),
+        ("x86_64-pc-windows-msvc", "ae7e1dddd5f7973e809b43c53424e622277b83ab727396b9cf7aa555113f5c5c"),
+        ("x86_64-unknown-linux-gnu", "3f3286dfb46f82ddb8a48917ef6d5afde6510bdb4d9002e5a9abcbe9cf7219d5"),
+    ];
 
     pub fn occt_root() -> PathBuf {
         for var in ["RCAD_OCCT_DIR", "RCAD_OCCT_CACHE", "RCAD_OCCT_DOWNLOAD", "RCAD_OCCT_URL", "CARGO_NET_OFFLINE"] {
