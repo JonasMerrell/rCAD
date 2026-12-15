@@ -72,13 +72,21 @@ impl Session {
     }
 
     pub(super) fn tabs_summary(&self) -> Value {
-        json!({
+        #[allow(unused_mut)]
+        let mut v = json!({
             "part_studios": self.ws.studios.iter().enumerate().map(|(i, s)| json!({"index": i, "name": s.name, "active": i == self.cur})).collect::<Vec<_>>(),
             "assemblies": self.ws.assemblies.iter().enumerate().map(|(i, a)| json!({"index": i, "name": a.name, "instances": a.instances.len(), "mates": a.mates.len()})).collect::<Vec<_>>(),
             "drawings": self.ws.drawings.iter().enumerate().map(|(i, d)| json!({"index": i, "name": d.name, "sheets": d.sheet_count(), "views": d.views.len()})).collect::<Vec<_>>(),
-            "manufacture": self.ws.cams.iter().enumerate().map(|(i, c)| json!({"index": i, "name": c.name, "studio": c.studio, "tools": c.tools.len(), "operations": c.ops.len()})).collect::<Vec<_>>(),
-            "simulations": self.ws.sims.iter().enumerate().map(|(i, s)| json!({"index": i, "name": s.name, "studio": s.studio, "analysis": s.analysis.key()})).collect::<Vec<_>>(),
-        })
+        });
+        #[cfg(feature = "cam")]
+        {
+            v["manufacture"] = self.ws.cams.iter().enumerate().map(|(i, c)| json!({"index": i, "name": c.name, "studio": c.studio, "tools": c.tools.len(), "operations": c.ops.len()})).collect::<Vec<_>>().into();
+        }
+        #[cfg(feature = "fea")]
+        {
+            v["simulations"] = self.ws.sims.iter().enumerate().map(|(i, s)| json!({"index": i, "name": s.name, "studio": s.studio, "analysis": s.analysis.key()})).collect::<Vec<_>>().into();
+        }
+        v
     }
 
     /// Before another Part Studio becomes the active one: keep this one's build for `ensure_built`.
@@ -1059,6 +1067,7 @@ impl Session {
                 json!({"steps": self.ws.assemblies[ai].explode_steps.len()})
             }
             "assembly_animation" => return self.anim_call(a),
+            #[cfg(feature = "gsim")]
             "simulate_gcode" => return self.gsim_call(a),
             "assembly_info" => {
                 let ai = asm_idx(a, self)?;
@@ -1226,7 +1235,7 @@ impl Session {
                 }
                 return Ok((json!({"drawing": di, "saved": a.get("path")}), Some(png)));
             }
-            _ => return self.cam_call(name, a),
+            _ => return self.after_ws_call(name, a),
         };
         Ok((v, None))
     }

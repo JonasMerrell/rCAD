@@ -367,6 +367,7 @@ impl Session {
         self.cur = cur;
         let p = path.as_deref().map(Path::new);
         self.kernel.cache_dirs = crate::build_cache::dirs_for(p);
+        #[cfg(feature = "cam")]
         crate::cam_sim_saves::set_doc(p);
         self.saved_keys = saved_keys.iter().copied().collect();
         self.path = path.clone();

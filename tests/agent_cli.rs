@@ -151,6 +151,7 @@ fn mcp_protocol_and_errors() {
 /// A CAM call that fails part way leaves the Manufacture tab as it was: no half-made operation
 /// (the operation used to be added before its sketch was looked up).
 #[test]
+#[cfg(feature = "cam")]
 fn failed_cam_op_adds_nothing() {
     let dir = scratch("camop");
     let script = dir.join("cam.json");
@@ -176,6 +177,7 @@ fn failed_cam_op_adds_nothing() {
 /// CAM builds are cached between calls, and the cache follows every change: an operation edited, the part
 /// changed, or the setup a following setup starts from changed.
 #[test]
+#[cfg(feature = "cam")]
 fn cam_builds_follow_every_change() {
     let dir = scratch("camcache");
     let script = dir.join("cam.json");
@@ -223,6 +225,7 @@ fn cam_builds_follow_every_change() {
 /// The simulation is shared between simulate_cam and the export gate, and verify_gcode still reads the posted file:
 /// a program edited after it was exported is caught, the untouched one passes.
 #[test]
+#[cfg(feature = "cam")]
 fn shared_simulation_still_catches_an_edited_program() {
     let dir = scratch("simcache");
     let steps = |extra: Value| {
@@ -288,6 +291,7 @@ fn shared_simulation_still_catches_an_edited_program() {
 /// The high-detail simulation: a block contoured to size with its top left on reads the walls on size and the
 /// top's stock to the micrometre, and a box looks closer.
 #[test]
+#[cfg(feature = "cam")]
 fn detail_simulation_measures_what_is_left() {
     let dir = scratch("hd-sim");
     let script = dir.join("hd.json");

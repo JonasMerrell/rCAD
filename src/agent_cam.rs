@@ -1548,7 +1548,7 @@ impl Session {
                 v
             }
             "verify_gcode" => self.verify_call(a)?,
-            _ => return self.fea_call(name, a),
+            _ => return self.after_cam_call(name, a),
         };
         Ok((v, None))
     }

@@ -685,7 +685,9 @@ pub fn push(c: &Client, local: &Path, base: Option<&str>) -> Result<Pushed, Save
     let _ = write_link(local, &link);
     // what the save worked out (written in the background) goes over too
     crate::build_cache::wait_written(Duration::from_secs(10));
+    #[cfg(feature = "cam")]
     crate::cam_sim_cache::wait_written(Duration::from_secs(10));
+    #[cfg(feature = "cam")]
     crate::cam_sim_saves::flush(Duration::from_secs(10));
     match push_cache(c, local) {
         Ok(n) => out.cache_sent = n,

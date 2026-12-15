@@ -1277,3 +1277,26 @@ mod tests {
         assert!(errs.is_empty(), "\n{}", errs.join("\n"));
     }
 }
+
+/// A titled section of a tab's sidebar, with a line under it.
+pub(crate) fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(title.to_uppercase()).color(muted()).size(11.0).strong());
+        ui.add_space(4.0);
+        add(ui);
+    });
+    let r = ui.max_rect();
+    let y = ui.cursor().top();
+    ui.painter().hline(r.x_range(), y, Stroke::new(1.0, border()));
+}
+
+/// A labelled row of a sidebar section.
+pub(crate) fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        // a narrow panel gives the label less room, not the field
+        let w = (ui.available_width() * 0.36).clamp(64.0, 96.0);
+        ui.add_sized([w, 18.0], egui::Label::new(egui::RichText::new(label).color(muted()).size(12.0)).truncate());
+        add(ui);
+    });
+}

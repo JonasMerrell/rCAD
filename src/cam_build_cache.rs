@@ -23,7 +23,7 @@ use crate::cam_stock::StockMap;
 /// Bump when the toolpaths change in a way the app version doesn't capture.
 const FORMAT: u32 = 1;
 /// The folder inside a build-cache folder.
-pub const SUB: &str = "cam-build";
+pub const SUB: &str = crate::cache_sync::CAM_BUILD;
 const EXT: &str = "build.gz";
 const MAGIC: &[u8; 8] = b"RCADBLD1";
 /// Most one folder may hold before the least recently used entries go.

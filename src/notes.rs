@@ -581,7 +581,10 @@ pub fn handle_capture(app: &mut App, ctx: &egui::Context) {
     }
     let pen = app.pencil.take().unwrap();
     let text = describe(app, &pen);
+    #[cfg(feature = "claude")]
     crate::claude_ui::attach_sketch(app, ctx, png, text);
+    #[cfg(not(feature = "claude"))]
+    let _ = (png, text);
 }
 
 /// What the drawing covers, in words and face picks.

@@ -10,7 +10,7 @@ use egui::{Color32, Margin, Pos2, RichText, Sense, Stroke, Ui};
 use glam::{DVec3, Vec2, Vec3};
 
 use crate::app::App;
-use crate::cam_ui::{row, section};
+use crate::theme::{row, section};
 use crate::doc::BodyId;
 use crate::fea::{self, Analysis, FacePick, Input, LoadKind, Outcome, ProfileKind, Solution, Study, SupportKind};
 use crate::fea_mesh::Mesh;
@@ -866,7 +866,7 @@ fn study_ui(app: &mut App, ui: &mut Ui) {
         app.fea.sel = None;
         app.fea.open = None;
         app.fea.point_pick = None;
-        crate::cam_ui::ensure_built(app, i);
+        crate::app::ensure_built(app, i);
     }
     if bodies.is_empty() {
         ui.label(RichText::new("This Part Studio has no parts yet").color(theme::error_soft()));
@@ -1949,7 +1949,7 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     if let Some(s) = study(app) {
         let st = s.studio;
-        crate::cam_ui::ensure_built(app, st);
+        crate::app::ensure_built(app, st);
     }
     take_mesh(app);
     refresh(app, &ctx);

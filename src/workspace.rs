@@ -51,6 +51,33 @@ impl Tab {
     }
 }
 
+// A build without one of the optional areas keeps that area's tabs as they were read (not shown), so
+// saving the document doesn't lose them.
+#[cfg(feature = "cam")]
+pub type Cam = crate::cam::Cam;
+#[cfg(not(feature = "cam"))]
+pub type Cam = serde_json::Value;
+#[cfg(feature = "fea")]
+pub type SimStudy = crate::fea::Study;
+#[cfg(not(feature = "fea"))]
+pub type SimStudy = serde_json::Value;
+#[cfg(feature = "pcb")]
+pub type Pcb = crate::pcb::Pcb;
+#[cfg(not(feature = "pcb"))]
+pub type Pcb = serde_json::Value;
+
+impl Tab {
+    /// Whether this build has the tab's kind (Manufacture, Simulation and PCB tabs are optional features).
+    pub fn built(self) -> bool {
+        match self {
+            Tab::Cam(_) => cfg!(feature = "cam"),
+            Tab::Sim(_) => cfg!(feature = "fea"),
+            Tab::Pcb(_) => cfg!(feature = "pcb"),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     pub format: String,
@@ -61,13 +88,13 @@ pub struct Workspace {
     pub drawings: Vec<Drawing>,
     /// Manufacture tabs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cams: Vec<crate::cam::Cam>,
+    pub cams: Vec<Cam>,
     /// Simulation tabs.
     #[serde(default, rename = "simulations", skip_serializing_if = "Vec::is_empty")]
-    pub sims: Vec<crate::fea::Study>,
+    pub sims: Vec<SimStudy>,
     /// PCB tabs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pcbs: Vec<crate::pcb::Pcb>,
+    pub pcbs: Vec<Pcb>,
     #[serde(default)]
     pub active: Tab,
     /// Saved snapshots (named versions to go back to), each a workspace JSON without versions.
@@ -147,7 +174,7 @@ impl Workspace {
             .chain((0..self.cams.len()).map(Tab::Cam))
             .chain((0..self.sims.len()).map(Tab::Sim))
             .chain((0..self.pcbs.len()).map(Tab::Pcb));
-        let all: Vec<Tab> = all.collect();
+        let all: Vec<Tab> = all.filter(|t| t.built()).collect();
         let mut out: Vec<Tab> = self.tab_order.iter().copied().filter(|t| all.contains(t)).collect();
         out.dedup();
         out.extend(all.into_iter().filter(|t| !self.tab_order.contains(t)));
@@ -212,6 +239,9 @@ impl Workspace {
 
     /// Whether tab `t` exists.
     pub fn has_tab(&self, t: Tab) -> bool {
+        if !t.built() {
+            return false;
+        }
         match t {
             Tab::Studio(i) => i < self.studios.len(),
             Tab::Assembly(i) => i < self.assemblies.len(),
@@ -239,6 +269,7 @@ impl Workspace {
                 v.studio = fix(v.studio);
             }
         }
+        #[cfg(feature = "cam")]
         for c in &mut self.cams {
             if c.studio == i {
                 c.studio = 0;
@@ -247,6 +278,7 @@ impl Workspace {
                 c.studio = fix(c.studio);
             }
         }
+        #[cfg(feature = "fea")]
         for c in &mut self.sims {
             if c.studio == i {
                 c.studio = 0;
@@ -255,6 +287,32 @@ impl Workspace {
                 c.loads.iter_mut().for_each(|x| x.faces.clear());
             } else {
                 c.studio = fix(c.studio);
+            }
+        }
+        // the same on the tabs of an area this build leaves out, as they were read
+        #[cfg(not(all(feature = "cam", feature = "fea")))]
+        {
+            #[cfg(not(feature = "cam"))]
+            let cams = self.cams.iter_mut();
+            #[cfg(feature = "cam")]
+            let cams = std::iter::empty();
+            #[cfg(not(feature = "fea"))]
+            let sims = self.sims.iter_mut();
+            #[cfg(feature = "fea")]
+            let sims = std::iter::empty();
+            for c in cams.chain(sims) {
+                let Some(s) = c.get("studio").and_then(|s| s.as_u64()) else { continue };
+                if s as usize == i {
+                    c["studio"] = 0.into();
+                    c["bodies"] = serde_json::json!([]);
+                    for list in ["supports", "loads"] {
+                        if let Some(v) = c.get_mut(list).and_then(|v| v.as_array_mut()) {
+                            v.iter_mut().filter(|x| x.get("faces").is_some()).for_each(|x| x["faces"] = serde_json::json!([]));
+                        }
+                    }
+                } else {
+                    c["studio"] = fix(s as usize).into();
+                }
             }
         }
     }
@@ -279,10 +337,23 @@ impl Workspace {
                 v.assembly = v.assembly.map(fix);
             }
         }
+        #[cfg(feature = "pcb")]
         for p in &mut self.pcbs {
             p.sim.links.retain(|l| l.assembly != i);
             for l in &mut p.sim.links {
                 l.assembly = fix(l.assembly);
+            }
+        }
+        // (the same on PCB tabs as they were read, in a build without them)
+        #[cfg(not(feature = "pcb"))]
+        for p in &mut self.pcbs {
+            if let Some(links) = p.get_mut("sim").and_then(|s| s.get_mut("links")).and_then(|l| l.as_array_mut()) {
+                links.retain(|l| l.get("assembly").and_then(|a| a.as_u64()) != Some(i as u64));
+                for l in links.iter_mut() {
+                    if let Some(a) = l.get("assembly").and_then(|a| a.as_u64()) {
+                        l["assembly"] = fix(a as usize).into();
+                    }
+                }
             }
         }
     }
@@ -391,5 +462,28 @@ mod tests {
         assert_eq!(d.var_values().0["w"], 10.0);
         d.active_config = Some(0);
         assert_eq!(d.var_values().0["w"], 30.0);
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "cam", feature = "fea", feature = "pcb")))]
+    fn tabs_of_left_out_areas_are_kept() {
+        let mut w = Workspace::default();
+        w.studios.push(Studio { name: "Part Studio 2".into(), doc: Document::default() });
+        w.cams.push(serde_json::json!({"name": "Manufacture 1", "studio": 1, "bodies": [[3, 0]]}));
+        w.sims.push(serde_json::json!({"name": "Simulation 1", "studio": 0, "bodies": [[3, 0]], "loads": [{"faces": [1]}]}));
+        w.pcbs.push(serde_json::json!({"name": "PCB 1", "sim": {"links": [{"assembly": 0}, {"assembly": 2}]}}));
+        w.active = Tab::Cam(0);
+        let mut w = Workspace::from_json(&w.to_json()).unwrap();
+        // not shown, but saved again as they were
+        assert_eq!(w.tabs(), vec![Tab::Studio(0), Tab::Studio(1)]);
+        assert!(!w.has_tab(w.active));
+        assert_eq!(w.cams[0]["bodies"], serde_json::json!([[3, 0]]));
+        // and renumbered with the tabs they name
+        w.fix_refs_after_studio_removed(0);
+        assert_eq!((w.cams[0]["studio"].clone(), w.cams[0]["bodies"].clone()), (serde_json::json!(0), serde_json::json!([[3, 0]])));
+        assert_eq!((w.sims[0]["bodies"].clone(), w.sims[0]["loads"][0]["faces"].clone()), (serde_json::json!([]), serde_json::json!([])));
+        w.assemblies.push(Default::default());
+        w.remove_assembly(0);
+        assert_eq!(w.pcbs[0]["sim"]["links"], serde_json::json!([{"assembly": 1}]));
     }
 }

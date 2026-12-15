@@ -1,6 +1,9 @@
 // No console window behind the editor on Windows; the CLI modes attach to the parent console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![recursion_limit = "256"]
+// A build that leaves out one of the optional areas (see [features] in Cargo.toml) leaves the core's
+// helpers for that area unused: warn about dead code only in the full build.
+#![cfg_attr(not(all(feature = "cam", feature = "fea", feature = "pcb", feature = "gsim", feature = "photo", feature = "claude")), allow(dead_code))]
 
 mod agent;
 mod app;
@@ -10,47 +13,82 @@ mod asm_anim_ui;
 mod asm_ui;
 mod build_cache;
 mod cache_sync;
+#[cfg(feature = "cam")]
 mod cam_build_cache;
 mod assembly;
+#[cfg(feature = "cam")]
 mod cam;
+#[cfg(feature = "cam")]
 mod cam_3d;
+#[cfg(feature = "cam")]
 mod cam_compare;
+#[cfg(feature = "cam")]
 mod cam_contour;
+#[cfg(feature = "cam")]
 mod cam_engrave;
+#[cfg(feature = "cam")]
 mod cam_feed_schedule;
+#[cfg(feature = "cam")]
 mod cam_jaws;
+#[cfg(feature = "cam")]
 mod cam_job;
+#[cfg(feature = "cam")]
 mod cam_machine;
+#[cfg(feature = "cam")]
 mod cam_machine_ui;
+#[cfg(feature = "cam")]
 mod cam_sheet;
+#[cfg(feature = "cam")]
 mod cam_template;
+#[cfg(feature = "cam")]
 mod cam_tool_import;
+#[cfg(feature = "cam")]
 mod cam_part_job;
+#[cfg(feature = "cam")]
 mod cam_paths;
+#[cfg(feature = "cam")]
 mod cam_post;
+#[cfg(feature = "cam")]
 mod cam_probe;
+#[cfg(feature = "cam")]
 mod cam_cutting;
+#[cfg(feature = "cam")]
 mod cam_hd;
+#[cfg(feature = "cam")]
 mod cam_hd_mesh;
+#[cfg(feature = "cam")]
 mod cam_hd_dev;
+#[cfg(feature = "cam")]
 mod cam_hd_ui;
+#[cfg(feature = "cam")]
 mod cam_sim;
+#[cfg(feature = "cam")]
 mod cam_sim_cache;
+#[cfg(feature = "cam")]
 mod cam_sim_saves;
+#[cfg(feature = "cam")]
 mod cam_verify;
+#[cfg(feature = "cam")]
 mod cam_vise;
+#[cfg(feature = "cam")]
 mod cam_web;
+#[cfg(feature = "cam")]
 mod cam_stock;
+#[cfg(feature = "cam")]
 mod cam_ui;
 mod palette;
 mod parasolid;
 mod camera;
+#[cfg(feature = "claude")]
 mod claude;
+#[cfg(feature = "claude")]
 mod claude_attach;
 mod section_gizmo;
 mod claude_chats;
+#[cfg(feature = "claude")]
 mod claude_cli;
 mod github_cli;
+#[cfg(feature = "claude")]
 mod claude_ui;
 mod dialog;
 mod doc;
@@ -58,55 +96,97 @@ mod drawing;
 mod drawing_export;
 mod drawing_ui;
 mod expr;
+#[cfg(feature = "fea")]
 mod fea;
+#[cfg(feature = "fea")]
 mod fea_adv;
+#[cfg(feature = "fea")]
 mod fea_mesh;
+#[cfg(feature = "fea")]
 mod fea_print;
+#[cfg(feature = "fea")]
 mod fea_solve;
+#[cfg(feature = "fea")]
 mod fea_ui;
+#[cfg(feature = "fea")]
 mod fea_web;
+#[cfg(feature = "fea")]
 mod topopt;
 mod feature_handles;
+#[cfg(feature = "pcb")]
 mod circuit;
+#[cfg(feature = "pcb")]
 mod circuit_mcu;
+#[cfg(feature = "pcb")]
 mod circuit_mech;
+#[cfg(feature = "pcb")]
 mod circuit_plot;
+#[cfg(feature = "pcb")]
 mod circuit_solve;
+#[cfg(feature = "pcb")]
 mod circuit_wave;
+#[cfg(feature = "pcb")]
 mod circuit_wave_ui;
+#[cfg(feature = "pcb")]
 mod circuit_ui;
 mod mcmaster;
 mod mcmaster_ui;
+#[cfg(feature = "pcb")]
 mod mcu_cm0;
+#[cfg(feature = "pcb")]
 mod mcu_rom;
+#[cfg(feature = "pcb")]
 mod mcu_rp2040;
 mod measure;
 mod notes;
 mod remote;
 mod remote_ui;
+#[cfg(feature = "pcb")]
 mod pcb;
 mod photo_mesh;
+#[cfg(feature = "photo")]
 mod photo_ui;
+#[cfg(feature = "photo")]
 mod photogrammetry;
+#[cfg(feature = "pcb")]
 mod pcb_erc;
+#[cfg(feature = "pcb")]
 mod pcb_export;
+#[cfg(feature = "pcb")]
 mod pcb_fab;
+#[cfg(feature = "pcb")]
 mod pcb_ipc;
+#[cfg(feature = "pcb")]
 mod pcb_kicad;
+#[cfg(feature = "pcb")]
 mod kicad_legacy;
+#[cfg(feature = "pcb")]
 mod kicad_libs;
+#[cfg(feature = "pcb")]
 mod kicad_lib_ui;
+#[cfg(feature = "pcb")]
 mod pcb_annotate;
+#[cfg(feature = "pcb")]
 mod pcb_tools_ui;
+#[cfg(feature = "pcb")]
 mod pcb_lib;
+#[cfg(feature = "pcb")]
 mod pcb_route;
+#[cfg(feature = "pcb")]
 mod pcb_sheet;
+#[cfg(feature = "pcb")]
 mod pcb_shove;
+#[cfg(feature = "pcb")]
 mod pcb_tune;
+#[cfg(feature = "pcb")]
 mod pcb_trace;
+#[cfg(feature = "pcb")]
 mod pcb_trace_ui;
+#[cfg(feature = "pcb")]
 mod pcb_ui;
+#[cfg(feature = "pcb")]
 mod digikey;
+#[cfg(feature = "pcb")]
 mod digikey_ui;
 mod grabcad;
 mod home;
@@ -119,6 +199,7 @@ mod orca;
 mod regions;
 mod printing;
 mod project;
+#[cfg(feature = "cam")]
 mod rcnc;
 mod render;
 mod script;
@@ -137,7 +218,9 @@ mod stock_parts;
 mod stock_size;
 // the flow solver (Simulation tabs with analysis flow); parts of it are for the tab's view, next
 #[allow(dead_code)]
+#[cfg(feature = "fea")]
 mod cfd;
+#[cfg(feature = "gsim")]
 mod gsim;
 mod stdparts_ui;
 mod text;
@@ -179,6 +262,7 @@ fn main() -> eframe::Result {
         Some("mcp") => {
             agent::mcp_main();
             // simulation states still being written (`cam_sim_saves`)
+            #[cfg(feature = "cam")]
             cam_sim_saves::flush(std::time::Duration::from_secs(120));
             return Ok(());
         }
@@ -196,12 +280,19 @@ fn main() -> eframe::Result {
             }
             let code = agent::run_script(path, has("--stop-on-error"), has("--defer"), has("--no-parts"));
             // simulation states still being written (`cam_sim_saves`)
+            #[cfg(feature = "cam")]
             cam_sim_saves::flush(std::time::Duration::from_secs(120));
             std::process::exit(code);
         }
+        #[cfg(feature = "claude")]
         Some("chat") => {
             opencascade_sys::extra::ex_messages_to_stderr();
             std::process::exit(claude_cli::main(&args[2..]));
+        }
+        #[cfg(not(feature = "claude"))]
+        Some("chat") => {
+            eprintln!("{prog} chat: {}", missing_feature("claude"));
+            std::process::exit(2);
         }
         Some("github") => std::process::exit(github_cli::main(&args[2..])),
         Some("serve") => std::process::exit(serve::main(&args[2..])),
@@ -236,6 +327,7 @@ fn main() -> eframe::Result {
         }
         Some("--kernel-worker") => {}
         // (the machine importer reads STEP assemblies in a child process, see cam_machine::import_step)
+        #[cfg(feature = "cam")]
         Some("--step-parts") if args.len() == 4 => std::process::exit(cam_machine::step_parts_main(&args[2], &args[3])),
         // (-psn_… is what older macOS Finder passes)
         Some(a) if a.starts_with('-') && !a.starts_with("-psn") => {
@@ -266,6 +358,11 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("rCAD", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}
+
+/// The error for something that needs an optional part of the program this build left out.
+pub(crate) fn missing_feature(feature: &str) -> String {
+    format!("this rcad was built without the `{feature}` feature (rebuild with `cargo build --release --features {feature}`)")
 }
 
 /// rCAD.app started from the Finder or the Dock gets only /usr/bin:/bin:/usr/sbin:/sbin, where git, gh,

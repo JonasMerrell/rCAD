@@ -7,8 +7,25 @@ version = "0.18.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
+# Optional areas of the program, all on by default. `cargo build --release --no-default-features` builds
+# the core: modeling, sketches, assemblies, drawings, import/export, the viewport and `rcad run`/`rcad mcp`.
+[features]
+default = ["cam", "fea", "pcb", "gsim", "photo", "claude"]
+# Manufacture tabs: toolpaths, stock simulation, G-code posts, setup sheets
+cam = ["dep:i_overlay"]
+# Simulation tabs: FEA, flow (CFD), topology optimization
+fea = ["dep:crackh3d-fe", "dep:faer", "dep:rayon", "dep:pollster"]
+# PCB tabs: schematic, board, circuit simulation, KiCad libraries, DigiKey (uses CAM's polygon offsetting)
+pcb = ["cam"]
+# 3D printer G-code motion simulation (the simulate_gcode tool)
+gsim = []
+# Scan from photos (photogrammetry with COLMAP/OpenMVS)
+photo = []
+# The Claude chat panel and `rcad chat`
+claude = ["dep:arboard"]
+
 [dependencies]
-crackh3d-fe = { path = "crates/crackh3d-fe" }
+crackh3d-fe = { path = "crates/crackh3d-fe", optional = true }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 cxx = "1.0.205"
 earcutr = "0.5.0"
@@ -18,7 +35,7 @@ egui_extras = { version = "0.36.2", features = ["svg", "image"] }
 env_logger = "0.11.11"
 epaint_default_fonts = "0.36"
 glam = { version = "0.34.1", features = ["bytemuck", "serde"] }
-rayon = "1.12"
+rayon = { version = "1.12", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 log = "0.4.34"
 opencascade = "0.3"
@@ -35,7 +52,7 @@ serde_yaml = "0.9"
 base64 = "0.22"
 flate2 = "1"
 crc32fast = "1"
-i_overlay = "9.1"
+i_overlay = { version = "9.1", optional = true }
 usvg = { version = "0.45", default-features = false }
 ureq = "2.12"
 # `rcad serve`, the project server
@@ -47,13 +64,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 # the flow solver's GPU compute (the same wgpu eframe draws with)
 wgpu = "30"
-pollster = "1"
-faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+pollster = { version = "1", optional = true }
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"], optional = true }
 
 # pictures and files pasted into the Claude chat
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # wayland-data-control: read the Wayland clipboard directly (X11 apps only see part of it)
-arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography"] }

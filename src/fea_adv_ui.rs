@@ -5,7 +5,7 @@ use egui::{RichText, Ui};
 
 use super::{edit, faces_text, index, study, trim};
 use crate::app::App;
-use crate::cam_ui::{row, section};
+use crate::theme::{row, section};
 use crate::fea_adv::SolverKind;
 use crate::theme;
 

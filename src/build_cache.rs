@@ -29,6 +29,28 @@ pub const DIR: &str = ".rcad-cache";
 pub const EXT: &str = "part.gz";
 /// Entries before [`EXT`] (gzipped JSON), removed when the folder is pruned.
 const OLD_EXT: &str = "json.gz";
+
+/// FNV-1a, 64 bit, as a `Hasher`: stable across runs, builds and platforms.
+pub struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    fn default() -> FnvHasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for FnvHasher {
+    fn write(&mut self, buf: &[u8]) {
+        for b in buf {
+            self.0 ^= *b as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// What an entry starts with (unpacked), then its key.
 pub const MAGIC: &[u8; 8] = b"RCADPRT1";
 /// Most the user cache may hold before the oldest entries go.

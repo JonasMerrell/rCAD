@@ -658,8 +658,11 @@ pub fn compare(old: &Workspace, new: &Workspace) -> Vec<String> {
     }
     tabs(&mut out, "Assembly", &old.assemblies, &new.assemblies, |t| &t.name);
     tabs(&mut out, "Drawing", &old.drawings, &new.drawings, |t| &t.name);
+    #[cfg(feature = "cam")]
     tabs(&mut out, "Manufacture", &old.cams, &new.cams, |t| &t.name);
+    #[cfg(feature = "fea")]
     tabs(&mut out, "Simulation", &old.sims, &new.sims, |t| &t.name);
+    #[cfg(feature = "pcb")]
     tabs(&mut out, "PCB", &old.pcbs, &new.pcbs, |t| &t.name);
     for v in new.versions.iter().filter(|v| !old.versions.iter().any(|o| o.name == v.name && o.created == v.created)) {
         out.push(format!("Created version “{}”", v.name));

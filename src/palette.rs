@@ -4,6 +4,7 @@
 use egui::{Key, RichText};
 
 use crate::app::App;
+#[cfg(feature = "cam")]
 use crate::cam::OpKind;
 use crate::theme;
 use crate::workspace::Tab;
@@ -23,6 +24,7 @@ enum Action {
     Feature(&'static str),
     SketchTool(crate::sketcher::Tool),
     Constrain(&'static str),
+    #[cfg(feature = "cam")]
     CamOp(OpKind),
     Tab(Tab),
     Run(fn(&mut App)),
@@ -231,6 +233,7 @@ fn commands(app: &App) -> Vec<Cmd> {
                 ));
             }
         }
+        #[cfg(feature = "cam")]
         Tab::Cam(_) => {
             for k in OpKind::ALL {
                 v.push(cmd(k.label(), "Operation", crate::cam_ui::kind_icon(k), None, "toolpath add", Action::CamOp(k)));
@@ -292,6 +295,7 @@ fn commands(app: &App) -> Vec<Cmd> {
                 ));
             }
         }
+        #[cfg(feature = "fea")]
         Tab::Sim(_) => {
             v.push(cmd(
                 "Fixed support",
@@ -314,6 +318,7 @@ fn commands(app: &App) -> Vec<Cmd> {
             v.push(cmd("Gravity", "Simulation", "feaGravity", None, "fea load weight acceleration", Action::Run(|a| crate::fea_ui::add_load(a, crate::fea::LoadKind::Gravity))));
             v.push(cmd("Animate", "Simulation", "camSim", None, "fea play mode vibration", Action::Run(crate::fea_ui::toggle_play)));
         }
+        #[cfg(feature = "pcb")]
         Tab::Pcb(_) => {
             for (label, icon, run) in crate::pcb_ui::commands_list() {
                 v.push(cmd(label, "PCB", icon, None, "pcb circuit board schematic electronics", Action::Run(run)));
@@ -329,8 +334,11 @@ fn commands(app: &App) -> Vec<Cmd> {
             Some("F"),
             "zoom all",
             Action::Run(|a| match a.tab {
+                #[cfg(feature = "cam")]
                 Tab::Cam(_) => crate::cam_ui::fit(a),
+                #[cfg(feature = "fea")]
                 Tab::Sim(_) => crate::fea_ui::fit(a),
+                #[cfg(feature = "pcb")]
                 Tab::Pcb(_) => crate::pcb_ui::fit(a),
                 _ => a.fit_view(),
             }),
@@ -378,6 +386,7 @@ fn commands(app: &App) -> Vec<Cmd> {
         Action::Run(|a| a.toggle_group_tabs()),
     ));
     v.push(cmd("Rebuild all Part Studios", "File", "history", None, "regenerate rebuild recompute refresh cache saved geometry", Action::Run(|a| a.rebuild_all())));
+    #[cfg(feature = "claude")]
     v.push(cmd("Design with Claude", "Claude", "chat", Some("Ctrl+L"), "ai chat natural language assistant agent", Action::Run(crate::claude_ui::toggle)));
     v.push(cmd("Undo", "Edit", "undo", Some("Ctrl+Z"), "", Action::Run(|a| a.undo())));
     v.push(cmd("Redo", "Edit", "redo", Some("Ctrl+Y"), "", Action::Run(|a| a.redo())));
@@ -391,7 +400,14 @@ fn commands(app: &App) -> Vec<Cmd> {
         ("New Manufacture (CAM)", "cam", "new-cam"),
         ("New Simulation (FEA)", "simulation", "new-sim"),
         ("New PCB", "pcb", "new-pcb"),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(_, _, what)| match *what {
+        "new-cam" => cfg!(feature = "cam"),
+        "new-sim" => cfg!(feature = "fea"),
+        "new-pcb" => cfg!(feature = "pcb"),
+        _ => true,
+    }) {
         v.push(cmd(
             label,
             "Tab",
@@ -412,8 +428,11 @@ fn commands(app: &App) -> Vec<Cmd> {
     let tabs = app.ws.studios.iter().enumerate().map(|(i, s)| (Tab::Studio(i), s.name.clone(), "partStudio"));
     let tabs = tabs.chain(app.ws.assemblies.iter().enumerate().map(|(i, s)| (Tab::Assembly(i), s.name.clone(), "assembly")));
     let tabs = tabs.chain(app.ws.drawings.iter().enumerate().map(|(i, s)| (Tab::Drawing(i), s.name.clone(), "drawing")));
+    #[cfg(feature = "cam")]
     let tabs = tabs.chain(app.ws.cams.iter().enumerate().map(|(i, s)| (Tab::Cam(i), s.name.clone(), "cam")));
+    #[cfg(feature = "fea")]
     let tabs = tabs.chain(app.ws.sims.iter().enumerate().map(|(i, s)| (Tab::Sim(i), s.name.clone(), "simulation")));
+    #[cfg(feature = "pcb")]
     let tabs = tabs.chain(app.ws.pcbs.iter().enumerate().map(|(i, s)| (Tab::Pcb(i), s.name.clone(), "pcb")));
     for (t, name, icon) in tabs {
         if t != app.tab {
@@ -598,6 +617,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
             Action::SketchTool(t) => crate::sketcher::set_tool(app, t),
             Action::Constrain(k) => crate::sketcher::constrain(app, k),
+            #[cfg(feature = "cam")]
             Action::CamOp(k) => crate::cam_ui::add_op(app, k),
             Action::Tab(t) => app.switch_tab(t),
             Action::Run(f) => f(app),

@@ -61,6 +61,16 @@ pub fn filtered_out(view: doc::ViewFilter, op: &Op, isolating: bool, editing: bo
     isolating || view.hides(op)
 }
 
+/// Make sure a Part Studio's parts have been built.
+pub fn ensure_built(app: &mut App, studio: usize) {
+    if studio != app.cur_studio && !app.studio_results.contains_key(&studio) && studio < app.ws.studios.len() {
+        let d = app.ws.studios[studio].doc.clone();
+        let docs = app.studio_docs();
+        app.kernel.set_studios(docs);
+        app.kernel.rebuild(studio, &d);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -189,8 +199,11 @@ pub struct App {
     pub studio_undo: HashMap<usize, (Vec<Document>, Vec<Document>)>,
     pub asm: crate::asm_ui::AsmUi,
     pub dwg: crate::drawing_ui::DrawUi,
+    #[cfg(feature = "cam")]
     pub cam: crate::cam_ui::CamUi,
+    #[cfg(feature = "fea")]
     pub fea: crate::fea_ui::FeaUi,
+    #[cfg(feature = "pcb")]
     pub pcb: crate::pcb_ui::PcbUi,
     pub renaming_tab: Option<(crate::workspace::Tab, String)>,
     pub version_name: String,
@@ -206,9 +219,11 @@ pub struct App {
     pub dark: bool,
     pub script_editor: Option<crate::script_ui::ScriptEditor>,
     /// The Claude chat panel.
+    #[cfg(feature = "claude")]
     pub claude: crate::claude_ui::ClaudeUi,
     pub vcs: crate::vcs_ui::VcsUi,
     /// The Scan from photos window.
+    #[cfg(feature = "photo")]
     pub photo: crate::photo_ui::PhotoUi,
     pub github: crate::github_ui::GithubUi,
     pub remote: crate::remote_ui::RemoteUi,
@@ -309,8 +324,11 @@ impl App {
             studio_undo: HashMap::new(),
             asm: Default::default(),
             dwg: Default::default(),
+            #[cfg(feature = "cam")]
             cam: Default::default(),
+            #[cfg(feature = "fea")]
             fea: Default::default(),
+            #[cfg(feature = "pcb")]
             pcb: Default::default(),
             renaming_tab: None,
             version_name: String::new(),
@@ -325,8 +343,10 @@ impl App {
             palette: Default::default(),
             dark,
             script_editor: None,
+            #[cfg(feature = "claude")]
             claude: Default::default(),
             vcs: Default::default(),
+            #[cfg(feature = "photo")]
             photo: Default::default(),
             github: Default::default(),
             remote: Default::default(),
@@ -443,12 +463,15 @@ impl App {
         if self.dialog_undo(false) {
             return;
         }
+        #[cfg(feature = "cam")]
         if let crate::workspace::Tab::Cam(_) = self.tab {
             return crate::cam_ui::undo(self);
         }
+        #[cfg(feature = "fea")]
         if let crate::workspace::Tab::Sim(_) = self.tab {
             return crate::fea_ui::undo(self);
         }
+        #[cfg(feature = "pcb")]
         if let crate::workspace::Tab::Pcb(_) = self.tab {
             return crate::pcb_ui::undo(self);
         }
@@ -486,12 +509,15 @@ impl App {
         if self.dialog_undo(true) {
             return;
         }
+        #[cfg(feature = "cam")]
         if let crate::workspace::Tab::Cam(_) = self.tab {
             return crate::cam_ui::redo(self);
         }
+        #[cfg(feature = "fea")]
         if let crate::workspace::Tab::Sim(_) = self.tab {
             return crate::fea_ui::redo(self);
         }
+        #[cfg(feature = "pcb")]
         if let crate::workspace::Tab::Pcb(_) = self.tab {
             return crate::pcb_ui::redo(self);
         }
@@ -532,7 +558,9 @@ impl App {
     pub fn clear_tab_histories(&mut self) {
         self.asm.undo.clear();
         self.asm.redo.clear();
+        #[cfg(feature = "cam")]
         crate::cam_ui::clear_history(self);
+        #[cfg(feature = "fea")]
         crate::fea_ui::clear_history(self);
     }
 
@@ -548,12 +576,15 @@ impl App {
         if self.ws_latest(false) {
             return true;
         }
+        #[cfg(feature = "cam")]
         if let crate::workspace::Tab::Cam(_) = self.tab {
             return crate::cam_ui::can_undo(self);
         }
+        #[cfg(feature = "fea")]
         if let crate::workspace::Tab::Sim(_) = self.tab {
             return crate::fea_ui::can_undo(self);
         }
+        #[cfg(feature = "pcb")]
         if let crate::workspace::Tab::Pcb(_) = self.tab {
             return crate::pcb_ui::can_undo(self);
         }
@@ -567,12 +598,15 @@ impl App {
         if self.ws_latest(true) {
             return true;
         }
+        #[cfg(feature = "cam")]
         if let crate::workspace::Tab::Cam(_) = self.tab {
             return crate::cam_ui::can_redo(self);
         }
+        #[cfg(feature = "fea")]
         if let crate::workspace::Tab::Sim(_) = self.tab {
             return crate::fea_ui::can_redo(self);
         }
+        #[cfg(feature = "pcb")]
         if let crate::workspace::Tab::Pcb(_) = self.tab {
             return crate::pcb_ui::can_redo(self);
         }
@@ -580,6 +614,14 @@ impl App {
             return !self.asm.redo.is_empty();
         }
         !self.redo.is_empty() || self.sketch.as_ref().map(|s| !s.redo.is_empty()).unwrap_or(false)
+    }
+
+    /// Whether Claude is changing the document (the editor is locked meanwhile).
+    pub fn claude_busy(&self) -> bool {
+        #[cfg(feature = "claude")]
+        return self.claude.busy();
+        #[cfg(not(feature = "claude"))]
+        false
     }
 
     pub fn kernel_ready(&self) -> bool {
@@ -759,6 +801,7 @@ impl App {
     pub fn new_document(&mut self) {
         let units = self.doc.units;
         self.kernel.cache_dirs = crate::build_cache::dirs_for(None);
+        #[cfg(feature = "cam")]
         crate::cam_sim_saves::set_doc(None);
         self.load_workspace(crate::workspace::Workspace::default());
         self.doc.units = units;
@@ -766,6 +809,7 @@ impl App {
         self.camera.set_view(StdView::Iso);
         self.fit_view();
         self.mark_saved();
+        #[cfg(feature = "claude")]
         crate::claude_ui::document_opened(self);
     }
 
@@ -780,6 +824,7 @@ impl App {
     pub fn load_workspace(&mut self, ws: crate::workspace::Workspace) {
         self.ws = ws;
         // (documents from before the PCB ids: each tab gets one, linking it to its 3D studio)
+        #[cfg(feature = "pcb")]
         crate::pcb::ensure_uids(&mut self.ws.pcbs);
         if self.ws.studios.is_empty() {
             self.ws.studios.push(crate::workspace::Studio { name: "Part Studio 1".into(), doc: Document::default() });
@@ -797,9 +842,18 @@ impl App {
         self.sketch = None;
         self.asm = Default::default();
         self.dwg = Default::default();
-        self.cam = Default::default();
-        self.fea = Default::default();
-        self.pcb = Default::default();
+        #[cfg(feature = "cam")]
+        {
+            self.cam = Default::default();
+        }
+        #[cfg(feature = "fea")]
+        {
+            self.fea = Default::default();
+        }
+        #[cfg(feature = "pcb")]
+        {
+            self.pcb = Default::default();
+        }
         self.first_fit = true;
         self.session.fitted_asm.clear();
         self.tab = crate::workspace::Tab::Studio(0);
@@ -835,8 +889,10 @@ impl App {
             self.checkpoint();
         }
         ws.active = self.tab;
+        #[cfg(feature = "pcb")]
         crate::pcb::ensure_uids(&mut ws.pcbs);
         // the PCB the editor's undo history belongs to, to find it again in Claude's document
+        #[cfg(feature = "pcb")]
         let pcb_before = crate::pcb_ui::history_pcb(self);
         self.ws = ws;
         if cur >= self.ws.studios.len() {
@@ -851,10 +907,17 @@ impl App {
         if old != new {
             self.asm = Default::default();
             self.dwg = Default::default();
-            self.cam = Default::default();
-            self.fea = Default::default();
+            #[cfg(feature = "cam")]
+            {
+                self.cam = Default::default();
+            }
+            #[cfg(feature = "fea")]
+            {
+                self.fea = Default::default();
+            }
         }
         // Claude's change to the PCB is one undo step there; the history stays while its tab does
+        #[cfg(feature = "pcb")]
         crate::pcb_ui::ws_replaced(self, pcb_before, true);
         // assembly UI state and the isolation name instances of the workspace just replaced
         crate::asm_ui::leave(self);
@@ -894,6 +957,8 @@ impl App {
     /// Make `t` the visible tab; the Part Studio whose tab is shown becomes the live `doc`.
     pub fn switch_tab(&mut self, t: crate::workspace::Tab) {
         use crate::workspace::Tab;
+        // (a tab of an area this build leaves out isn't shown)
+        let t = if t.built() { t } else { Tab::Studio(self.cur_studio) };
         if t != self.tab && matches!(self.tab, Tab::Assembly(_)) {
             // the mate being made and the selection belong to the assembly being left
             crate::asm_ui::leave(self);
@@ -932,9 +997,16 @@ impl App {
             }
             self.asm.scene_dirty = true;
             self.dwg.dirty = true;
-            self.cam.scene_dirty = true;
-            self.fea.scene_dirty = true;
+            #[cfg(feature = "cam")]
+            {
+                self.cam.scene_dirty = true;
+            }
+            #[cfg(feature = "fea")]
+            {
+                self.fea.scene_dirty = true;
+            }
         }
+        #[cfg(feature = "pcb")]
         if let Tab::Pcb(i) = t {
             self.pcb.enter_tab(i);
         }
@@ -983,12 +1055,14 @@ impl App {
             Ok(ws) => {
                 // Part Studios built before (and unchanged since) are read back, not rebuilt
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&p));
+                #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(Some(&p));
                 self.load_workspace(ws);
                 crate::home::touch(self, &p);
                 crate::remote_ui::document_opened(self, &p);
                 self.path = Some(p);
                 self.mark_saved();
+                #[cfg(feature = "claude")]
                 crate::claude_ui::document_opened(self);
             }
             Err(e) => self.flash(format!("Could not open {}: {e}", p.display()), ToastKind::Error),
@@ -1017,6 +1091,7 @@ impl App {
         match json.and_then(|j| crate::session::write_atomic(&p, j.as_bytes()).map_err(|e| e.to_string())) {
             Ok(()) => {
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&p));
+                #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(Some(&p));
                 crate::build_cache::saved(self, &p);
                 let mut committed = crate::vcs_ui::after_save(self, &p);
@@ -1025,6 +1100,7 @@ impl App {
                 self.flash_info(format!("Saved {}{committed}", crate::remote_ui::shown_path(&p)), Some(Duration::from_secs(secs)));
                 self.path = Some(p.clone());
                 self.saved_ok(&p);
+                #[cfg(feature = "claude")]
                 crate::claude_ui::document_saved(self);
             }
             Err(e) => {
@@ -1500,8 +1576,11 @@ impl App {
             match self.tab {
                 crate::workspace::Tab::Assembly(_) => crate::asm_ui::shortcuts(self, ctx),
                 crate::workspace::Tab::Drawing(_) => crate::drawing_ui::shortcuts(self, ctx),
+                #[cfg(feature = "cam")]
                 crate::workspace::Tab::Cam(_) => crate::cam_ui::shortcuts(self, ctx),
+                #[cfg(feature = "fea")]
                 crate::workspace::Tab::Sim(_) => crate::fea_ui::shortcuts(self, ctx),
+                #[cfg(feature = "pcb")]
                 crate::workspace::Tab::Pcb(_) => crate::pcb_ui::shortcuts(self, ctx),
                 _ if self.sketch.is_some() => crate::sketcher::shortcuts(self, ctx),
                 _ => {
@@ -1513,6 +1592,7 @@ impl App {
                 }
             }
         }
+        #[cfg(feature = "claude")]
         if ctrl && pressed(Key::L) {
             crate::claude_ui::toggle(self);
             return;
@@ -1522,7 +1602,10 @@ impl App {
             return;
         }
         // in the PCB editors ? is KiCad's hotkey list of that view (F1 stays this one)
+        #[cfg(feature = "pcb")]
         let pcb_keys = matches!(self.tab, crate::workspace::Tab::Pcb(_)) && self.pcb.view != crate::pcb_ui::View::Simulate;
+        #[cfg(not(feature = "pcb"))]
+        let pcb_keys = false;
         if (!ctrl && pressed(Key::F1)) || (!pcb_keys && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?")))) {
             self.session.show_shortcuts = !self.session.show_shortcuts;
             return;
@@ -1556,8 +1639,11 @@ impl App {
         match self.tab {
             crate::workspace::Tab::Assembly(_) => return crate::asm_ui::shortcuts(self, ctx),
             crate::workspace::Tab::Drawing(_) => return crate::drawing_ui::shortcuts(self, ctx),
+            #[cfg(feature = "cam")]
             crate::workspace::Tab::Cam(_) => return crate::cam_ui::shortcuts(self, ctx),
+            #[cfg(feature = "fea")]
             crate::workspace::Tab::Sim(_) => return crate::fea_ui::shortcuts(self, ctx),
+            #[cfg(feature = "pcb")]
             crate::workspace::Tab::Pcb(_) => return crate::pcb_ui::shortcuts(self, ctx),
             _ => {}
         }
@@ -1757,6 +1843,7 @@ impl App {
                         .response
                         .on_hover_text("Web pages: the printer's Mainsail, the CNC's page, …");
                 }
+                #[cfg(feature = "claude")]
                 if !self.phone && ui.add(egui::Button::image(icons::image("chat", 17.0).tint(theme::icon())).selected(self.claude.open)).on_hover_text("Design with Claude (Ctrl+L)").clicked() {
                     crate::claude_ui::toggle(self);
                 }
@@ -1825,7 +1912,10 @@ impl App {
                 }
             });
         });
-        for (a, icon, l, keys) in [("json", "save", "Save", "Ctrl+S"), ("saveas", "save", "Save as…", "Ctrl+Shift+S"), ("git", "branch", "Version control (git)…", ""), ("export-project", "export", "Export project (ZIP)…", ""), ("import-project", "download", "Import project (ZIP)…", ""), ("import", "importFile", "Import STEP, IGES, STL, OBJ…", ""), ("scan", "photo", "Scan from photos…", "")] {
+        for (a, icon, l, keys) in [("json", "save", "Save", "Ctrl+S"), ("saveas", "save", "Save as…", "Ctrl+Shift+S"), ("git", "branch", "Version control (git)…", ""), ("export-project", "export", "Export project (ZIP)…", ""), ("import-project", "download", "Import project (ZIP)…", ""), ("import", "importFile", "Import STEP, IGES, STL, OBJ…", ""), ("scan", "photo", "Scan from photos…", "")]
+            .into_iter()
+            .filter(|e| cfg!(feature = "photo") || e.0 != "scan")
+        {
             if item(ui, icon, l, keys) {
                 action = Some(a);
                 ui.close();
@@ -1932,6 +2022,7 @@ impl App {
             Some("import-project") => crate::vcs_ui::import_project(self),
             Some("quit") => self.guard(crate::session::Pending::Close),
             Some("import") => self.import_step(),
+            #[cfg(feature = "photo")]
             Some("scan") => crate::photo_ui::open(self),
             Some(f @ ("step" | "stl" | "iges")) => self.export(f),
             Some("step-one") => {
@@ -2016,8 +2107,11 @@ impl App {
                 match self.tab {
                     crate::workspace::Tab::Assembly(_) => crate::asm_ui::toolbar(self, ui),
                     crate::workspace::Tab::Drawing(_) => crate::drawing_ui::toolbar(self, ui),
+                    #[cfg(feature = "cam")]
                     crate::workspace::Tab::Cam(_) => crate::cam_ui::toolbar(self, ui),
+                    #[cfg(feature = "fea")]
                     crate::workspace::Tab::Sim(_) => crate::fea_ui::toolbar(self, ui),
+                    #[cfg(feature = "pcb")]
                     crate::workspace::Tab::Pcb(_) => crate::pcb_ui::toolbar(self, ui),
                     _ if self.sketch.is_some() => crate::sketcher::toolbar(self, ui),
                     _ => self.model_tools(ui),
@@ -2254,8 +2348,11 @@ impl App {
         match self.tab {
             crate::workspace::Tab::Assembly(_) => crate::asm_ui::sidebar(self, ui),
             crate::workspace::Tab::Drawing(_) => crate::drawing_ui::sidebar(self, ui),
+            #[cfg(feature = "cam")]
             crate::workspace::Tab::Cam(_) => crate::cam_ui::sidebar(self, ui),
+            #[cfg(feature = "fea")]
             crate::workspace::Tab::Sim(_) => crate::fea_ui::sidebar(self, ui),
+            #[cfg(feature = "pcb")]
             crate::workspace::Tab::Pcb(_) => crate::pcb_ui::sidebar(self, ui),
             _ => self.sidebar(ui),
         }
@@ -3493,9 +3590,17 @@ impl App {
         } else if let crate::workspace::Tab::Cam(_) = self.tab {
             "Set up the stock, add tools and operations, simulate, then export G-code · Space plays the simulation".to_string()
         } else if let crate::workspace::Tab::Pcb(_) = self.tab {
-            crate::pcb_ui::hint(self)
+            #[cfg(feature = "pcb")]
+            let hint = crate::pcb_ui::hint(self);
+            #[cfg(not(feature = "pcb"))]
+            let hint = String::new();
+            hint
         } else if let crate::workspace::Tab::Sim(_) = self.tab {
-            if crate::fea_ui::study(self).is_some_and(|s| s.mode == crate::fea::SimMode::Advanced) {
+            #[cfg(feature = "fea")]
+            let advanced = crate::fea_ui::study(self).is_some_and(|s| s.mode == crate::fea::SimMode::Advanced);
+            #[cfg(not(feature = "fea"))]
+            let advanced = false;
+            if advanced {
                 "Add boundary conditions and periodic pairs, click their faces, then press Start simulation · hover for values".to_string()
             } else {
                 "Add supports and loads, click their faces, then press Start simulation · Space animates, hover for values".to_string()
@@ -3600,9 +3705,15 @@ impl App {
                 Tab::Studio(i) => (t, self.ws.studios[i].name.clone(), "partStudio"),
                 Tab::Assembly(i) => (t, self.ws.assemblies[i].name.clone(), "assembly"),
                 Tab::Drawing(i) => (t, self.ws.drawings[i].name.clone(), "drawing"),
+                #[cfg(feature = "cam")]
                 Tab::Cam(i) => (t, self.ws.cams[i].name.clone(), "cam"),
+                #[cfg(feature = "fea")]
                 Tab::Sim(i) => (t, self.ws.sims[i].name.clone(), "simulation"),
+                #[cfg(feature = "pcb")]
                 Tab::Pcb(i) => (t, self.ws.pcbs[i].name.clone(), "pcb"),
+                // (the tab bar lists no tab of an area this build leaves out)
+                #[cfg(not(all(feature = "cam", feature = "fea", feature = "pcb")))]
+                _ => (t, String::new(), ""),
             })
             .collect();
         let n_tabs = tabs.len();
@@ -3629,14 +3740,17 @@ impl App {
                     action = Some(("new-drawing", Tab::Studio(0)));
                     ui.close();
                 }
+                #[cfg(feature = "cam")]
                 if ui.add(egui::Button::image_and_text(icons::image("cam", 15.0).tint(theme::icon()), "Manufacture")).clicked() {
                     action = Some(("new-cam", Tab::Studio(0)));
                     ui.close();
                 }
+                #[cfg(feature = "fea")]
                 if ui.add(egui::Button::image_and_text(icons::image("simulation", 15.0).tint(theme::icon()), "Simulation")).clicked() {
                     action = Some(("new-sim", Tab::Studio(0)));
                     ui.close();
                 }
+                #[cfg(feature = "pcb")]
                 if ui.add(egui::Button::image_and_text(icons::image("pcb", 15.0).tint(theme::icon()), "PCB")).clicked() {
                     action = Some(("new-pcb", Tab::Studio(0)));
                     ui.close();
@@ -3885,9 +3999,14 @@ impl App {
             Tab::Studio(i) => ws.studios.get(i).map(|s| s.name.clone()),
             Tab::Assembly(i) => ws.assemblies.get(i).map(|s| s.name.clone()),
             Tab::Drawing(i) => ws.drawings.get(i).map(|s| s.name.clone()),
+            #[cfg(feature = "cam")]
             Tab::Cam(i) => ws.cams.get(i).map(|s| s.name.clone()),
+            #[cfg(feature = "fea")]
             Tab::Sim(i) => ws.sims.get(i).map(|s| s.name.clone()),
+            #[cfg(feature = "pcb")]
             Tab::Pcb(i) => ws.pcbs.get(i).map(|s| s.name.clone()),
+            #[cfg(not(all(feature = "cam", feature = "fea", feature = "pcb")))]
+            _ => None,
         };
         match a {
             "rename" => self.renaming_tab = name_of(&self.ws, t).map(|n| (t, n)),
@@ -3901,6 +4020,7 @@ impl App {
                             Tab::Studio(i) => self.ws.studios[i].name = text,
                             Tab::Assembly(i) => self.ws.assemblies[i].name = text,
                             Tab::Drawing(i) => self.ws.drawings[i].name = text,
+                            #[cfg(feature = "cam")]
                             Tab::Cam(i) => {
                                 // setups that carry on from this one follow the new name
                                 let old = std::mem::replace(&mut self.ws.cams[i].name, text.clone());
@@ -3912,9 +4032,13 @@ impl App {
                                     c.jaws_of = text.clone();
                                 }
                             }
+                            #[cfg(feature = "fea")]
                             Tab::Sim(i) => self.ws.sims[i].name = text,
                             // (PCB names stay unique: each has its own "<name> 3D" Part Studio)
+                            #[cfg(feature = "pcb")]
                             Tab::Pcb(i) => self.ws.pcbs[i].name = crate::pcb::unique_name(&self.ws.pcbs, &text, Some(i)),
+                            #[cfg(not(all(feature = "cam", feature = "fea", feature = "pcb")))]
+                            _ => {}
                         }
                         self.ws_mark();
                     }
@@ -3960,6 +4084,7 @@ impl App {
                 self.switch_tab(Tab::Drawing(n - 1));
                 crate::drawing_ui::add_standard_views(self);
             }
+            #[cfg(feature = "cam")]
             "new-cam" => {
                 let n = self.ws.cams.len() + 1;
                 let studio = match self.tab {
@@ -3971,6 +4096,7 @@ impl App {
                 self.cam = Default::default();
                 self.switch_tab(Tab::Cam(n - 1));
             }
+            #[cfg(feature = "fea")]
             "new-sim" => {
                 let n = self.ws.sims.len() + 1;
                 let studio = match self.tab {
@@ -3981,6 +4107,7 @@ impl App {
                 self.fea = Default::default();
                 self.switch_tab(Tab::Sim(n - 1));
             }
+            #[cfg(feature = "pcb")]
             "new-pcb" => {
                 let n = self.ws.pcbs.len() + 1;
                 self.ws.pcbs.push(crate::pcb::Pcb::new(crate::pcb::next_name(&self.ws.pcbs)));
@@ -4010,16 +4137,19 @@ impl App {
                         s.name = format!("{} copy", s.name);
                         self.ws.drawings.push(s);
                     }
+                    #[cfg(feature = "cam")]
                     Tab::Cam(i) => {
                         let mut s = self.ws.cams[i].clone();
                         s.name = format!("{} copy", s.name);
                         self.ws.cams.push(s);
                     }
+                    #[cfg(feature = "fea")]
                     Tab::Sim(i) => {
                         let mut s = self.ws.sims[i].clone();
                         s.name = format!("{} copy", s.name);
                         self.ws.sims.push(s);
                     }
+                    #[cfg(feature = "pcb")]
                     Tab::Pcb(i) => {
                         let mut s = self.ws.pcbs[i].clone();
                         s.name = crate::pcb::unique_name(&self.ws.pcbs, &format!("{} copy", s.name), None);
@@ -4027,6 +4157,8 @@ impl App {
                         s.uid = crate::pcb::new_uid();
                         self.ws.pcbs.push(s);
                     }
+                    #[cfg(not(all(feature = "cam", feature = "fea", feature = "pcb")))]
+                    _ => {}
                 }
                 self.ws_mark();
             }
@@ -4080,15 +4212,24 @@ impl App {
                     }
                     Tab::Cam(i) => {
                         self.ws.cams.remove(i);
-                        self.cam = Default::default();
+                        #[cfg(feature = "cam")]
+                        {
+                            self.cam = Default::default();
+                        }
                     }
                     Tab::Sim(i) => {
                         self.ws.sims.remove(i);
-                        self.fea = Default::default();
+                        #[cfg(feature = "fea")]
+                        {
+                            self.fea = Default::default();
+                        }
                     }
                     Tab::Pcb(i) => {
                         self.ws.pcbs.remove(i);
-                        self.pcb = Default::default();
+                        #[cfg(feature = "pcb")]
+                        {
+                            self.pcb = Default::default();
+                        }
                     }
                 }
                 // mates to instances that went with the tab
@@ -4145,8 +4286,11 @@ impl App {
                 match self.tab {
                     crate::workspace::Tab::Assembly(_) => crate::asm_ui::sidebar(self, ui),
                     crate::workspace::Tab::Drawing(_) => crate::drawing_ui::sidebar(self, ui),
+                    #[cfg(feature = "cam")]
                     crate::workspace::Tab::Cam(_) => crate::cam_ui::sidebar(self, ui),
+                    #[cfg(feature = "fea")]
                     crate::workspace::Tab::Sim(_) => crate::fea_ui::sidebar(self, ui),
+                    #[cfg(feature = "pcb")]
                     crate::workspace::Tab::Pcb(_) => crate::pcb_ui::sidebar(self, ui),
                     _ => self.sidebar(ui),
                 }
@@ -4162,10 +4306,13 @@ impl App {
                 } else if let crate::workspace::Tab::Drawing(_) = self.tab {
                     crate::drawing_ui::toolbar(self, ui);
                 } else if let crate::workspace::Tab::Cam(_) = self.tab {
+                    #[cfg(feature = "cam")]
                     crate::cam_ui::toolbar(self, ui);
                 } else if let crate::workspace::Tab::Sim(_) = self.tab {
+                    #[cfg(feature = "fea")]
                     crate::fea_ui::toolbar(self, ui);
                 } else if let crate::workspace::Tab::Pcb(_) = self.tab {
+                    #[cfg(feature = "pcb")]
                     crate::pcb_ui::toolbar(self, ui);
                 } else if self.sketch.is_some() {
                     crate::sketcher::toolbar(self, ui);
@@ -4205,8 +4352,10 @@ impl eframe::App for App {
         // set so arboard still reads the Wayland clipboard (pictures don't reach X11 apps on KDE);
         // egui's own text paste would then go through X11 and needs checking. See PR "Claude chat:
         // attach files and pictures" for what was tried.
+        #[cfg_attr(not(feature = "claude"), allow(unused_mut))]
         let mut dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         // dropped on the Claude chat (or while typing there): they go with the next request
+        #[cfg(feature = "claude")]
         if !dropped.is_empty() && crate::claude_ui::takes_drop(self, &ctx) {
             crate::claude_ui::attach_paths(self, &ctx, &std::mem::take(&mut dropped));
         }
@@ -4218,6 +4367,7 @@ impl eframe::App for App {
             } else if matches!(self.tab, crate::workspace::Tab::Assembly(_)) {
                 crate::stdparts_ui::import_into_assembly(self, &p);
             } else if matches!(self.tab, crate::workspace::Tab::Pcb(_)) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                #[cfg(feature = "pcb")]
                 crate::digikey_ui::load_csv(self, &p);
             }
         }
@@ -4254,7 +4404,7 @@ impl eframe::App for App {
             self.notes.edit = None;
         }
         // while Claude changes the document the editor is locked (claude_ui), keys included
-        if !self.claude.busy() {
+        if !self.claude_busy() {
             crate::palette::shortcut(self, &ctx);
             self.shortcuts(&ctx);
         }
@@ -4343,6 +4493,7 @@ impl eframe::App for App {
                 self.side_w = (self.side_w + if right { -d } else { d }).clamp(190.0, 520.0);
             }
         }
+        #[cfg(feature = "claude")]
         crate::claude_ui::panel(self, ui);
         // the viewport is a card too: inset from the canvas edges, corners rounded below
         let gap = if self.phone || (lay.full_bleed && studio) { 0 } else { theme::card_gap() };
@@ -4352,8 +4503,11 @@ impl eframe::App for App {
         let central = egui::CentralPanel::no_frame().frame(cframe).show(ui, |ui| match self.tab {
             crate::workspace::Tab::Assembly(_) => crate::asm_ui::viewport(self, ui),
             crate::workspace::Tab::Drawing(_) => crate::drawing_ui::show(self, ui),
+            #[cfg(feature = "cam")]
             crate::workspace::Tab::Cam(_) => crate::cam_ui::viewport(self, ui),
+            #[cfg(feature = "fea")]
             crate::workspace::Tab::Sim(_) => crate::fea_ui::viewport(self, ui),
+            #[cfg(feature = "pcb")]
             crate::workspace::Tab::Pcb(_) => crate::pcb_ui::viewport(self, ui),
             _ => {
                 crate::viewport::show(self, ui);
@@ -4390,6 +4544,7 @@ impl eframe::App for App {
         crate::vcs_ui::frame(self, &ctx);
         crate::remote_ui::frame(self, &ctx);
         crate::web_pages::frame(self, &ctx);
+        #[cfg(feature = "photo")]
         crate::photo_ui::frame(self, &ctx);
         if self.phone && self.sidebar_open {
             self.drawer(&ctx, central.response.rect);
