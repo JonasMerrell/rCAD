@@ -306,6 +306,11 @@ fn test(dir: &Path) -> Result<i32, String> {
     // commands on a new document, exporters on the first feature's document
     for c in &m.commands {
         let what = format!("command {}", c.name);
+        if p.has("agent") {
+            // it asks Claude: that needs a sign-in and costs the user's usage, so not in a test run
+            line(json!({"test": what, "ok": true, "skipped": "it asks the agent; run it by hand (rcad plugin run)"}));
+            continue;
+        }
         let mut s = Session::new();
         if let Err(e) = s.call("new_document", &json!({})) {
             fail(&what, e);
@@ -517,6 +522,10 @@ pub fn docs() -> String {
     crate::script_api::register_io(&mut files);
     let mut net = rhai::Engine::new();
     plugin::register_network(&mut net);
+    let mut agent = rhai::Engine::new();
+    crate::script_doc::register(&mut agent);
+    let doc_only = signatures(&agent);
+    plugin::register_agent(&mut agent);
     let feat = signatures(&feature);
     let cmd: Vec<String> = signatures(&command).into_iter().filter(|s| !feat.contains(s)).collect();
     let io: Vec<String> = signatures(&files).into_iter().filter(|s| !feat.contains(s) && !cmd.contains(s)).collect();
@@ -530,7 +539,7 @@ pub fn docs() -> String {
         out.push_str(&format!("| `{k}` | {d} |\n"));
     }
     out.push_str(&format!(
-        "\nParameter kinds: {}. `text` is for command and exporter forms only.\n\n",
+        "\nParameter kinds: {}. `text` and `image` (a picture the user picks; the value is its path) are for command and exporter forms only.\n\n",
         plugin::PARAM_KINDS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
     ));
     out.push_str("## Script API\n\nSee SCRIPTING.md in the rCAD repository for what each function does; these are the signatures rCAD has.\n\n");
@@ -538,6 +547,11 @@ pub fn docs() -> String {
     out.push_str(&format!("### Commands and exporters: the document ({} functions)\n\n`doc` is the open document (`Document`); `inputs` is a map of the form's values, each also a variable. `doc.tool(name, args)` runs any MCP tool (see AGENTS.md); tools that read or write files need the `files` permission. An exporter returns the file's text.\n\n{}\n", cmd.len(), list(&cmd)));
     out.push_str(&format!("### With `files` ({} functions)\n\n{}\n", io.len(), list(&io)));
     out.push_str(&format!("### With `network`\n\n{}\n", list(&signatures(&net))));
+    let ag: Vec<String> = signatures(&agent).into_iter().filter(|s| !doc_only.contains(s)).collect();
+    out.push_str(&format!(
+        "### With `agent`\n\n`doc.agent(prompt[, #{{images: [...], effort}}])` asks Claude, with the user's sign-in, to work on the document with rCAD's tools; its changes come back into `doc` and it returns Claude's reply. Pictures must come from the command's `image` inputs (or the plugin has `files`).\n\n{}\n",
+        list(&ag)
+    ));
     out
 }
 
