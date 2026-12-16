@@ -15,7 +15,15 @@ impl Session {
                 let (ok, bad) = store.scan();
                 let mut v = json!({
                     "folder": store.dir.display().to_string(),
-                    "installed": ok.iter().map(|p| p.summary()).collect::<Vec<_>>(),
+                    "installed": ok.iter().map(|p| {
+                        let mut v = p.summary();
+                        // a process plugin's commands and panels, as its program said when it was trusted
+                        if let Some(c) = store.capabilities(p) {
+                            v["commands"] = json!(c.commands.iter().map(|c| json!({"name": c.name, "description": c.description, "inputs": c.inputs.iter().map(|i| json!({"name": i.name, "label": i.label, "kind": i.kind, "default": i.default_text()})).collect::<Vec<_>>()})).collect::<Vec<_>>());
+                            v["panels"] = json!(c.panels.iter().map(|x| json!({"id": x.id, "title": x.title, "kind": x.kind, "fields": x.fields.iter().map(|i| json!({"name": i.name, "kind": i.kind, "default": i.default_text()})).collect::<Vec<_>>(), "actions": x.actions.iter().map(|a| a.id.clone()).collect::<Vec<_>>()})).collect::<Vec<_>>());
+                        }
+                        v
+                    }).collect::<Vec<_>>(),
                     "document_updates": plugin::updates(&store, &self.doc).iter().map(|u| json!({"feature": u.feature, "plugin": u.plugin, "document_version": u.document_version, "installed_version": u.installed_version})).collect::<Vec<_>>(),
                     "note": "Plugin features: add_feature kind custom with params {name: feature name, values: {param: value}}; the document keeps its own copy of the script. Commands and exporters: plugin_run.",
                 });
@@ -101,6 +109,23 @@ impl Session {
                     ));
                 }
                 let inputs = a.get("inputs").and_then(|i| i.as_object()).cloned().unwrap_or_default();
+                if p.manifest.process.is_some() {
+                    // an external program: a command, or a panel's button; it calls these tools back
+                    let caps = store.caps_or_ask(&p)?;
+                    let r = match (a.get("command").and_then(|s| s.as_str()), a.get("panel").and_then(|s| s.as_str())) {
+                        (Some(cn), _) => crate::plugin_proc::run_command(&p, &caps, cn, self, &inputs)?,
+                        (None, Some(pn)) => {
+                            crate::plugin_proc::panel_action(&p, &caps, pn, a.get("action").and_then(|s| s.as_str()).ok_or("give action (a panel button's id)")?, self, &inputs)?
+                        }
+                        _ => return Err("give command, or panel and action".into()),
+                    };
+                    let mut v = self.status();
+                    v["result"] = r.result;
+                    if !r.log.is_empty() {
+                        v["printed"] = json!(r.log);
+                    }
+                    return Ok((v, None));
+                }
                 if let Some(cn) = a.get("command").and_then(|s| s.as_str()) {
                     let c = p
                         .manifest
@@ -161,8 +186,8 @@ pub fn tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {"source": s("folder, .zip, git URL or index id"), "trust": {"type": "boolean", "description": "trust it with the permissions it asks for (the user's decision)"}}, "required": ["source"]}}),
         json!({"name": "plugin_manage", "description": "enable, disable, trust (with the permissions it asks for now; ask the user first), remove, or update (from the index) an installed plugin. Removing one leaves documents that use its features working: they keep their own copies.",
             "inputSchema": {"type": "object", "properties": {"id": s("plugin id"), "action": {"type": "string", "enum": ["enable", "disable", "trust", "remove", "update"], "description": "what to do"}}, "required": ["id", "action"]}}),
-        json!({"name": "plugin_run", "description": "Run a plugin's command on the active Part Studio (it changes the document through the same operations as these tools; inputs are its form's values, defaults otherwise), or an exporter that writes the Part Studio to path. plugins lists each command's and exporter's inputs.",
-            "inputSchema": {"type": "object", "properties": {"plugin": s("plugin id"), "command": s("command name"), "exporter": s("or exporter name"), "inputs": {"type": "object", "additionalProperties": true, "description": "input values by name (numbers, expressions, true/false, text)"}, "path": s("exporter: output file (its extension is added when missing)")}, "required": ["plugin"]}}),
+        json!({"name": "plugin_run", "description": "Run a plugin's command on the active Part Studio (it changes the document through the same operations as these tools; inputs are its form's values, defaults otherwise), or an exporter that writes the Part Studio to path, or press a process plugin's panel button (panel, action). plugins lists each command's and exporter's inputs and each panel's fields and actions.",
+            "inputSchema": {"type": "object", "properties": {"plugin": s("plugin id"), "command": s("command name"), "exporter": s("or exporter name"), "inputs": {"type": "object", "additionalProperties": true, "description": "input values by name (numbers, expressions, true/false, text)"}, "path": s("exporter: output file (its extension is added when missing)"), "panel": s("a process plugin's form panel (its id)"), "action": s("with panel: the button's id; inputs are the panel's field values")}, "required": ["plugin"]}}),
         json!({"name": "plugin_update_document", "description": "Replace this document's copies of plugin features with the installed plugins' versions (plugins lists them as document_updates); feature (a name) for one, all otherwise. Only on the user's say-so: it can change the model.",
             "inputSchema": {"type": "object", "properties": {"feature": s("one plugin feature's name (default: all with updates)")}}}),
     ]

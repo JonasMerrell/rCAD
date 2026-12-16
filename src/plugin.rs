@@ -138,7 +138,7 @@ pub struct ExporterDecl {
 }
 
 /// One parameter of a feature or one field of a command's form.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ParamDecl {
     /// The script variable.
@@ -467,6 +467,9 @@ struct State {
     /// Another index than `DEFAULT_INDEX`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<String>,
+    /// What each process plugin offers (its `initialize` answer), by id, for the version asked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    caps: BTreeMap<String, (String, crate::plugin_proc::Caps)>,
 }
 
 /// The plugins folder and its state file.
@@ -564,14 +567,46 @@ impl Store {
         self.edit(id, |e| e.enabled = on)
     }
 
-    /// Trust the plugin with the permissions it asks for now.
+    /// Trust the plugin with the permissions it asks for now. A process plugin's program is started
+    /// then (not before) to ask what it offers.
     pub fn trust(&self, id: &str) -> Result<(), String> {
         let p = self.get_or_err(id)?;
         let perms = p.manifest.plugin.permissions.clone();
         self.edit(id, |e| {
             e.trusted = Some(perms);
             e.enabled = true;
-        })
+        })?;
+        if p.manifest.process.is_some() {
+            self.refresh_capabilities(&self.get_or_err(id)?)?;
+        }
+        Ok(())
+    }
+
+    /// What a process plugin offers, as asked when it was last trusted or installed (None: not asked
+    /// for this version yet, or not a process plugin).
+    pub fn capabilities(&self, p: &Plugin) -> Option<crate::plugin_proc::Caps> {
+        p.manifest.process.as_ref()?;
+        self.load_state().caps.get(p.id()).filter(|(v, _)| *v == p.manifest.plugin.version).map(|(_, c)| c.clone())
+    }
+
+    /// Start a trusted process plugin's program and keep what it offers.
+    pub fn refresh_capabilities(&self, p: &Plugin) -> Result<crate::plugin_proc::Caps, String> {
+        if !p.trusted {
+            return Err(format!("{} isn't trusted, so its program isn't started", p.id()));
+        }
+        let caps = crate::plugin_proc::describe(p)?;
+        let mut s = self.load_state();
+        s.caps.insert(p.id().to_string(), (p.manifest.plugin.version.clone(), caps.clone()));
+        self.save_state(&s)?;
+        Ok(caps)
+    }
+
+    /// A process plugin's capabilities, asking its program if they aren't known yet.
+    pub fn caps_or_ask(&self, p: &Plugin) -> Result<crate::plugin_proc::Caps, String> {
+        match self.capabilities(p) {
+            Some(c) => Ok(c),
+            None => self.refresh_capabilities(p),
+        }
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
@@ -579,6 +614,7 @@ impl Store {
         std::fs::remove_dir_all(&p.dir).map_err(|e| format!("can't remove {}: {e}", p.dir.display()))?;
         let mut s = self.load_state();
         s.plugins.remove(id);
+        s.caps.remove(id);
         self.save_state(&s)
     }
 
@@ -611,6 +647,11 @@ impl Store {
             self.trust(&m.plugin.id)?;
         } else {
             self.edit(&m.plugin.id, |_| {})?;
+            // a still-trusted process plugin (an update asking for nothing more): ask the new version
+            let p = self.get_or_err(&m.plugin.id)?;
+            if p.trusted && p.manifest.process.is_some() {
+                self.refresh_capabilities(&p)?;
+            }
         }
         self.get_or_err(&m.plugin.id)
     }

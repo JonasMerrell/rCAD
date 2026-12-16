@@ -52,3 +52,31 @@ network, whatever the plugin asks for. Commands and exporters run in a child pro
 `rcad plugin test` installs the plugin into a scratch settings folder, builds every feature with
 its defaults, saves each document, removes the plugin and checks that they rebuild the same, runs
 every command and exporter, then `tests/*.rhai` (`rcad script`) and `tests/*.json` (`rcad run`).
+
+## External-process plugins (level 2)
+
+A plugin can also be a program in any language: `permissions = ["process"]` and
+
+```toml
+[process]
+command = ["python3", "main.py"]   # run in the plugin's folder
+```
+
+rCAD talks JSON-RPC 2.0 to it over stdin/stdout, one message per line, like an MCP server
+(`src/plugin_proc.rs` has the whole protocol):
+
+1. `initialize` `{protocol: "rcad-plugin/1", rcad: {version}, capabilities}` → the plugin answers with
+   its `protocol`, `plugin: {name, version}` and `capabilities: {commands, panels}`. A different
+   major version is refused with a message saying which rCAD speaks.
+2. `command/run` `{name, inputs}` and `panel/action` `{panel, action, values}`; while it works the plugin
+   may ask `tools/list` and `tools/call` `{name, arguments}` (rCAD's MCP tools, on the open document)
+   and send `log` notifications. A panel action may answer with a changed `panel`.
+3. `exit`.
+
+Panels are a declarative form (`kind: "form"`: `fields` like command inputs, `actions` as buttons) or
+a web page (`kind: "web"`: a `url`, or a `file` in the plugin's folder) shown in rCAD's web viewer.
+
+The program is started for each command or button press and stopped after it, never before the
+plugin is trusted; what it offers is asked when it is trusted and kept in plugins.json. A program can
+do anything the user can, which the trust dialog says. `bolt-circle` in rcad-plugins is a Python
+example with a reusable helper, `rcad_plugin.py`.
