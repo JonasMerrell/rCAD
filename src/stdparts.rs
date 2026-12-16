@@ -625,11 +625,11 @@ impl Standard {
         }
         src += HELPERS;
         src += self.script;
-        let mut params = vec![ParamDef { name: "size".into(), kind: "number".into(), default: fmt_num(self.default.0) }];
+        let mut params = vec![ParamDef { name: "size".into(), kind: "number".into(), default: fmt_num(self.default.0), label: String::new() }];
         if self.lengths.is_some() {
-            params.push(ParamDef { name: "length".into(), kind: "length".into(), default: fmt_num(self.default.1) });
+            params.push(ParamDef { name: "length".into(), kind: "length".into(), default: fmt_num(self.default.1), label: String::new() });
         }
-        CustomDef { name: self.def_name(), params, selection: String::new(), source: src }
+        CustomDef { name: self.def_name(), params, selection: String::new(), source: src, plugin: None }
     }
 }
 

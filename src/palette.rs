@@ -34,6 +34,8 @@ enum Action {
     Theme(usize),
     /// Switch to layout i of `layout::LAYOUTS`.
     Layout(usize),
+    /// A plugin's feature, command or exporter, or the plugin manager.
+    Plugin(crate::plugin_ui::PaletteAct),
 }
 
 #[derive(Clone)]
@@ -362,6 +364,9 @@ fn commands(app: &App) -> Vec<Cmd> {
     for (i, p) in app.web.list().iter().enumerate() {
         v.push(cmd(format!("Open {}", p.name), "Web", "globe", None, "web page browser mainsail fluidd klipper printer cnc machine webcam status", Action::Web(i)));
     }
+    for (label, group, icon, a) in crate::plugin_ui::palette_entries(app) {
+        v.push(cmd(label, group, icon, None, "plugin plugins", Action::Plugin(a)));
+    }
     v.push(cmd("Web pages…", "Web", "globe", None, "web page browser mainsail printer cnc address url list edit settings", Action::Run(crate::web_pages::open_editor)));
     v.push(cmd(
         "Open from another computer…",
@@ -624,6 +629,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             Action::Web(i) => crate::web_pages::open_index(app, i),
             Action::Theme(i) => app.session.pick_theme = Some(i),
             Action::Layout(i) => crate::layout::set(i),
+            Action::Plugin(a) => crate::plugin_ui::palette_run(app, a),
         }
         app.scene_dirty = true;
     } else if close {

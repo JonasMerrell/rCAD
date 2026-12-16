@@ -285,6 +285,11 @@ impl KernelClient {
         k
     }
 
+    /// A headless client whose worker hasn't been started (it starts on first use, see `spawn`).
+    pub fn unstarted() -> Self {
+        Self::idle(None)
+    }
+
     /// A client with no worker started yet.
     fn idle(ctx: Option<egui::Context>) -> Self {
         let (cache_tx, cache_rx) = channel();

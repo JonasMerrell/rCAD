@@ -52,8 +52,23 @@ pub struct DocSketch {
 }
 
 impl Doc {
+    /// A document handle on an existing session (a plugin command runs on the open document).
+    pub fn from_session(s: Session) -> Doc {
+        Doc(Rc::new(RefCell::new(s)))
+    }
+
+    /// The session back, once the script is done with it.
+    pub fn into_session(self) -> Session {
+        match Rc::try_unwrap(self.0) {
+            Ok(c) => c.into_inner(),
+            Err(rc) => rc.replace(Session::placeholder()),
+        }
+    }
+
     /// Run a tool; a feature left failing is undone and becomes an error, as a script expects.
     fn call(&self, tool: &str, mut args: Value) -> Res<Value> {
+        // a plugin's command may only reach files if it was given the permission
+        crate::plugin::check_tool(tool, &args).map_err(|e| -> Box<EvalAltResult> { e.into() })?;
         let modelling = crate::agent::MODELLING_TOOLS.contains(&tool);
         if modelling && args.get("rollback").is_none() {
             if let Some(o) = args.as_object_mut() {
