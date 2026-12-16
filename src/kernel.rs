@@ -5328,11 +5328,12 @@ mod custom_tests {
         let mut doc = Document::default();
         doc.custom_features.push(CustomDef {
             name: "Holed block".into(),
-            params: vec![ParamDef { name: "size".into(), kind: "length".into(), default: "10".into() }, ParamDef { name: "n".into(), kind: "count".into(), default: "2".into() }],
+            params: vec![ParamDef { name: "size".into(), kind: "length".into(), default: "10".into(), label: String::new() }, ParamDef { name: "n".into(), kind: "count".into(), default: "2".into(), label: String::new() }],
             selection: String::new(),
             source: "let b = cube(size, size, size);\nfor i in 0..n { b = b - cylinder(1, size).move(2.5 + i * 5, 5, 0); }\nprint(`holes: ${n}`);\nb".into(),
+            plugin: None,
         });
-        doc.custom_features.push(CustomDef { name: "Bosses".into(), params: vec![ParamDef { name: "h".into(), kind: "length".into(), default: "5".into() }], selection: "points".into(), source: "points.map(|p| cylinder(1, h).place(p, [0, 0, 1]))".into() });
+        doc.custom_features.push(CustomDef { name: "Bosses".into(), params: vec![ParamDef { name: "h".into(), kind: "length".into(), default: "5".into(), ..Default::default() }], selection: "points".into(), source: "points.map(|p| cylinder(1, h).place(p, [0, 0, 1]))".into(), plugin: None });
         let mut values = BTreeMap::new();
         values.insert("size".to_string(), "20".to_string());
         doc.insert("C1".into(), Op::Custom { name: "Holed block".into(), values, refs: vec![], select: String::new(), op: BoolOp::New });

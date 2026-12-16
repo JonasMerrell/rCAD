@@ -34,6 +34,8 @@ mod pcb;
 mod circuit;
 #[path = "agent_anim.rs"]
 mod anim;
+#[path = "agent_plugin.rs"]
+mod plugin_tools;
 #[cfg(feature = "gsim")]
 #[path = "agent_gsim.rs"]
 mod gsim;
@@ -128,11 +130,21 @@ type R<T> = Result<T, String>;
 
 impl Session {
     pub fn new() -> Session {
+        Session::with_kernel(KernelClient::new_headless())
+    }
+
+    /// A session with no kernel worker started, to stand in for one moved out for a while (a plugin
+    /// command runs on the real one).
+    pub(crate) fn placeholder() -> Session {
+        Session::with_kernel(KernelClient::unstarted())
+    }
+
+    fn with_kernel(kernel: KernelClient) -> Session {
         Session {
             doc: Document::default(),
             path: None,
             result: RebuildResult::default(),
-            kernel: KernelClient::new_headless(),
+            kernel,
             ws: Default::default(),
             cur: 0,
             others: HashMap::new(),
@@ -527,6 +539,15 @@ impl Session {
                     .iter()
                     .map(|f| json!({"id": f.id, "name": f.name, "kind": f.op.kind(), "suppressed": f.suppressed, "params": described_params(&f.op)}))
                     .collect::<Vec<_>>());
+                // custom feature types (scripts) the document holds, and the plugin each came from
+                if !self.doc.custom_features.is_empty() {
+                    v["custom_features"] = json!(self
+                        .doc
+                        .custom_features
+                        .iter()
+                        .map(|d| json!({"name": d.name, "selection": d.selection, "params": d.params.iter().map(|p| json!({"name": p.name, "kind": p.kind, "default": p.default})).collect::<Vec<_>>(), "plugin": d.plugin}))
+                        .collect::<Vec<_>>());
+                }
                 // notes the user pinned to faces, with the face as a pick for other tools
                 if !self.doc.notes.is_empty() {
                     v["notes"] = json!(self.doc.notes.iter().map(|n| json!({"text": n.text, "face": n.face_ref()})).collect::<Vec<_>>());
@@ -625,10 +646,12 @@ impl Session {
             }
             "add_feature" => {
                 let kind = str_arg(a, "kind")?;
-                let mut op = build_op(&kind, a.get("params").unwrap_or(&json!({})), self)?;
+                let mut op = build_op(&kind, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
                 check_values(&op, &self.doc)?;
                 if let Op::Custom { name, select, .. } = &mut op {
-                    let def = self.doc.custom_features.iter().find(|d| d.name == *name).ok_or_else(|| format!("no custom feature named {name:?}; define it with define_custom_feature"))?;
+                    // a feature of an installed plugin: the document gets its own copy of the script
+                    crate::plugin::embed(&crate::plugin::Store::user(), &mut self.doc, name)?;
+                    let def = self.doc.custom_features.iter().find(|d| d.name == *name).ok_or_else(|| format!("no custom feature named {name:?}; define it with define_custom_feature, or install the plugin that has it (plugins, plugin_install)"))?;
                     *select = def.selection.clone();
                 }
                 let auto = match &op {
@@ -646,7 +669,7 @@ impl Session {
                 let id = id_arg(a, "id")?;
                 let f = self.doc.feature(id).ok_or("no such feature")?;
                 let mut cur = serde_json::to_value(&f.op).map_err(|e| e.to_string())?;
-                merge(&mut cur, a.get("params").unwrap_or(&json!({})), self)?;
+                merge(&mut cur, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
                 let op: Op = serde_json::from_value(cur).map_err(|e| format!("bad params: {e}"))?;
                 check_values(&op, &self.doc)?;
                 if let Some(f) = self.doc.feature_mut(id) {
@@ -1949,6 +1972,20 @@ fn merge(base: &mut Value, params: &Value, s: &Session) -> R<()> {
     Ok(())
 }
 
+/// A custom feature's `values` are expressions (text): numbers and true/false given as JSON become
+/// their text, so `{"values": {"units_x": 2, "magnets": true}}` works.
+fn custom_values_as_text(params: &Value) -> Value {
+    let mut p = params.clone();
+    if let Some(vals) = p.get_mut("values").and_then(|v| v.as_object_mut()) {
+        for v in vals.values_mut() {
+            if let Value::Number(_) | Value::Bool(_) = v {
+                *v = json!(v.to_string());
+            }
+        }
+    }
+    p
+}
+
 fn expand_refs(v: &Value, s: &Session) -> R<Value> {
     let Some(arr) = v.as_array() else { return Ok(v.clone()) };
     let mut out = vec![];
@@ -2391,6 +2428,7 @@ pub(crate) fn tools() -> Value {
         #[cfg(feature = "pcb")]
         v.extend(circuit::tools());
         v.extend(anim::tools());
+        v.extend(plugin_tools::tools());
         #[cfg(feature = "gsim")]
         v.extend(gsim::tools());
         #[cfg(not(feature = "photo"))]

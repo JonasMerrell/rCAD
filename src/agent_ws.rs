@@ -810,12 +810,14 @@ impl Session {
                                     name: p.get("name").and_then(|v| v.as_str()).unwrap_or("p").to_string(),
                                     kind: p.get("kind").and_then(|v| v.as_str()).unwrap_or("length").to_string(),
                                     default: p.get("default").map(super::val_str).unwrap_or_else(|| "0".into()),
+                                    label: p.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                                 })
                                 .collect()
                         })
                         .unwrap_or_default(),
                     selection: a.get("selection").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     source: a.get("source").and_then(|v| v.as_str()).ok_or("give source")?.to_string(),
+                    plugin: None,
                 };
                 // a syntax error shows now, with its line, not when the feature is first built
                 rhai::Engine::new().compile(&def.source).map_err(|e| format!("{}: syntax error in the source: {e}", def.name))?;
@@ -1067,6 +1069,7 @@ impl Session {
                 json!({"steps": self.ws.assemblies[ai].explode_steps.len()})
             }
             "assembly_animation" => return self.anim_call(a),
+            "plugins" | "plugin_install" | "plugin_manage" | "plugin_run" | "plugin_update_document" => return self.plugin_call(name, a),
             #[cfg(feature = "gsim")]
             "simulate_gcode" => return self.gsim_call(a),
             "assembly_info" => {

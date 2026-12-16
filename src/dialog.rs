@@ -697,7 +697,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     match p.kind.as_str() {
                                         "bool" => {
                                             let mut b = matches!(v.trim(), "true" | "1" | "yes");
-                                            check(ui, &p.name, &mut b, &mut changed);
+                                            check(ui, p.shown(), &mut b, &mut changed);
                                             *v = b.to_string();
                                         }
                                         k => {
@@ -706,7 +706,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                                 "angle" => Kind::Angle,
                                                 _ => Kind::Count,
                                             };
-                                            val(ui, &p.name, v, kind, &mut changed);
+                                            val(ui, p.shown(), v, kind, &mut changed);
                                         }
                                     }
                                 }

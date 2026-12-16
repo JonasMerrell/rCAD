@@ -229,6 +229,7 @@ pub struct App {
     pub remote: crate::remote_ui::RemoteUi,
     /// Web pages (the printer's Mainsail, the CNC's page) and the viewer window showing them.
     pub web: crate::web_pages::WebUi,
+    pub plugins: crate::plugin_ui::PluginUi,
     /// The start screen with recent documents.
     pub home: crate::home::HomeUi,
     /// Sketch button pressed with no plane selected: the next planar pick starts the sketch.
@@ -351,6 +352,7 @@ impl App {
             github: Default::default(),
             remote: Default::default(),
             web: Default::default(),
+            plugins: Default::default(),
             home: Default::default(),
             awaiting_sketch_plane: false,
             was_narrow: None,
@@ -1938,6 +1940,10 @@ impl App {
                     ui.close();
                 }
             }
+            // installed plugins' exporters
+            if matches!(self.tab, crate::workspace::Tab::Studio(_)) {
+                crate::plugin_ui::export_menu(self, ui);
+            }
         });
         if ui.add(egui::Button::image_and_text(icons::image("printer", 15.0).tint(theme::icon()), "Print in OrcaSlicer")).on_hover_text("Open the selected parts (or all in sight) in OrcaSlicer as STEP. Sending a part again updates it there.").clicked() {
             action = Some("orca");
@@ -1949,6 +1955,10 @@ impl App {
         }
         ui.menu_image_text_button(icons::image("printer", 15.0).tint(theme::icon()), "3D printing settings", |ui| self.print_settings_ui(ui));
         ui.menu_image_text_button(icons::image("globe", 15.0).tint(theme::icon()), "Web pages", |ui| crate::web_pages::menu(self, ui));
+        if ui.add(egui::Button::image_and_text(icons::image("wand", 15.0).tint(theme::icon()), "Plugins…")).on_hover_text("Installed plugins, and more from rcad-plugins").clicked() {
+            self.plugins.open = true;
+            ui.close();
+        }
         ui.menu_image_text_button(icons::image("view", 15.0).tint(theme::icon()), "View", |ui| self.view_items(ui));
         ui.separator();
         ui.add_enabled_ui(self.can_undo(), |ui| {
@@ -4387,6 +4397,7 @@ impl eframe::App for App {
             crate::vcs_ui::frame(self, &ctx);
             crate::remote_ui::frame(self, &ctx);
             crate::web_pages::frame(self, &ctx);
+            crate::plugin_ui::frame(self, &ctx);
             crate::session::windows(self, &ctx);
             if ctx.input(|i| i.viewport().title.as_deref() != Some("rCAD")) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("rCAD".into()));
@@ -4544,6 +4555,7 @@ impl eframe::App for App {
         crate::vcs_ui::frame(self, &ctx);
         crate::remote_ui::frame(self, &ctx);
         crate::web_pages::frame(self, &ctx);
+        crate::plugin_ui::frame(self, &ctx);
         #[cfg(feature = "photo")]
         crate::photo_ui::frame(self, &ctx);
         if self.phone && self.sidebar_open {

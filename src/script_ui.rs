@@ -19,12 +19,13 @@ pub fn open(app: &mut App, index: Option<usize>) {
         None => CustomDef {
             name: unique_name(app, "Bosses"),
             params: vec![
-                ParamDef { name: "diameter".into(), kind: "length".into(), default: "8".into() },
-                ParamDef { name: "height".into(), kind: "length".into(), default: "10".into() },
-                ParamDef { name: "fillet".into(), kind: "length".into(), default: "1".into() },
+                ParamDef { name: "diameter".into(), kind: "length".into(), default: "8".into(), label: String::new() },
+                ParamDef { name: "height".into(), kind: "length".into(), default: "10".into(), label: String::new() },
+                ParamDef { name: "fillet".into(), kind: "length".into(), default: "1".into(), label: String::new() },
             ],
             selection: "points".into(),
             source: EXAMPLE.into(),
+            plugin: None,
         },
     };
     app.script_editor = Some(ScriptEditor { index, def });
@@ -130,7 +131,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     d.params.remove(i);
                 }
                 if ui.button("+ Parameter").clicked() {
-                    d.params.push(ParamDef { name: format!("p{}", d.params.len() + 1), kind: "length".into(), default: "10".into() });
+                    d.params.push(ParamDef { name: format!("p{}", d.params.len() + 1), kind: "length".into(), default: "10".into(), label: String::new() });
                 }
                 ui.add_space(4.0);
                 ui.label(RichText::new("SCRIPT (Rhai) · parameters are variables in mm / degrees; `points` and `normals` hold the selection").color(theme::muted()).size(11.0));
@@ -213,5 +214,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ready: bool) {
                 start(app, i);
             }
         }
+        // installed plugins' features (and command buttons)
+        crate::plugin_ui::toolbar(app, ui, ready);
     });
 }

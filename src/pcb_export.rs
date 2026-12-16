@@ -1207,12 +1207,12 @@ pub fn to_studio(ws: &mut crate::workspace::Workspace, pi: usize) -> Result<usiz
         }
     };
     let doc = &mut ws.studios[si].doc;
-    let pd = |n: &str, kind: &str, def: &str| ParamDef { name: n.into(), kind: kind.into(), default: def.into() };
+    let pd = |n: &str, kind: &str, def: &str| ParamDef { name: n.into(), kind: kind.into(), default: def.into(), label: String::new() };
     let set_def = |doc: &mut crate::doc::Document, def: CustomDef| match doc.custom_features.iter_mut().find(|d| d.name == def.name) {
         Some(d) => *d = def,
         None => doc.custom_features.push(def),
     };
-    set_def(doc, CustomDef { name: BOARD_DEF.into(), params: vec![pd("thickness", "number", "1.6")], selection: String::new(), source: board_script(&p) });
+    set_def(doc, CustomDef { name: BOARD_DEF.into(), params: vec![pd("thickness", "number", "1.6")], selection: String::new(), source: board_script(&p), plugin: None });
     let mut kept: Vec<crate::doc::FeatId> = vec![];
     let ours = |op: &Op| matches!(op, Op::Custom { name, .. } if name == BOARD_DEF || name.starts_with("PCB footprint "));
     let part_of = |op: &Op| match op {
@@ -1292,6 +1292,7 @@ pub fn to_studio(ws: &mut crate::workspace::Workspace, pi: usize) -> Result<usiz
                 params: vec![pd("x", "number", "0"), pd("y", "number", "0"), pd("rot", "number", "0"), pd("bottom", "bool", "false"), pd("thickness", "number", "1.6")],
                 selection: String::new(),
                 source: footprint_script(&fp, model_data(&models, &fp).as_deref()),
+                plugin: None,
             },
         );
         let mut v = std::collections::BTreeMap::new();

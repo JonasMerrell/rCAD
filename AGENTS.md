@@ -125,6 +125,30 @@ is an error listing what is there.
 the remote copy changed since it was opened the call fails and says so (open it
 again to take theirs, or pass `"overwrite_remote": true` to replace theirs).
 
+## Plugins
+
+Plugins add feature types, commands and exporters to rCAD: a folder with a `plugin.toml` and Rhai
+scripts in `~/.config/cad-rust-app/plugins/<id>/` (docs/plugins.md). The public collection is
+https://github.com/JonasMerrell/rcad-plugins (Gridfinity, Honeycomb Storage Wall, …).
+
+```json
+{"tool": "plugins", "args": {"index": true}}
+{"tool": "plugin_install", "args": {"source": "gridfinity", "trust": true}}
+{"tool": "add_feature", "args": {"kind": "custom", "params": {"name": "Gridfinity bin", "values": {"units_x": 2, "units_y": 3, "units_z": 6}}}}
+{"tool": "plugin_run", "args": {"plugin": "mounting-plate", "command": "Mounting plate", "inputs": {"width": 100}}}
+```
+
+- A plugin provides nothing until it is trusted. Pass `trust: true` only when the user agreed to
+  the permissions it asks for (`files`, `network`, `process`); feature-only plugins ask for none.
+- A plugin feature is used like any custom feature, by name; the document gets its own copy of the
+  script (with the plugin's id and version), so it rebuilds where the plugin isn't installed.
+  `plugins` lists `document_updates` when the installed plugin's copy differs;
+  `plugin_update_document` takes it, only when the user says so.
+- `rcad plugin new NAME` scaffolds one, `rcad plugin test DIR` checks it, `rcad plugin docs` prints
+  the plugin.toml and script API reference.
+- A plugin with the `agent` permission (e.g. photo-holders) asks Claude itself through `rcad chat`;
+  running its commands with `plugin_run` uses the user's Claude usage, so only on their request.
+
 ## Showing a design to the user
 
 When you design a model, part or assembly for someone, show it to them with
@@ -193,6 +217,8 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `render` | shaded PNG from any standard or iso view (`iso_front_left`, `iso_back_right`, …) or a `direction`; sketches used by features are hidden unless `sketches: "all"` |
 | `export` | STEP, IGES, STL (binary unless `ascii: true`), OBJ; with `assembly`, that assembly as STEP, and `single_body: true` fuses its parts into one solid (falls back to one compound, with a `note`) |
 | `define_custom_feature` | scripted feature types (Rhai): parameters + selection in, solids out; use with `add_feature` kind `custom` |
+| `plugins` / `plugin_install` / `plugin_manage` | installed plugins (features, commands, exporters, permissions), the plugin index; install from the index, a git URL, a .zip or a folder; enable, disable, trust, remove, update |
+| `plugin_run` / `plugin_update_document` | run a plugin's command on the document or an exporter to a file; take the installed plugin's copy of its features into the document |
 | `new_part_studio` / `switch_part_studio` | more Part Studios in one document (e.g. one per part) |
 | `create_assembly` / `assembly_insert` | assemblies of parts, or of other assemblies as rigid sub-assemblies |
 | `list_standard_parts` / `insert_standard_part` | ISO/DIN screws, nuts, washers, pins, shafts, bearings, NEMA steppers and T-slot extrusions, built parametrically in a "Standard parts" Part Studio and inserted into an assembly |

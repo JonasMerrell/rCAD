@@ -24,6 +24,17 @@ pub struct CustomDef {
     #[serde(default)]
     pub selection: String,
     pub source: String,
+    /// The plugin this definition is a copy of (see `plugin`): the document keeps its own copy of the
+    /// script, so it rebuilds where the plugin isn't installed, and can offer the installed version's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginSource>,
+}
+
+/// Where an embedded definition came from: a plugin's id and version.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PluginSource {
+    pub id: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -33,6 +44,16 @@ pub struct ParamDef {
     /// "length", "angle", "number", "count" or "bool"
     pub kind: String,
     pub default: String,
+    /// What the feature dialog calls it (default: the name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+impl ParamDef {
+    /// The name the dialog shows.
+    pub fn shown(&self) -> &str {
+        if self.label.is_empty() { &self.name } else { &self.label }
+    }
 }
 
 pub const PARAM_KINDS: &[(&str, &str)] = &[("length", "Length"), ("angle", "Angle (°)"), ("number", "Number"), ("count", "Count"), ("bool", "Yes / no")];
