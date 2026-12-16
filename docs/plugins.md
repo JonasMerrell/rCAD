@@ -80,3 +80,22 @@ The program is started for each command or button press and stopped after it, ne
 plugin is trusted; what it offers is asked when it is trusted and kept in plugins.json. A program can
 do anything the user can, which the trust dialog says. `bolt-circle` in rcad-plugins is a Python
 example with a reusable helper, `rcad_plugin.py`.
+
+## Plugins that ask the agent
+
+A command can hand work to Claude: with the `agent` permission its script gets
+`doc.agent(prompt[, #{images: [...], effort: "high"}])`. That runs the in-app chat's worker
+(`rcad chat`, with the user's own sign-in from rCAD's Claude settings) on a copy of the document
+with every rCAD tool and the installed plugins' features; Claude's changes come back into `doc` (so
+the whole command is still one undo step) and the call returns its reply.
+
+Command forms can have `image` inputs: the user picks a picture, the script gets its path, and only
+those pictures can go to the agent (unless the plugin also has `files`). `requires = ["gridfinity"]`
+in `[plugin]` names plugins its commands use; a command fails with a clear message when one isn't
+installed and trusted. The trust dialog says the plugin uses the user's Claude usage.
+
+`photo-holders` in rcad-plugins is the example: *Gridfinity bin from a photo* and *HSW holder from a
+photo* take a photo of a tool next to a ruler, and Claude measures the tool, adds a solid
+Gridfinity bin (or an HSW insert) and cuts a pocket (or builds a holder) shaped like it, as ordinary
+features. `rcad plugin test` skips agent commands (they need a sign-in and cost usage); run them
+by hand with `rcad plugin run`.

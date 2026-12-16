@@ -35,10 +35,11 @@ pub const PERMISSIONS: &[(&str, &str)] = &[
     ("files", "read and write files on this computer (its commands and exporters)"),
     ("network", "reach the internet (http_get / http_post in its commands and exporters)"),
     ("process", "run its own program on this computer, with your user's rights (an external-process plugin)"),
+    ("agent", "ask Claude, with your sign-in and your Claude usage, to work on the open document with rCAD's tools (from its commands, with the pictures you give them)"),
 ];
 
 /// Parameter kinds of features and command forms.
-pub const PARAM_KINDS: &[&str] = &["length", "angle", "number", "count", "bool", "text"];
+pub const PARAM_KINDS: &[&str] = &["length", "angle", "number", "count", "bool", "text", "image"];
 
 // ---------------------------------------------------------------- manifest
 
@@ -78,9 +79,12 @@ pub struct Info {
     pub min_rcad: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub homepage: String,
-    /// What it may do beyond building shapes: `files`, `network`, `process` (see `PERMISSIONS`).
+    /// What it may do beyond building shapes: `files`, `network`, `process`, `agent` (see `PERMISSIONS`).
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Other plugins (ids) its commands use, e.g. features they add through the tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
 }
 
 /// A feature type.
@@ -272,8 +276,8 @@ impl Manifest {
                 if !seen.insert(p.name.clone()) {
                     return Err(format!("{what}: parameter {} is there twice", p.name));
                 }
-                if !PARAM_KINDS.contains(&p.kind.as_str()) || (p.kind == "text" && !text_ok) {
-                    let kinds: Vec<&str> = PARAM_KINDS.iter().copied().filter(|k| text_ok || *k != "text").collect();
+                if !PARAM_KINDS.contains(&p.kind.as_str()) || (matches!(p.kind.as_str(), "text" | "image") && !text_ok) {
+                    let kinds: Vec<&str> = PARAM_KINDS.iter().copied().filter(|k| text_ok || !matches!(*k, "text" | "image")).collect();
                     return Err(format!("{what}: parameter {} has kind {:?}; use {}", p.name, p.kind, kinds.join(", ")));
                 }
             }
@@ -433,7 +437,7 @@ impl Plugin {
         let i = &self.manifest.plugin;
         json!({
             "id": i.id, "name": i.name, "version": i.version, "author": i.author, "description": i.description,
-            "license": i.license, "min_rcad": i.min_rcad, "permissions": i.permissions,
+            "license": i.license, "min_rcad": i.min_rcad, "permissions": i.permissions, "requires": i.requires,
             "enabled": self.enabled, "trusted": self.trusted, "fits_this_rcad": self.manifest.fits_rcad(),
             "folder": self.dir.display().to_string(),
             "features": self.manifest.features.iter().map(|f| json!({"name": f.name, "description": f.description, "selection": f.selection,
@@ -980,6 +984,17 @@ pub fn input_values(decls: &[ParamDecl], given: &serde_json::Map<String, Value>)
         });
         let dy = match d.kind.as_str() {
             "text" => rhai::Dynamic::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())),
+            "image" => {
+                // a picture the user chose: the script may hand it to the agent without the files permission
+                let path = v.as_str().unwrap_or("").trim().to_string();
+                if !path.is_empty() {
+                    let full = std::fs::canonicalize(&path).map_err(|_| format!("{}: there is no picture {path}", d.name))?;
+                    IMAGES.with(|im| im.borrow_mut().push(full.clone()));
+                    rhai::Dynamic::from(full.display().to_string())
+                } else {
+                    rhai::Dynamic::from(String::new())
+                }
+            }
             "bool" => rhai::Dynamic::from_bool(match &v {
                 Value::Bool(b) => *b,
                 Value::String(s) => matches!(s.trim(), "true" | "1" | "yes"),
@@ -1015,17 +1030,22 @@ pub fn input_values(decls: &[ParamDecl], given: &serde_json::Map<String, Value>)
 pub struct Grants {
     pub files: bool,
     pub network: bool,
+    pub agent: bool,
 }
 
 impl Grants {
     pub fn of(p: &Plugin) -> Grants {
-        Grants { files: p.has("files"), network: p.has("network") }
+        Grants { files: p.has("files"), network: p.has("network"), agent: p.has("agent") }
     }
 }
 
 thread_local! {
     /// The grants of the plugin script running on this thread (None: not a plugin, e.g. `rcad script`).
     static GRANTS: std::cell::Cell<Option<Grants>> = const { std::cell::Cell::new(None) };
+    /// Pictures the user gave the running command's image inputs.
+    static IMAGES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) };
+    /// The running plugin and command, for the agent's context.
+    static RUNNING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The running plugin's grants, if a plugin script is running.
@@ -1060,6 +1080,9 @@ fn command_engine(log: std::rc::Rc<std::cell::RefCell<Vec<String>>>, g: Grants) 
     }
     if g.network {
         register_network(&mut e);
+    }
+    if g.agent {
+        register_agent(&mut e);
     }
     e.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     e.set_max_operations(0);
@@ -1099,6 +1122,9 @@ pub fn run_command(
     session: crate::agent::Session,
     inputs: &serde_json::Map<String, Value>,
 ) -> (crate::agent::Session, Result<(Value, Vec<String>), String>) {
+    if let Err(e) = check_requires(p) {
+        return (session, Err(e));
+    }
     let src = match p.command_source(c) {
         Ok(s) => s,
         Err(e) => return (session, Err(e)),
@@ -1142,6 +1168,7 @@ fn run_with_doc(
     what: &str,
     ext: Option<&str>,
 ) -> (crate::agent::Session, Result<(Value, Vec<String>), String>) {
+    RUNNING.with(|r| *r.borrow_mut() = what.to_string());
     let log = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
     let e = command_engine(log.clone(), g);
     let doc = crate::script_doc::Doc::from_session(session);
@@ -1157,6 +1184,7 @@ fn run_with_doc(
     let prev = GRANTS.with(|c| c.replace(Some(g)));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.eval_with_scope::<rhai::Dynamic>(&mut scope, src).map(|v| crate::script_api::to_json(&v))));
     GRANTS.with(|c| c.set(prev));
+    IMAGES.with(|im| im.borrow_mut().clear());
     drop(scope);
     let session = doc.into_session();
     let r = match r {
@@ -1165,6 +1193,104 @@ fn run_with_doc(
         Err(_) => Err(format!("{what}: crashed (an internal error)")),
     };
     (session, r)
+}
+
+/// The plugins this one's commands need must be installed and active.
+pub fn check_requires(p: &Plugin) -> Result<(), String> {
+    let installed = Store::user().list();
+    let missing: Vec<&String> = p.manifest.plugin.requires.iter().filter(|id| !installed.iter().any(|q| q.id() == id.as_str() && q.active())).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} needs the plugin{} {} (install and trust it: rcad plugin install {})",
+        p.id(),
+        if missing.len() == 1 { "" } else { "s" },
+        missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+        missing[0]
+    ))
+}
+
+/// `doc.agent(prompt)` and `doc.agent(prompt, #{images: [...], effort: "high"})`: ask Claude (the
+/// in-app chat's worker, `rcad chat`, with the user's sign-in) to work on the document with rCAD's
+/// tools. Its changes come back into `doc`; it returns Claude's reply. Pictures must be ones the
+/// user gave an image input (or the plugin has `files`).
+pub fn register_agent(e: &mut rhai::Engine) {
+    type Res<T> = Result<T, Box<rhai::EvalAltResult>>;
+    fn ask(doc: &mut crate::script_doc::Doc, prompt: &str, opts: rhai::Map) -> Res<String> {
+        let mut images = vec![];
+        if let Some(list) = opts.get("images") {
+            let list = list.clone().into_array().map_err(|_| "agent: images is a list of pictures")?;
+            for x in list {
+                let p = x.into_string().map_err(|_| "agent: images are file names")?;
+                if p.is_empty() {
+                    continue;
+                }
+                let full = std::fs::canonicalize(&p).map_err(|_| format!("agent: there is no picture {p}"))?;
+                let given = IMAGES.with(|im| im.borrow().contains(&full));
+                if !given && !grants().map(|g| g.files).unwrap_or(true) {
+                    return Err(format!("agent: {p} isn't a picture the user gave this command (an image input)").into());
+                }
+                images.push(full);
+            }
+        }
+        let effort = opts.get("effort").map(|v| v.to_string());
+        let what = RUNNING.with(|r| r.borrow().clone());
+        let dir = temp_dir("agent").map_err(|e| -> Box<rhai::EvalAltResult> { e.into() })?;
+        let (json, studio) = doc.with_session(|s| s.workspace_json());
+        let docp = dir.join("document.json");
+        std::fs::write(&docp, &json).map_err(|e| format!("agent: {e}"))?;
+        std::fs::write(dir.join("prompt.txt"), prompt).map_err(|e| format!("agent: {e}"))?;
+        let ctx = format!(
+            "This request comes from the rCAD plugin command \"{what}\": the user filled in its form and isn't reading this chat. Do the whole job with the tools without asking questions; describe and render to check your work. When you finish, the document goes back into the user's editor. End with one or two sentences saying what you made."
+        );
+        std::fs::write(dir.join("context.txt"), ctx).map_err(|e| format!("agent: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| format!("agent: {e}"))?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("chat")
+            .arg("--doc")
+            .arg(&docp)
+            .args(["--studio", &studio.to_string()])
+            .arg("--prompt-file")
+            .arg(dir.join("prompt.txt"))
+            .arg("--context-file")
+            .arg(dir.join("context.txt"));
+        for im in &images {
+            cmd.arg("--image").arg(im);
+        }
+        if let Some(e) = &effort {
+            cmd.args(["--effort", e]);
+        }
+        let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("agent: can't start rcad chat: {e}"))?;
+        let mut reply = String::new();
+        let mut error = None;
+        let mut saved = false;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            match v["type"].as_str() {
+                Some("text") => reply.push_str(v["text"].as_str().unwrap_or("")),
+                Some("rewind") => reply.clear(),
+                Some("saved") => saved = true,
+                Some("done") => error = v["error"].as_str().map(String::from),
+                _ => {}
+            }
+        }
+        if !out.status.success() && error.is_none() {
+            error = Some(format!("rcad chat exited with {}", out.status));
+        }
+        if saved {
+            let text = std::fs::read_to_string(&docp).map_err(|e| format!("agent: {e}"))?;
+            let ws = crate::workspace::Workspace::from_json(&text).map_err(|e| format!("agent: {e}"))?;
+            doc.with_session(|s| s.load_workspace(ws, studio)).map_err(|e| format!("agent: {e}"))?;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Some(e) = error {
+            return Err(format!("agent: {e}").into());
+        }
+        Ok(reply.trim().to_string())
+    }
+    e.register_fn("agent", |d: &mut crate::script_doc::Doc, prompt: &str| ask(d, prompt, rhai::Map::new()));
+    e.register_fn("agent", |d: &mut crate::script_doc::Doc, prompt: &str, opts: rhai::Map| ask(d, prompt, opts));
 }
 
 // ---------------------------------------------------------------- scaffolding
@@ -1507,9 +1633,40 @@ default = false
         assert!(check_tool("export", &json!({"format": "step", "path": "/tmp/x.step"})).unwrap_err().contains("files"));
         assert!(check_tool("add_feature", &json!({"kind": "extrude"})).is_ok());
         assert!(check_tool("plugin_install", &json!({"source": "x"})).is_err());
-        GRANTS.with(|g| g.set(Some(Grants { files: true, network: false })));
+        GRANTS.with(|g| g.set(Some(Grants { files: true, network: false, agent: false })));
         assert!(check_tool("save_document", &json!({})).is_ok());
         GRANTS.with(|g| g.set(None));
+    }
+
+    #[test]
+    fn the_agent_needs_its_permission_and_the_users_pictures() {
+        // image inputs are for forms, not feature parameters
+        let img = "\n[[command]]\nname = \"C\"\nscript = \"c.rhai\"\n[[command.input]]\nname = \"photo\"\nkind = \"image\"\n";
+        assert!(Manifest::parse(&format!("{BOX}{img}")).is_ok());
+        assert!(Manifest::parse(&BOX.replace("kind = \"bool\"", "kind = \"image\"")).unwrap_err().contains("kind"));
+        let base = tmp("agent");
+        let photo = base.join("tool.png");
+        std::fs::write(&photo, b"not really a png").unwrap();
+        let other = base.join("other.png");
+        std::fs::write(&other, b"x").unwrap();
+        let decls = Manifest::parse(&format!("{BOX}{img}")).unwrap().commands[0].inputs.clone();
+        let run = |g: Grants, src: &str, given: Value| -> Result<Value, String> {
+            let vals = input_values(&decls, given.as_object().unwrap())?;
+            let (_, r) = run_with_doc(src, g, crate::agent::Session::placeholder(), vals, "test: C", None);
+            r.map(|(v, _)| v)
+        };
+        let given = json!({"photo": photo.display().to_string()});
+        // without the permission there is no agent at all
+        let e = run(Grants::default(), "doc.agent(\"hi\")", given.clone()).unwrap_err();
+        assert!(e.contains("agent"), "{e}");
+        // with it, a picture the user didn't give is refused before anything starts
+        let g = Grants { agent: true, ..Default::default() };
+        let e = run(g, &format!("doc.agent(\"hi\", #{{images: [{:?}]}})", other.display().to_string()), given.clone()).unwrap_err();
+        assert!(e.contains("isn't a picture the user gave"), "{e}");
+        // the input's value is the picture's full path
+        assert_eq!(run(g, "photo", given.clone()).unwrap(), json!(std::fs::canonicalize(&photo).unwrap().display().to_string()));
+        assert!(run(g, "photo", json!({"photo": "/no/such/photo.png"})).unwrap_err().contains("no picture"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

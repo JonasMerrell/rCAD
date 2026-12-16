@@ -146,6 +146,8 @@ https://github.com/JonasMerrell/rcad-plugins (Gridfinity, Honeycomb Storage Wall
   `plugin_update_document` takes it, only when the user says so.
 - `rcad plugin new NAME` scaffolds one, `rcad plugin test DIR` checks it, `rcad plugin docs` prints
   the plugin.toml and script API reference.
+- A plugin with the `agent` permission (e.g. photo-holders) asks Claude itself through `rcad chat`;
+  running its commands with `plugin_run` uses the user's Claude usage, so only on their request.
 
 ## Showing a design to the user
 

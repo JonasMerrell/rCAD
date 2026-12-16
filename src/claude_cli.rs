@@ -36,7 +36,7 @@ use crate::claude::{self, Auth, FromWorker, ToWorker};
 use crate::claude_chats::{self, Line};
 
 const USAGE: &str =
-    "usage: rcad chat --doc part.json [--chat ID] [--studio N] [--auth claude-code|api-key|console|gemini|codex|antigravity] [--model M] [--effort E] [--no-delegate] [--image picture.png|photo.jpg]… (--prompt TEXT | --prompt-file F)";
+    "usage: rcad chat --doc part.json [--chat ID] [--studio N] [--auth claude-code|api-key|console|gemini|codex|antigravity] [--model M] [--effort E] [--no-delegate] [--image picture.png|photo.jpg]… [--context-file F] (--prompt TEXT | --prompt-file F)";
 
 struct Args {
     doc: PathBuf,
@@ -50,11 +50,14 @@ struct Args {
     /// A picture sent with the request (a pencil drawing, a photo), PNG.
     /// Pictures for the request (repeat --image): photos from the phone, a drawing.
     images: Vec<Vec<u8>>,
+    /// What Claude is told about where the request comes from, instead of the phone app's note.
+    context: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut doc, mut chat, mut studio, mut prompt, mut auth, mut model, mut effort, mut no_delegate) = (None, None, 0, None, None, None, None, false);
     let mut images = vec![];
+    let mut context_text = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
@@ -82,6 +85,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--model" => model = Some(val()?),
             "--effort" => effort = Some(val()?),
             "--no-delegate" => no_delegate = true,
+            "--context-file" => {
+                let p = val()?;
+                context_text = Some(std::fs::read_to_string(&p).map_err(|e| format!("can't read {p}: {e}"))?);
+            }
             "--image" => {
                 let p = val()?;
                 images.push(std::fs::read(&p).map_err(|e| format!("can't read {p}: {e}"))?);
@@ -91,7 +98,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     let doc = doc.ok_or("give --doc")?;
     let prompt = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).ok_or("give --prompt or --prompt-file")?;
-    Ok(Args { doc, chat, studio, prompt, auth, model, effort, no_delegate, images })
+    Ok(Args { doc, chat, studio, prompt, auth, model, effort, no_delegate, images, context: context_text })
 }
 
 fn emit(v: Value) {
@@ -203,8 +210,12 @@ pub fn main(args: &[String]) -> i32 {
     let n = a.images.len();
     let shown = if n == 0 { a.prompt.clone() } else { format!("{}\n[{n} photo{} attached]", a.prompt, if n == 1 { "" } else { "s" }) };
     meta.lines.push(Line::User { text: shown });
-    let mut ctx_text = context(&doc, &ws, studio);
-    if n > 0 {
+    let mut ctx_text = match &a.context {
+        // a plugin's request (`plugin` agent): it says where it comes from itself
+        Some(c) => format!("Open tab: Part Studio {studio}\nDocument file: {}\n{c}", doc.display()),
+        None => context(&doc, &ws, studio),
+    };
+    if n > 0 && a.context.is_none() {
         ctx_text.push_str(&format!(
             "\nThe user attached {n} photo{} from their phone (shown with the request) as reference: use them for shapes, proportions and features. Sizes in a photo are only a guide unless the user gives dimensions or a known reference is in the shot.",
             if n == 1 { "" } else { "s" }
