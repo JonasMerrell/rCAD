@@ -199,6 +199,7 @@ mod orca;
 mod regions;
 mod plugin;
 mod plugin_cli;
+mod plugin_proc;
 mod plugin_ui;
 mod printing;
 mod project;

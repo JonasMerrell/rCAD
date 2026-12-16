@@ -37,11 +37,31 @@ pub struct PluginUi {
     kept: std::collections::HashSet<String>,
     updates: Vec<plugin::Update>,
     updates_for: Option<(u64, Instant)>,
+    /// What each trusted process plugin offers (from plugins.json; its program isn't started for this).
+    caps: std::collections::HashMap<String, crate::plugin_proc::Caps>,
+    /// Process plugins' form panels that are open.
+    panels: Vec<OpenPanel>,
+}
+
+struct OpenPanel {
+    plugin: String,
+    panel: crate::plugin_proc::Panel,
+    values: Vec<String>,
+    message: String,
+}
+
+/// A command anywhere: a Rhai one from plugin.toml or a process plugin's.
+#[derive(Clone)]
+struct AnyCommand {
+    name: String,
+    description: String,
+    inputs: Vec<plugin::ParamDecl>,
+    toolbar: bool,
 }
 
 enum Job {
     Installed(Result<Plugin, String>),
-    Ran { what: String, studio: usize, out: Result<(Option<PathBuf>, Value), String> },
+    Ran { what: String, studio: usize, panel: Option<(String, String)>, out: Result<(Option<PathBuf>, Value), String> },
 }
 
 /// A command's or exporter's form.
@@ -49,6 +69,8 @@ struct Form {
     plugin: String,
     name: String,
     exporter: Option<String>,
+    /// A process plugin's panel button: the action's id (`name` is the panel's).
+    action: Option<String>,
     inputs: Vec<plugin::ParamDecl>,
     values: Vec<String>,
 }
@@ -61,7 +83,9 @@ impl PluginUi {
     /// The installed plugins, read from disk at most every few seconds.
     fn refresh(&mut self, force: bool) {
         if force || self.scanned.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
-            (self.list, self.broken) = store().scan();
+            let s = store();
+            (self.list, self.broken) = s.scan();
+            self.caps = self.list.iter().filter(|p| p.active()).filter_map(|p| s.capabilities(p).map(|c| (p.id().to_string(), c))).collect();
             self.scanned = Some(Instant::now());
         }
     }
@@ -69,6 +93,20 @@ impl PluginUi {
     pub fn active(&mut self) -> Vec<Plugin> {
         self.refresh(false);
         self.list.iter().filter(|p| p.active()).cloned().collect()
+    }
+
+    /// A plugin's commands: from its plugin.toml, or what its program offers.
+    fn commands(&self, p: &Plugin) -> Vec<AnyCommand> {
+        let mut v: Vec<AnyCommand> =
+            p.manifest.commands.iter().map(|c| AnyCommand { name: c.name.clone(), description: c.description.clone(), inputs: c.inputs.clone(), toolbar: c.toolbar }).collect();
+        if let Some(c) = self.caps.get(p.id()) {
+            v.extend(c.commands.iter().map(|c| AnyCommand { name: c.name.clone(), description: c.description.clone(), inputs: c.inputs.clone(), toolbar: c.toolbar }));
+        }
+        v
+    }
+
+    fn panels(&self, p: &Plugin) -> Vec<crate::plugin_proc::Panel> {
+        self.caps.get(p.id()).map(|c| c.panels.clone()).unwrap_or_default()
     }
 }
 
@@ -82,10 +120,11 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ready: bool) {
         return;
     }
     let mut pick: Option<(String, Option<String>)> = None;
+    let mut panel_pick: Option<(String, String)> = None;
     let r = ui.add_enabled_ui(ready, |ui| {
         ui.menu_image_text_button(crate::icons::image("wand", 16.0).tint(theme::icon()), "Plugins", |ui| {
             ui.set_min_width(220.0);
-            for p in plugins.iter().filter(|p| !p.manifest.features.is_empty() || !p.manifest.commands.is_empty()) {
+            for p in plugins.iter().filter(|p| !p.manifest.features.is_empty() || !app.plugins.commands(p).is_empty() || !app.plugins.panels(p).is_empty()) {
                 ui.label(RichText::new(&p.manifest.plugin.name).color(theme::muted()).size(11.0));
                 for f in &p.manifest.features {
                     if ui.add(egui::Button::image_and_text(crate::icons::image("wand", 15.0).tint(theme::icon()), &f.name)).on_hover_text(&f.description).clicked() {
@@ -93,10 +132,17 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ready: bool) {
                         ui.close();
                     }
                 }
-                for c in &p.manifest.commands {
+                for c in app.plugins.commands(p) {
                     if ui.add(egui::Button::image_and_text(crate::icons::image("play", 15.0).tint(theme::icon()), format!("{}…", c.name))).on_hover_text(&c.description).clicked()
                     {
                         pick = Some((c.name.clone(), Some(p.id().to_string())));
+                        ui.close();
+                    }
+                }
+                for x in app.plugins.panels(p) {
+                    let icon = if x.kind == "web" { "globe" } else { "settings" };
+                    if ui.add(egui::Button::image_and_text(crate::icons::image(icon, 15.0).tint(theme::icon()), x.shown())).on_hover_text("a panel of this plugin").clicked() {
+                        panel_pick = Some((p.id().to_string(), x.id.clone()));
                         ui.close();
                     }
                 }
@@ -109,8 +155,11 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, ready: bool) {
         });
     });
     r.response.on_hover_text("Features and commands from installed plugins");
+    if let Some((id, pn)) = panel_pick {
+        open_panel(app, &id, &pn);
+    }
     for p in &plugins {
-        for c in p.manifest.commands.iter().filter(|c| c.toolbar) {
+        for c in app.plugins.commands(p).into_iter().filter(|c| c.toolbar) {
             let tip = format!("{}\n{} · plugin {}", c.description, c.name, p.id());
             if app.tool_button(ui, "play", &c.name, tip.trim(), false, false, ready).clicked() {
                 pick = Some((c.name.clone(), Some(p.id().to_string())));
@@ -147,8 +196,11 @@ pub fn palette_entries(app: &App) -> Vec<(String, &'static str, &'static str, Pa
         for f in &p.manifest.features {
             v.push((f.name.clone(), "Feature", "wand", PaletteAct::Feature(f.name.clone())));
         }
-        for c in &p.manifest.commands {
+        for c in app.plugins.commands(p) {
             v.push((c.name.clone(), "Plugin", "play", PaletteAct::Command(p.id().to_string(), c.name.clone())));
+        }
+        for x in app.plugins.panels(p) {
+            v.push((x.shown().to_string(), "Plugin", "settings", PaletteAct::Panel(p.id().to_string(), x.id.clone())));
         }
         for x in &p.manifest.exporters {
             v.push((format!("Export {}…", x.name), "Export", "export", PaletteAct::Exporter(p.id().to_string(), x.name.clone())));
@@ -163,15 +215,17 @@ pub enum PaletteAct {
     Feature(String),
     Command(String, String),
     Exporter(String, String),
+    Panel(String, String),
 }
 
 pub fn palette_run(app: &mut App, a: PaletteAct) {
     match a {
         PaletteAct::Manager => app.plugins.open = true,
         PaletteAct::Feature(n) => start_feature(app, &n),
+        PaletteAct::Panel(id, pn) => open_panel(app, &id, &pn),
         PaletteAct::Command(id, n) | PaletteAct::Exporter(id, n) => {
             let Some(p) = app.plugins.active().into_iter().find(|p| p.id() == id) else { return };
-            if let Some(c) = p.manifest.commands.iter().find(|c| c.name == n) {
+            if let Some(c) = app.plugins.commands(&p).into_iter().find(|c| c.name == n) {
                 let inputs = c.inputs.clone();
                 open_form(app, &p, &n, None, &inputs);
             } else if let Some(x) = p.manifest.exporters.iter().find(|x| x.name == n) {
@@ -198,7 +252,8 @@ pub fn export_menu(app: &mut App, ui: &mut Ui) {
 // ---------------------------------------------------------------- running commands and exporters
 
 fn open_form(app: &mut App, p: &Plugin, name: &str, exporter: Option<String>, inputs: &[plugin::ParamDecl]) {
-    let form = Form { plugin: p.id().to_string(), name: name.to_string(), exporter, inputs: inputs.to_vec(), values: inputs.iter().map(|i| i.default_text()).collect() };
+    let form =
+        Form { plugin: p.id().to_string(), name: name.to_string(), exporter, action: None, inputs: inputs.to_vec(), values: inputs.iter().map(|i| i.default_text()).collect() };
     if inputs.is_empty() {
         run(app, form);
     } else {
@@ -245,7 +300,8 @@ fn run(app: &mut App, form: Form) {
     let (tx, rx) = channel();
     let what = form.name.clone();
     let is_export = form.exporter.is_some();
-    let args: Vec<String> = vec![
+    let panel = form.action.as_ref().map(|_| (form.plugin.clone(), form.name.clone()));
+    let mut args: Vec<String> = vec![
         "plugin".into(),
         "run".into(),
         form.plugin.clone(),
@@ -259,6 +315,9 @@ fn run(app: &mut App, form: Form) {
         "--out".into(),
         result.display().to_string(),
     ];
+    if let Some(a) = &form.action {
+        args.extend(["--action".into(), a.clone()]);
+    }
     std::thread::spawn(move || {
         let exe = std::env::current_exe().unwrap_or_else(|_| "rcad".into());
         let r = std::process::Command::new(exe).args(&args).output();
@@ -270,7 +329,7 @@ fn run(app: &mut App, form: Form) {
             Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("it failed").to_string()),
             Err(e) => Err(e.to_string()),
         };
-        let _ = tx.send(Job::Ran { what: what.clone(), studio, out });
+        let _ = tx.send(Job::Ran { what: what.clone(), studio, panel, out });
     });
     app.plugins.busy = Some((format!("Running {}…", form.name), rx));
 }
@@ -286,7 +345,18 @@ fn finish(app: &mut App, job: Job) {
         }
         Job::Installed(Err(e)) => app.flash(format!("Couldn't install: {e}"), ToastKind::Error),
         Job::Ran { what, out: Err(e), .. } => app.flash(format!("{what}: {e}"), ToastKind::Error),
-        Job::Ran { what, studio, out: Ok((doc, v)) } => {
+        Job::Ran { what, studio, panel, out: Ok((doc, v)) } => {
+            // a panel's button: the plugin may send the panel back changed, and a message for it
+            if let Some((id, pn)) = &panel {
+                if let Some(op) = app.plugins.panels.iter_mut().find(|o| o.plugin == *id && o.panel.id == *pn) {
+                    if let Ok(new) = serde_json::from_value::<crate::plugin_proc::Panel>(v["result"]["panel"].clone()) {
+                        let keep: std::collections::HashMap<String, String> = op.panel.fields.iter().map(|f| f.name.clone()).zip(op.values.iter().cloned()).collect();
+                        op.values = new.fields.iter().map(|f| keep.get(&f.name).cloned().unwrap_or_else(|| f.default_text())).collect();
+                        op.panel = new;
+                    }
+                    op.message = v["result"]["message"].as_str().unwrap_or("").to_string();
+                }
+            }
             let said = match &v["result"] {
                 Value::String(s) if !s.is_empty() => format!(": {s}"),
                 _ => String::new(),
@@ -344,6 +414,7 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
     }
     trust_dialog(app, ctx);
     form_window(app, ctx);
+    panel_windows(app, ctx);
     manager(app, ctx);
     update_offer(app, ctx);
 }
@@ -697,5 +768,73 @@ fn manager(app: &mut App, ctx: &egui::Context) {
             app.flash(e, ToastKind::Error);
         }
         app.plugins.refresh(true);
+    }
+}
+
+// ---------------------------------------------------------------- process plugins' panels
+
+fn open_panel(app: &mut App, id: &str, panel: &str) {
+    let Some(p) = app.plugins.active().into_iter().find(|p| p.id() == id) else { return };
+    let Some(x) = app.plugins.panels(&p).into_iter().find(|x| x.id == panel) else { return };
+    if x.kind == "web" {
+        match x.address(&p) {
+            Some(url) => crate::web_pages::open_page(app, crate::web_pages::WebPage { name: x.shown().to_string(), url }),
+            None => app.flash(format!("{}: the panel has no page", x.shown()), ToastKind::Error),
+        }
+        return;
+    }
+    if !app.plugins.panels.iter().any(|o| o.plugin == id && o.panel.id == panel) {
+        let values = x.fields.iter().map(|f| f.default_text()).collect();
+        app.plugins.panels.push(OpenPanel { plugin: id.to_string(), panel: x, values, message: String::new() });
+    }
+}
+
+fn panel_windows(app: &mut App, ctx: &egui::Context) {
+    let mut close = None;
+    let mut press: Option<(usize, String)> = None;
+    let busy = app.plugins.busy.is_some();
+    for (i, op) in app.plugins.panels.iter_mut().enumerate() {
+        let mut shown = true;
+        egui::Window::new(op.panel.shown()).id(egui::Id::new(("plugin-panel", &op.plugin, &op.panel.id))).open(&mut shown).resizable(false).show(ctx, |ui| {
+            if !op.panel.text.is_empty() {
+                ui.label(&op.panel.text);
+            }
+            egui::Grid::new(("panel-fields", i)).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                for (d, v) in op.panel.fields.iter().zip(op.values.iter_mut()) {
+                    ui.label(d.shown());
+                    if d.kind == "bool" {
+                        let mut b = matches!(v.trim(), "true" | "1" | "yes");
+                        if ui.checkbox(&mut b, "").changed() {
+                            *v = b.to_string();
+                        }
+                    } else {
+                        ui.add(egui::TextEdit::singleline(v).desired_width(160.0));
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                for a in &op.panel.actions {
+                    if ui.add_enabled(!busy, egui::Button::new(if a.label.is_empty() { &a.id } else { &a.label })).clicked() {
+                        press = Some((i, a.id.clone()));
+                    }
+                }
+            });
+            if !op.message.is_empty() {
+                ui.label(RichText::new(&op.message).color(theme::muted()));
+            }
+            ui.label(RichText::new(format!("plugin {}", op.plugin)).color(theme::muted()).size(10.0));
+        });
+        if !shown {
+            close = Some(i);
+        }
+    }
+    if let Some((i, action)) = press {
+        let op = &app.plugins.panels[i];
+        let form = Form { plugin: op.plugin.clone(), name: op.panel.id.clone(), exporter: None, action: Some(action), inputs: op.panel.fields.clone(), values: op.values.clone() };
+        run(app, form);
+    }
+    if let Some(i) = close {
+        app.plugins.panels.remove(i);
     }
 }

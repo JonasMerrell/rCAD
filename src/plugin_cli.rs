@@ -15,8 +15,9 @@ const USAGE: &str = "usage:
   rcad plugin update ID                          from the index
   rcad plugin new NAME [--dir DIR]               scaffold a plugin (a feature, a command, an exporter and a test)
   rcad plugin test DIR                           load it, build every feature, run its commands, exporters and tests/
-  rcad plugin run ID NAME [--doc D] [--studio N] [--inputs JSON] [--out PATH]
-                                                 run a command (saving the document to --out or back to --doc) or an exporter (to --out)
+  rcad plugin run ID NAME [--doc D] [--studio N] [--inputs JSON] [--out PATH] [--action A]
+                                                 run a command (saving the document to --out or back to --doc), an exporter
+                                                 (to --out), or with --action a process plugin's panel button (NAME: the panel)
   rcad plugin index DIR [--archive URL]          write DIR/index.json from the plugins in DIR's folders
   rcad plugin docs                               the plugin.toml and script API reference (Markdown)";
 
@@ -66,7 +67,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     let store = Store::user();
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    let pos = positional(rest, &["--dir", "--doc", "--studio", "--inputs", "--out", "--archive"]);
+    let pos = positional(rest, &["--dir", "--doc", "--studio", "--inputs", "--out", "--archive", "--action"]);
     let need = |i: usize, what: &str| pos.get(i).cloned().ok_or_else(|| format!("give {what}\n{USAGE}"));
     match sub {
         "list" => {
@@ -171,6 +172,20 @@ fn run_one(store: &Store, id: &str, name: &str, rest: &[String]) -> Result<i32, 
         }
     }
     let out = opt(rest, "--out");
+    if p.manifest.process.is_some() {
+        // a process plugin: a command, or with --action a panel's button
+        let caps = store.caps_or_ask(&p)?;
+        let r = match opt(rest, "--action") {
+            Some(a) => crate::plugin_proc::panel_action(&p, &caps, name, &a, &mut s, &inputs)?,
+            None => crate::plugin_proc::run_command(&p, &caps, name, &mut s, &inputs)?,
+        };
+        let target = out.or(doc);
+        if let Some(t) = &target {
+            s.call("save_document", &json!({"path": t}))?;
+        }
+        println!("{}", json!({"result": r.result, "printed": r.log, "saved": target}));
+        return Ok(0);
+    }
     if let Some(c) = p.manifest.commands.iter().find(|c| c.name == name) {
         let (mut s, r) = plugin::run_command(&p, c, s, &inputs);
         let (v, log) = r?;
@@ -291,6 +306,11 @@ fn test(dir: &Path) -> Result<i32, String> {
     // commands on a new document, exporters on the first feature's document
     for c in &m.commands {
         let what = format!("command {}", c.name);
+        if p.has("agent") {
+            // it asks Claude: that needs a sign-in and costs the user's usage, so not in a test run
+            line(json!({"test": what, "ok": true, "skipped": "it asks the agent; run it by hand (rcad plugin run)"}));
+            continue;
+        }
         let mut s = Session::new();
         if let Err(e) = s.call("new_document", &json!({})) {
             fail(&what, e);
@@ -318,6 +338,42 @@ fn test(dir: &Path) -> Result<i32, String> {
             Ok((t, _)) if !t.is_empty() => line(json!({"test": what, "ok": true, "bytes": t.len()})),
             Ok(_) => fail(&what, "it wrote an empty file".into()),
             Err(e) => fail(&what, e),
+        }
+    }
+    // a process plugin: the handshake, every command and every form panel's buttons
+    if m.process.is_some() {
+        match store.caps_or_ask(&p) {
+            Err(e) => fail("handshake", e),
+            Ok(caps) => {
+                line(json!({"test": "handshake", "ok": true, "protocol": crate::plugin_proc::PROTOCOL, "commands": caps.commands.len(), "panels": caps.panels.len()}));
+                for c in &caps.commands {
+                    let what = format!("command {}", c.name);
+                    let mut s = Session::new();
+                    let r = s.call("new_document", &json!({})).and_then(|_| crate::plugin_proc::run_command(&p, &caps, &c.name, &mut s, &Default::default()));
+                    match r {
+                        Ok(o) => line(json!({"test": what, "ok": true, "result": o.result})),
+                        Err(e) => fail(&what, e),
+                    }
+                }
+                for pn in caps.panels.iter().filter(|x| x.kind == "form") {
+                    for a in &pn.actions {
+                        let what = format!("panel {} action {}", pn.id, a.id);
+                        let mut s = Session::new();
+                        let r = s.call("new_document", &json!({})).and_then(|_| crate::plugin_proc::panel_action(&p, &caps, &pn.id, &a.id, &mut s, &Default::default()));
+                        match r {
+                            Ok(o) => line(json!({"test": what, "ok": true, "result": o.result})),
+                            Err(e) => fail(&what, e),
+                        }
+                    }
+                }
+                for pn in caps.panels.iter().filter(|x| x.kind == "web") {
+                    let what = format!("panel {}", pn.id);
+                    match pn.address(&p) {
+                        Some(a) if !a.starts_with("file://") || p.dir.join(&pn.file).is_file() => line(json!({"test": what, "ok": true, "address": a})),
+                        _ => fail(&what, "a web panel needs a url or an existing file".into()),
+                    }
+                }
+            }
         }
     }
     // the plugin's own tests
@@ -466,6 +522,10 @@ pub fn docs() -> String {
     crate::script_api::register_io(&mut files);
     let mut net = rhai::Engine::new();
     plugin::register_network(&mut net);
+    let mut agent = rhai::Engine::new();
+    crate::script_doc::register(&mut agent);
+    let doc_only = signatures(&agent);
+    plugin::register_agent(&mut agent);
     let feat = signatures(&feature);
     let cmd: Vec<String> = signatures(&command).into_iter().filter(|s| !feat.contains(s)).collect();
     let io: Vec<String> = signatures(&files).into_iter().filter(|s| !feat.contains(s) && !cmd.contains(s)).collect();
@@ -479,7 +539,7 @@ pub fn docs() -> String {
         out.push_str(&format!("| `{k}` | {d} |\n"));
     }
     out.push_str(&format!(
-        "\nParameter kinds: {}. `text` is for command and exporter forms only.\n\n",
+        "\nParameter kinds: {}. `text` and `image` (a picture the user picks; the value is its path) are for command and exporter forms only.\n\n",
         plugin::PARAM_KINDS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
     ));
     out.push_str("## Script API\n\nSee SCRIPTING.md in the rCAD repository for what each function does; these are the signatures rCAD has.\n\n");
@@ -487,6 +547,11 @@ pub fn docs() -> String {
     out.push_str(&format!("### Commands and exporters: the document ({} functions)\n\n`doc` is the open document (`Document`); `inputs` is a map of the form's values, each also a variable. `doc.tool(name, args)` runs any MCP tool (see AGENTS.md); tools that read or write files need the `files` permission. An exporter returns the file's text.\n\n{}\n", cmd.len(), list(&cmd)));
     out.push_str(&format!("### With `files` ({} functions)\n\n{}\n", io.len(), list(&io)));
     out.push_str(&format!("### With `network`\n\n{}\n", list(&signatures(&net))));
+    let ag: Vec<String> = signatures(&agent).into_iter().filter(|s| !doc_only.contains(s)).collect();
+    out.push_str(&format!(
+        "### With `agent`\n\n`doc.agent(prompt[, #{{images: [...], effort}}])` asks Claude, with the user's sign-in, to work on the document with rCAD's tools; its changes come back into `doc` and it returns Claude's reply. Pictures must come from the command's `image` inputs (or the plugin has `files`).\n\n{}\n",
+        list(&ag)
+    ));
     out
 }
 

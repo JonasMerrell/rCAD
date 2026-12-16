@@ -52,3 +52,50 @@ network, whatever the plugin asks for. Commands and exporters run in a child pro
 `rcad plugin test` installs the plugin into a scratch settings folder, builds every feature with
 its defaults, saves each document, removes the plugin and checks that they rebuild the same, runs
 every command and exporter, then `tests/*.rhai` (`rcad script`) and `tests/*.json` (`rcad run`).
+
+## External-process plugins (level 2)
+
+A plugin can also be a program in any language: `permissions = ["process"]` and
+
+```toml
+[process]
+command = ["python3", "main.py"]   # run in the plugin's folder
+```
+
+rCAD talks JSON-RPC 2.0 to it over stdin/stdout, one message per line, like an MCP server
+(`src/plugin_proc.rs` has the whole protocol):
+
+1. `initialize` `{protocol: "rcad-plugin/1", rcad: {version}, capabilities}` → the plugin answers with
+   its `protocol`, `plugin: {name, version}` and `capabilities: {commands, panels}`. A different
+   major version is refused with a message saying which rCAD speaks.
+2. `command/run` `{name, inputs}` and `panel/action` `{panel, action, values}`; while it works the plugin
+   may ask `tools/list` and `tools/call` `{name, arguments}` (rCAD's MCP tools, on the open document)
+   and send `log` notifications. A panel action may answer with a changed `panel`.
+3. `exit`.
+
+Panels are a declarative form (`kind: "form"`: `fields` like command inputs, `actions` as buttons) or
+a web page (`kind: "web"`: a `url`, or a `file` in the plugin's folder) shown in rCAD's web viewer.
+
+The program is started for each command or button press and stopped after it, never before the
+plugin is trusted; what it offers is asked when it is trusted and kept in plugins.json. A program can
+do anything the user can, which the trust dialog says. `bolt-circle` in rcad-plugins is a Python
+example with a reusable helper, `rcad_plugin.py`.
+
+## Plugins that ask the agent
+
+A command can hand work to Claude: with the `agent` permission its script gets
+`doc.agent(prompt[, #{images: [...], effort: "high"}])`. That runs the in-app chat's worker
+(`rcad chat`, with the user's own sign-in from rCAD's Claude settings) on a copy of the document
+with every rCAD tool and the installed plugins' features; Claude's changes come back into `doc` (so
+the whole command is still one undo step) and the call returns its reply.
+
+Command forms can have `image` inputs: the user picks a picture, the script gets its path, and only
+those pictures can go to the agent (unless the plugin also has `files`). `requires = ["gridfinity"]`
+in `[plugin]` names plugins its commands use; a command fails with a clear message when one isn't
+installed and trusted. The trust dialog says the plugin uses the user's Claude usage.
+
+`photo-holders` in rcad-plugins is the example: *Gridfinity bin from a photo* and *HSW holder from a
+photo* take a photo of a tool next to a ruler, and Claude measures the tool, adds a solid
+Gridfinity bin (or an HSW insert) and cuts a pocket (or builds a holder) shaped like it, as ordinary
+features. `rcad plugin test` skips agent commands (they need a sign-in and cost usage); run them
+by hand with `rcad plugin run`.

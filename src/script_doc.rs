@@ -57,6 +57,11 @@ impl Doc {
         Doc(Rc::new(RefCell::new(s)))
     }
 
+    /// Work on the session directly (a plugin's agent request hands it the whole document).
+    pub fn with_session<T>(&self, f: impl FnOnce(&mut Session) -> T) -> T {
+        f(&mut self.0.borrow_mut())
+    }
+
     /// The session back, once the script is done with it.
     pub fn into_session(self) -> Session {
         match Rc::try_unwrap(self.0) {
