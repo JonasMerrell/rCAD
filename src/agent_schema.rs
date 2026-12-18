@@ -491,7 +491,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         ("create_cam" | "edit_cam", "tilt") => xy("3+2 tilt [about X, about Y], degrees"),
         ("create_cam" | "edit_cam", "axis") => xyz("part direction to point at the spindle (instead of orient and tilt)"),
         ("create_cam" | "edit_cam", "stock") => fields(
-            json!({"side": t("number", "margin around the part, mm"), "top": t("number", "margin above, mm"), "bottom": t("number", "margin below, mm"), "size": json!({"type": ["array", "null"], "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "fixed size [x, y, z] instead of margins"}), "material": t("string", "stock material (Aluminium, Brass, Mild steel, Stainless steel, Plastic, Hardwood, Softwood / MDF, Foam)"), "standard_size": t("boolean", "set size to the smallest standard plate or bar the part fits in, with the part's stock allowances (set_part stock), faced evenly top and bottom")}),
+            json!({"side": t("number", "margin around the part, mm"), "top": t("number", "margin above, mm"), "bottom": t("number", "margin below, mm"), "size": json!({"type": ["array", "null"], "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "fixed size [x, y, z] instead of margins"}), "material": t("string", "stock material (Aluminium (default, 6061), Brass, Copper, Mild steel, A36 steel, Stainless steel, Plastic, Hardwood, Softwood / MDF, Foam): sets the cutting model (kc1, mc) and the suggested speeds"), "standard_size": t("boolean", "set size to the smallest standard plate or bar the part fits in, with the part's stock allowances (set_part stock), faced evenly top and bottom")}),
             &[],
             "stock margins or size, and material",
         ),
@@ -908,7 +908,7 @@ pub(super) fn complete(tools: &mut [Value]) {
         let mut extra = extra;
         // fields serde leaves out at their defaults, so serde_fields can't see them
         let hidden: &[(&str, &str)] = match name.as_str() {
-            "cam_tool" => &[("tapping_head", "boolean"), ("reverse_ratio", "number"), ("neck_length", "number")],
+            "cam_tool" => &[("tapping_head", "boolean"), ("reverse_ratio", "number"), ("neck_length", "number"), ("coating", "string")],
             "create_cam" | "edit_cam" => &[("stay_down", "boolean"), ("feed_schedule", "boolean"), ("feed_target", "number")],
             "cam_op" => &[
                 ("chip_thinning", "boolean"),

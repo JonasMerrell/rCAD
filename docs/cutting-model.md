@@ -31,7 +31,19 @@ removed and the deepest cut.
 
 - Specific cutting force kc(h) = kc1 · h^(−mc), h in mm (floored at 0.005 mm; thinner is rubbing).
   6061-T6: kc1 = 700 N/mm², mc = 0.25 (Sandvik CMC N1.2 class, rounded). Other materials in
-  `cam_cutting::material`; the stock's material picks them.
+  `cam_cutting::material`; the stock's material picks them (`cam_info` `stock.cutting` shows which).
+- **A36** (stock "A36 steel", or any name with A36, S235 or S275): kc1 = 1800 N/mm², mc = 0.25, kr = 0.45.
+  Sandvik's table gives unalloyed low-carbon steel (P1.1, C < 0.25 %) 1500 / 0.25 at a 0° rake
+  ([Sandvik, Specific cutting force](https://www.sandvik.coromant.com/en-gb/knowledge/materials/specific-cutting-force);
+  reproduced in [Wikipedia, Cutting force](https://en.wikipedia.org/wiki/Cutting_force_(machining))); A36's
+  strength reaches S275's, and German Kienzle tables put S235 at about 1700-1800 and E295 near 2000. 1800 sits
+  20 % over Sandvik's base, on the safe side for a stall check; Sandvik's 0.25 slope gives a higher kc at the thin
+  chips of adaptive roughing than the tables' 0.17. Uncalibrated: the first A36 cuts on the DMC2 should be
+  added to the calibration below. Speeds: 135 m/min for coated carbide (4500 rpm on a 3/8"), 0.034 mm/tooth on
+  the 3/8", stepover 0.07 × D for flat and bull end mills in any steel.
+- Coatings: a tool's `coating` (or one named in its name: "… DLC …", "… AlTiN …") is checked against the
+  stock: DLC, ZrN or TiB2 in steel or iron is an operation warning (carbon coatings break down on hot iron
+  chips; AlTiN / TiAlN / AlCrN are the steel coatings). There is no heat or tool-life model.
 - Teeth in the cut: z·φ/2π on average.
 - Mean tangential force F_t = kc(h_m) · ap · h_m · z·φ/2π. Straight-tooth peak F_peak = kc(h_max)·ap·h_max·⌈z·φ/2π⌉
   (kept as an upper bound).
@@ -41,10 +53,27 @@ removed and the deepest cut.
 
 ## The spindle
 
-VFD spindle: rated electrical input P_in at its rated speed, efficiency η (shaft power = η·P_in), constant
-torque below rated speed, so the power available at n is η·P_in·min(1, n/n_rated). Machine config
-(`Machine::spindle_power`, `spindle_efficiency`, `spindle_rated_rpm`); unset means 1.5 kW, 0.78, 24000 rpm,
-reported as assumed. The DMC2: 1.5 kW input, about 1170 W at the shaft; 490 W at 10 000 rpm.
+VFD spindle: rated electrical input P_in at its rated speed, efficiency η (shaft power = η·P_in). Below the
+rated speed the torque is constant, so the power available at n is η·P_in·n/n_rated (or the torque falls further
+to `spindle_low_torque` at `spindle_low_rpm`); above it the power falls as (n_rated/n)^`spindle_above_rated` (a
+VFD at its voltage ceiling). Cuts are held to `spindle_never_exceed` (a problem past it) and `spindle_caution` of
+that. Machine config (`Machine::spindle_power`, `spindle_efficiency`, `spindle_rated_rpm`, …); unset means
+1.5 kW, 0.78, 24000 rpm, reported as assumed. `cam_info` `spindle_curve` lists the never-exceed and caution
+power (and the caution torque) at a few speeds.
+
+The DMC2 (F004 = 150, its jobs' machine block: 2600 W × 0.43 = 1118 W at 9000 rpm, above 0.76, never-exceed
+0.85, caution 0.76):
+
+| rpm | never-exceed W | caution W | caution N·m |
+|---|---|---|---|
+| 3000 | 317 | 283 | 0.90 |
+| 4500 | 475 | 425 | 0.90 |
+| 9000 | 950 | 850 | 0.90 |
+| 12000 | 764 | 683 | 0.54 |
+| 24000 | 451 | 403 | 0.16 |
+
+Under the 9000 rpm knee that is the measured (2026-11-18) 1.0 N·m at most and 0.9 usable, so steel at 4500 rpm
+is held to about 425 W, not 9k's 850.
 
 ## The tool
 

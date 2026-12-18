@@ -2623,6 +2623,27 @@ fn tool_params(app: &mut App, ui: &mut Ui, id: u64) {
             ui.radio_value(&mut t.material, m.to_string(), m);
         }
     });
+    row(ui, "Coating", |ui| {
+        let shown = if t.coating.is_empty() {
+            let from_name = t.coating();
+            if from_name.is_empty() {
+                "not given".to_string()
+            } else {
+                format!("{from_name} (from the name)")
+            }
+        } else {
+            t.coating.clone()
+        };
+        egui::ComboBox::from_id_salt("cam-coating").width(fw(ui, 170.0)).selected_text(shown).show_ui(ui, |ui| {
+            ui.selectable_value(&mut t.coating, String::new(), "from the name");
+            for c in cam::COATINGS {
+                ui.selectable_value(&mut t.coating, c.to_string(), c);
+            }
+        });
+    });
+    if let Some(p) = cam::coating_problem(t, &material) {
+        ui.label(RichText::new(p).color(theme::warn()).size(11.0));
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("CUTTING DATA").color(theme::muted()).size(11.0).strong());
