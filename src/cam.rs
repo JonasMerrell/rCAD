@@ -226,6 +226,11 @@ pub struct Tool {
     pub neck_length: f64,
     /// "carbide", "hss" or "cobalt"
     pub material: String,
+    /// The edge coating: "DLC", "AlTiN", "TiAlN", "AlCrN", "TiCN", "TiN", "ZrN", "TiB2", "uncoated"; empty = not
+    /// given, then read from the name ("3/8 4 FLUTE AlTiN …", see `Tool::coating`). The setup warns about a
+    /// coating that doesn't suit its stock (DLC in steel).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub coating: String,
     /// Coolant for this tool; `Auto` = the setup's.
     #[serde(deserialize_with = "coolant_or_bool")]
     pub coolant: Coolant,
@@ -277,6 +282,7 @@ impl Default for Tool {
             neck_diameter: 0.0,
             neck_length: 0.0,
             material: "carbide".into(),
+            coating: String::new(),
             coolant: Coolant::Auto,
             tapping_head: false,
             reverse_ratio: 1.75,
@@ -292,7 +298,20 @@ impl Default for Tool {
     }
 }
 
+/// Edge coatings `Tool::coating` knows, by the name they are sold under.
+pub const COATINGS: [&str; 9] = ["DLC", "AlTiN", "TiAlN", "AlCrN", "TiCN", "TiN", "ZrN", "TiB2", "uncoated"];
+
 impl Tool {
+    /// The tool's coating: `coating` when set, else a coating named as a word in the tool's name ("3/8 3 FLUTE
+    /// DLC 1in LOC" → DLC; Jonas's library and the Fusion CSV only say it there), else "".
+    pub fn coating(&self) -> String {
+        let canon = |w: &str| COATINGS.iter().find(|c| c.eq_ignore_ascii_case(w.trim())).map(|c| c.to_string());
+        if !self.coating.trim().is_empty() {
+            return canon(&self.coating).unwrap_or_else(|| self.coating.trim().to_string());
+        }
+        self.name.split(|c: char| !c.is_ascii_alphanumeric()).find_map(canon).unwrap_or_default()
+    }
+
     pub fn radius(&self) -> f64 {
         self.diameter / 2.0
     }
@@ -498,11 +517,20 @@ pub fn fmt_mm(v: f64) -> String {
 // ---------------------------------------------------------------- feeds and speeds
 
 /// Stock materials with a cutting speed (m/min, carbide) and a chip load factor.
-pub const MATERIALS: [(&str, f64, f64); 9] = [
+///
+/// A36 (ASTM A36 structural plate, about S235/S275: C ≤ 0.26 %, 400-550 MPa, 120-160 HB) is its own entry,
+/// for coated carbide (AlTiN): 135 m/min is 4500 rpm on a 3/8" (9.525 mm) end mill, the bottom of the
+/// 120-200 m/min the end mill makers give coated carbide in low-carbon steel (Harvey Tool, Kennametal and
+/// Sandvik ISO P1 speed charts), chosen there because the DMC2's spindle is torque-limited under 9000 rpm and
+/// a slower spindle with a thicker chip is what keeps the power down. The factor 0.7 gives
+/// 0.008·D^0.8·0.7 ≈ 0.034 mm/tooth on the 3/8" (0.03-0.04 is the makers' range for that size at a
+/// light, adaptive stepover).
+pub const MATERIALS: [(&str, f64, f64); 10] = [
     ("Aluminium", 300.0, 1.0),
     ("Brass", 200.0, 0.9),
     ("Copper", 150.0, 0.7),
     ("Mild steel", 120.0, 0.6),
+    ("A36 steel", 135.0, 0.7),
     ("Stainless steel", 80.0, 0.45),
     ("Plastic", 250.0, 1.3),
     ("Hardwood", 400.0, 1.6),
@@ -510,8 +538,53 @@ pub const MATERIALS: [(&str, f64, f64); 9] = [
     ("Foam", 600.0, 3.0),
 ];
 
+/// The `MATERIALS` entry a stock material name stands for: its own name, or for steel written another way
+/// ("A36", "ASTM A36 plate", "S275", "1018", "304 stainless") the steel entry, so a steel stock never falls
+/// back to aluminium's speeds. Other unknown names stay unknown (aluminium's numbers, as before).
+pub fn material_entry(name: &str) -> Option<&'static str> {
+    if let Some(m) = MATERIALS.iter().find(|m| m.0.eq_ignore_ascii_case(name.trim())) {
+        return Some(m.0);
+    }
+    let n = name.to_ascii_lowercase();
+    if is_a36(&n) {
+        Some("A36 steel")
+    } else if n.contains("stainless") || n.contains("304") || n.contains("316") || n.contains("303") {
+        Some("Stainless steel")
+    } else if n.contains("steel") || n.contains("1018") || n.contains("1020") || n.contains("1045") || n.contains("12l14") {
+        Some("Mild steel")
+    } else {
+        None
+    }
+}
+
+/// ASTM A36 or its European neighbours S235 / S275 (lower case; not A360, a casting aluminium).
+pub(crate) fn is_a36(lower: &str) -> bool {
+    ["a36", "s235", "s275"].iter().any(|k| lower.match_indices(k).any(|(i, _)| !lower[i + k.len()..].starts_with(|c: char| c.is_ascii_digit())))
+}
+
+/// Steel or iron stock (what DLC coatings don't suit).
+pub fn is_ferrous(material: &str) -> bool {
+    material_entry(material).is_some_and(|m| m.contains("steel")) || material.to_ascii_lowercase().contains("iron")
+}
+
 fn material(name: &str) -> (f64, f64) {
-    MATERIALS.iter().find(|m| m.0.eq_ignore_ascii_case(name)).map(|m| (m.1, m.2)).unwrap_or((300.0, 1.0))
+    material_entry(name).and_then(|n| MATERIALS.iter().find(|m| m.0 == n)).map(|m| (m.1, m.2)).unwrap_or((300.0, 1.0))
+}
+
+/// Why a tool's coating doesn't suit the stock, if it doesn't: DLC (and the other aluminium coatings, ZrN and
+/// TiB2) in steel. DLC is carbon: in contact with hot steel chips the carbon diffuses into the iron and it
+/// oxidises from about 350-400 °C, so the coating is gone within minutes; makers rate DLC end mills for
+/// non-ferrous metals and plastics only. AlTiN / TiAlN / AlCrN (oxidation 800-900 °C+) are the steel coatings.
+pub fn coating_problem(tool: &Tool, stock: &str) -> Option<String> {
+    let c = tool.coating();
+    if !is_ferrous(stock) || !["DLC", "ZrN", "TiB2"].contains(&c.as_str()) {
+        return None;
+    }
+    Some(format!(
+        "T{} is {c} coated, an aluminium coating: in {} the heat strips it (carbon reacts with hot iron) and the tool wears out within minutes; use an AlTiN (or TiAlN / AlCrN) coated tool",
+        tool.number,
+        stock.to_lowercase()
+    ))
 }
 
 /// The cutting speed (m/min) a tool is made for in a stock material: carbide's, or about a third of it for HSS
@@ -581,6 +654,9 @@ pub fn suggest(tool: &mut Tool, stock: &str, max_rpm: f64, min_rpm: f64) {
     tool.stepover = match tool.kind {
         ToolKind::FaceMill => 0.7,
         ToolKind::Ball | ToolKind::TaperedBall => 0.15,
+        // steel: a light, adaptive-style stepover (0.67 mm on a 3/8"), never a near-slot; on a spindle short of
+        // torque the radial cut is what has to stay small
+        ToolKind::Flat | ToolKind::Bull if is_ferrous(stock) => 0.07,
         _ => 0.4,
     };
 }
@@ -1404,7 +1480,8 @@ pub struct Machine {
     #[serde(default)]
     pub spindle_caution: f64,
     /// Under the rated speed the spindle's pull-out torque falls to `spindle_low_torque` of the rated torque at
-    /// `spindle_low_rpm`, in a straight line (0: constant torque). The DMC2: 0.51 at 12000.
+    /// `spindle_low_rpm`, in a straight line (0: constant torque). The DMC2 since F004 = 150 (rated 9000): 0, constant
+    /// torque under the knee (measured 2026-11-18: about 1.0 N·m at pull-out, 0.9 usable).
     #[serde(default)]
     pub spindle_low_rpm: f64,
     #[serde(default)]
@@ -2248,6 +2325,50 @@ pub fn new_setup(name: String, studio: usize, cams: &[Cam], saved: Option<Machin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Jonas's 3/8" end mills (2026-12-18): T8 3-flute DLC for aluminium, T9 4-flute AlTiN for A36.
+    fn three_eighths(name: &str, flutes: u32) -> Tool {
+        Tool { name: name.into(), number: flutes + 5, diameter: 9.525, flutes, shank_diameter: 9.525, flute_length: 25.4, stickout: 32.0, ..Default::default() }
+    }
+
+    #[test]
+    fn a36_stock_and_the_coating_rules() {
+        // steel written any way never falls back to aluminium's speeds
+        let names = [("A36 steel", "A36 steel"), ("ASTM A36 plate", "A36 steel"), ("S275", "A36 steel"), ("1018", "Mild steel"), ("304 stainless", "Stainless steel")];
+        for (n, e) in names.into_iter().chain([("mild STEEL", "Mild steel")]) {
+            assert_eq!(material_entry(n), Some(e), "{n}");
+        }
+        assert_eq!(material_entry("6061-T6"), None);
+        assert_eq!(material("6061-T6"), material("Aluminium"));
+        assert!(is_ferrous("A36 steel") && is_ferrous("cast iron") && !is_ferrous("Aluminium") && !is_ferrous("Brass"));
+        assert!(is_metal("A36 steel"));
+        // the coating from the name, or set
+        let t8 = three_eighths("3/8 3 FLUTE DLC 1in LOC", 3);
+        let mut t9 = three_eighths("3/8 4 FLUTE AlTiN 1in LOC (steel)", 4);
+        assert_eq!((t8.coating(), t9.coating()), ("DLC".to_string(), "AlTiN".to_string()));
+        assert_eq!(three_eighths("TITANIUM", 4).coating(), "");
+        t9.coating = "tialn".into();
+        assert_eq!(t9.coating(), "TiAlN");
+        // DLC in steel is warned about, AlTiN isn't, and DLC in aluminium isn't
+        assert!(coating_problem(&t8, "A36 steel").is_some_and(|w| w.contains("T8") && w.contains("AlTiN")));
+        assert!(coating_problem(&t9, "A36 steel").is_none());
+        assert!(coating_problem(&t8, "Aluminium").is_none() && coating_problem(&t8, "6061-T6").is_none());
+        // suggested cutting data for T9 in A36: 4500 rpm, 0.03-0.04 mm/tooth
+        let mut t9 = three_eighths("3/8 4 FLUTE AlTiN 1in LOC (steel)", 4);
+        suggest(&mut t9, "A36 steel", 24000.0, 0.0);
+        let fz = t9.feed / (t9.rpm * 4.0);
+        assert_eq!(t9.rpm, 4500.0);
+        assert!((0.03..=0.04).contains(&fz), "{fz}");
+        assert!((0.5..=0.8).contains(&(t9.stepover * t9.diameter)), "{}", t9.stepover);
+        // and aluminium's suggestion is what it was
+        let mut a = three_eighths("x", 3);
+        suggest(&mut a, "Aluminium", 24000.0, 0.0);
+        let mut b = three_eighths("x", 3);
+        suggest(&mut b, "6061-T6", 24000.0, 0.0);
+        assert_eq!((a.rpm, a.feed, a.stepdown, a.stepover), (b.rpm, b.feed, b.stepdown, b.stepover));
+        assert_eq!(a.stepover, 0.4);
+        assert_eq!(a.rpm, 10000.0);
+    }
 
     #[test]
     fn feeds_follow_the_capped_spindle_and_the_top_feed() {

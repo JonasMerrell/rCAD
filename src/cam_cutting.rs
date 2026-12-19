@@ -15,6 +15,14 @@ pub struct Material {
     pub radial: f64,
 }
 
+/// Whether `material` knows the name (rather than falling back to aluminium).
+pub fn known_material(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let metals = "7075 2024 6061 6082 5083 alu brass bronze stainless 304 316 steel 1018 1045 a36 s235 s275";
+    let others = "delrin pom acetal plastic hdpe acrylic wood mdf";
+    metals.split(' ').chain(others.split(' ')).any(|k| n.contains(k))
+}
+
 pub fn material(name: &str) -> Material {
     let n = name.to_ascii_lowercase();
     let m = |kc1, mc, radial| Material { kc1, mc, radial };
@@ -26,6 +34,16 @@ pub fn material(name: &str) -> Material {
         m(780.0, 0.18, 0.4)
     } else if n.contains("stainless") || n.contains("304") || n.contains("316") {
         m(2000.0, 0.21, 0.5)
+    } else if crate::cam::is_a36(&n) {
+        // ASTM A36 structural plate (≈ S235JR / S275JR: C ≤ 0.26 %, Rm 400-550 MPa, 120-160 HB), ISO P1.
+        // Sandvik Coromant's Kienzle data for unalloyed low-carbon steel (CMC 01.1 / MC P1.1, C < 0.25 %):
+        // kc1 1500 N/mm², mc 0.25, valid for a 0° rake (Sandvik, "Specific cutting force",
+        // sandvik.coromant.com/en-gb/knowledge/materials/specific-cutting-force; the table reproduced at
+        // en.wikipedia.org/wiki/Cutting_force_(machining)). A36's strength reaches S275's, and German Kienzle
+        // tables (Tabellenbuch Metall, König/Klocke) put S235/St 37 at about 1700-1800 and E295/St 50 near
+        // 2000: 1800 is taken, 20 % over Sandvik's base value, on the safe side for a stall check, with
+        // Sandvik's 0.25 slope (higher kc at the thin chips of adaptive roughing than the tables' 0.17).
+        m(1800.0, 0.25, 0.45)
     } else if n.contains("steel") || n.contains("1018") || n.contains("1045") {
         m(1700.0, 0.25, 0.45)
     } else if n.contains("delrin") || n.contains("pom") || n.contains("acetal") || n.contains("plastic") || n.contains("hdpe") || n.contains("acrylic") {
@@ -558,6 +576,42 @@ mod tests {
         assert!(at(1.0, 6.0, 2400.0, 24000.0).worst > 1.0);
         // under the rated speed the torque stays: 6k has two thirds of 9k's power
         assert!((l.available(6000.0) / l.available(9000.0) - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    /// A36 plate: its own Kienzle numbers (not aluminium's fallback), 6061 unchanged, and on the DMC2 under the
+    /// 9000 rpm knee the spindle is torque-limited: at 4500 rpm half of 9k's power, about 1.0 N·m at the
+    /// never-exceed and 0.9 at the caution (Jonas's 2026-11-18 ladders: 0.9 usable, about 1.0 at most).
+    #[test]
+    fn a36_on_the_dmc2_is_held_to_the_torque_limit() {
+        for n in ["A36 steel", "A36", "ASTM A36 plate", "S275JR", "s235"] {
+            assert_eq!(material(n), Material { kc1: 1800.0, mc: 0.25, radial: 0.45 }, "{n}");
+        }
+        assert_eq!(material("6061-T6"), Material { kc1: 700.0, mc: 0.25, radial: 0.35 });
+        assert_eq!(material("Aluminium"), material("6061-T6"));
+        assert_eq!(material("A360 aluminium"), material("6061-T6"));
+        assert!(known_material("A36 steel") && !known_material("unobtainium"));
+        let l = Limits { power: 1118.0, rated_rpm: 9000.0, low_rpm: 0.0, low_torque: 0.0, above: 0.76, never_exceed: 0.85, caution: 0.76, force: 700.0, deflection: 0.06 };
+        let nm = |w: f64, rpm: f64| w / (2.0 * PI * rpm / 60.0);
+        let (ne, ca) = (l.available(4500.0) * l.never_exceed, l.available(4500.0) * l.caution);
+        assert!((ne - 475.0).abs() < 2.0 && (ca - 425.0).abs() < 2.0, "{ne} {ca}");
+        assert!((nm(ne, 4500.0) - 1.0).abs() < 0.02 && (nm(ca, 4500.0) - 0.9).abs() < 0.02);
+        // the same torque at every speed under the knee, not 9k's 850 W
+        assert!((nm(l.available(3000.0), 3000.0) - nm(l.available(9000.0), 9000.0)).abs() < 1e-9);
+        // T9, the 3/8" 4-flute AlTiN, 32 out, at 4500 rpm and 0.035 mm/tooth (630 mm/min): an adaptive cut 0.67 wide
+        let t9 = ToolGeom { diameter: 9.525, flutes: 4, stickout: 32.0, flute_length: 25.4, shank: 9.525, ..t24() };
+        let a36 = material("A36 steel");
+        let at = |ae: f64, ap: f64| {
+            let c = cut(&t9, &a36, ae, ap, 630.0, 4500.0, ae * ap);
+            (c, use_of(&c, &t9, &l, 4500.0, false))
+        };
+        // 0.67 x 9: about 380 W, under the 425 W caution; 1 x 12 is past the never-exceed (and a slot far past)
+        let (c, u) = at(0.67, 9.0);
+        assert!(c.power > 330.0 && c.power < ca && u.worst < 1.0, "{c:?} {u:?}");
+        assert!(at(1.0, 12.0).1.power > l.never_exceed, "{:?}", at(1.0, 12.0));
+        assert!(at(9.525, 3.0).1.worst > 1.0);
+        // the same cut in 6061 takes 700/1800 of the force
+        let al = cut(&t9, &material("6061-T6"), 0.67, 9.0, 630.0, 4500.0, 0.67 * 9.0);
+        assert!((al.power / c.power - 700.0 / 1800.0).abs() < 1e-9);
     }
 
     /// Chips pile up in a deep pocket, not on an open edge; thin chips stay more than thick ones; coolant
