@@ -1089,6 +1089,8 @@ impl App {
 
     pub fn save_to(&mut self, p: std::path::PathBuf) {
         self.sync_ws();
+        #[cfg(feature = "cam")]
+        self.ws.refresh_machines();
         let json = serde_json::to_string_pretty(&self.ws).map_err(|e| e.to_string());
         match json.and_then(|j| crate::session::write_atomic(&p, j.as_bytes()).map_err(|e| e.to_string())) {
             Ok(()) => {

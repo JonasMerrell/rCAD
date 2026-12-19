@@ -2218,11 +2218,18 @@ fn machine_path() -> Option<std::path::PathBuf> {
 }
 
 /// The machine the user saved (~/.config/cad-rust-app/machine.json).
+/// The machine new setups start from: the default machine's settings (`machine_file`), else the old
+/// ~/.config/cad-rust-app/machine.json.
 pub fn load_machine() -> Option<MachineSettings> {
-    machine_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok())
+    crate::machine_file::default_settings().or_else(|| machine_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()))
 }
 
+/// Keep a setup's machine settings: in its machine's file when it names an installed machine (which becomes the
+/// default), else in ~/.config/cad-rust-app/machine.json.
 pub fn save_machine(m: &MachineSettings) -> Result<std::path::PathBuf, String> {
+    if let Some(r) = crate::machine_file::save_settings(m) {
+        return r;
+    }
     let p = machine_path().ok_or("no config folder (HOME isn't set)")?;
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&p, serde_json::to_string_pretty(m).unwrap_or_default()).map_err(|e| e.to_string())?;

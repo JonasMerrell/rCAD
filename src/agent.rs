@@ -496,6 +496,8 @@ impl Session {
             "save_document" => {
                 let path = a.get("path").and_then(|p| p.as_str()).map(String::from).or(self.path.clone()).ok_or("give a path")?;
                 self.sync();
+                #[cfg(feature = "cam")]
+                self.ws.refresh_machines();
                 write_out(&path, self.ws.to_json())?;
                 if self.path.as_deref() != Some(path.as_str()) {
                     self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));

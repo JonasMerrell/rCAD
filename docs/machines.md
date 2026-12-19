@@ -48,6 +48,34 @@ A setup's `machine.model` names the machine model:
   the migration still find their machine;
 - a path to a machine `.json` file (old layout) or to a machine folder, for scripts and examples.
 
+## Documents and machines
+
+A setup keeps its own copy of the machine settings (post, spindle, feeds, limits), as it always has, and
+names the model in `machine.model`. Saving a document also keeps a copy of every machine model its
+setups use, in the document's `machines` list:
+
+```json
+"machines": [{"reference": "DMC2", "id": "DMC2", "revision": 7, "name": "DMC2", "sha256": "…", "model": "<compressed>"}]
+```
+
+- Where the machine is installed, the installed one is used, and saving refreshes the copy when it
+  differs. Editing the machine, such as moving the vise, reaches every document as before.
+- Where it isn't installed (another computer, someone the document was given to), the document's copy is
+  used, so the job still simulates and posts with the machine checks. Opening the document installs
+  nothing; `cam_machine import` of the machine's `.rcadmachine` does.
+- `cam_info` reports `machine_model`: `source` is `installed`, `document`, `old machine file` or
+  `missing`, with the machine id, revision and the document's revision.
+
+The copy is about the size of the machine's meshes (0.9 MB for DMC2) and is kept once per document, not
+in its saved versions.
+
+## The default machine
+
+`create_cam {save_machine}` (and the Manufacture tab's *Save as my machine*) writes the setup's settings
+into the file of the machine they name, and makes it the default (`machines/default`). New setups in a
+document without setups start from the default machine's settings and model; without one, from the old
+`machine.json`.
+
 ## Migration from the old layout
 
 Before machine files, a machine was spread over `machines/<name>.json` (one file per state, about

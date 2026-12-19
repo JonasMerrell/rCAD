@@ -103,7 +103,16 @@ pub struct Workspace {
     /// The order of the tab bar, as the user arranged it; tabs not listed follow, by type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tab_order: Vec<Tab>,
+    /// Copies of the machine models the Manufacture tabs use (`machine_file::Snapshot`), so the document
+    /// computes on a computer without those machines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<MachineSnapshot>,
 }
+
+#[cfg(feature = "cam")]
+pub type MachineSnapshot = crate::machine_file::Snapshot;
+#[cfg(not(feature = "cam"))]
+pub type MachineSnapshot = serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Version {
@@ -144,6 +153,7 @@ impl Default for Workspace {
             active: Tab::Studio(0),
             versions: vec![],
             tab_order: vec![],
+            machines: vec![],
         }
     }
 }
@@ -153,6 +163,8 @@ impl Workspace {
     pub fn make_version(&mut self, name: String) {
         let mut copy = self.clone();
         copy.versions.clear();
+        // the machines are kept once, in the document itself
+        copy.machines.clear();
         self.versions.push(Version { name, created: now_string(), data: copy.to_json() });
     }
 
@@ -362,11 +374,20 @@ impl Workspace {
     pub fn from_json(s: &str) -> Result<Workspace, String> {
         if let Ok(w) = serde_json::from_str::<Workspace>(s) {
             if w.format.starts_with("cad-rust-app/workspace") {
+                #[cfg(feature = "cam")]
+                crate::machine_file::register(&w.machines);
                 return Ok(w);
             }
         }
         let doc = Document::from_json(s)?;
         Ok(Workspace { studios: vec![Studio { name: "Part Studio 1".into(), doc }], ..Default::default() })
+    }
+
+    /// Bring the copies of the machines the Manufacture tabs use up to date (before saving).
+    #[cfg(feature = "cam")]
+    pub fn refresh_machines(&mut self) -> bool {
+        let refs: Vec<String> = self.cams.iter().map(|c| c.machine.model.clone()).collect();
+        crate::machine_file::refresh(&mut self.machines, &refs)
     }
 
     pub fn to_json(&self) -> String {

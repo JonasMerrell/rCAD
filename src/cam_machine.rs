@@ -563,6 +563,9 @@ pub fn load(name: &str) -> Result<Arc<Loaded>, String> {
                 // a machine folder given by its path
                 let dir = if p.is_dir() { p.clone() } else { p.parent().map(|d| d.to_path_buf()).unwrap_or_default() };
                 crate::machine_file::model_at(&dir, None)?
+            } else if !p.exists() && let Some(m) = crate::machine_file::registered(name) {
+                // not on this computer: the copy the open document carries
+                m
             } else {
                 let text = std::fs::read_to_string(&p).map_err(|e| {
                     let have = list();
