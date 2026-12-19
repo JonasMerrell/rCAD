@@ -49,6 +49,7 @@ pub fn open(app: &mut App) {
 }
 
 enum Act {
+    Sync,
     Import,
     Export(String),
     Duplicate(String, String),
@@ -94,6 +95,15 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .collapsible(false)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if let Some(host) = crate::remote::load_server().map(|s| s.label()) {
+                    if ui
+                        .button(format!("Sync with {host}"))
+                        .on_hover_text("Send the machines changed here to the rCAD server and install the ones changed there, so every computer has the same machines")
+                        .clicked()
+                    {
+                        act = Some(Act::Sync);
+                    }
+                }
                 if ui.button("Import machine file…").on_hover_text("Install a .rcadmachine file: geometry, vise stations, settings and tools").clicked() {
                     act = Some(Act::Import);
                 }
@@ -390,6 +400,33 @@ fn run(app: &mut App, a: Act) {
     let done = |app: &mut App, msg: String| app.flash_info(msg, Some(std::time::Duration::from_secs(3)));
     let fail = |app: &mut App, e: String| app.flash(e, ToastKind::Error);
     match a {
+        Act::Sync => match mf::sync() {
+            Ok(r) => {
+                let mut parts = vec![];
+                for (what, v) in [("sent", &r.pushed), ("installed or updated", &r.pulled)] {
+                    if !v.is_empty() {
+                        parts.push(format!("{what}: {}", v.join(", ")));
+                    }
+                }
+                for (id, copy) in &r.conflicts {
+                    parts.push(format!("{id} changed on both: theirs is {copy}"));
+                }
+                parts.extend(r.errors.iter().cloned());
+                if parts.is_empty() {
+                    parts.push("all the same".into());
+                }
+                let msg = format!("Machines with {}: {}", r.host, parts.join("; "));
+                if r.errors.is_empty() {
+                    done(app, msg)
+                } else {
+                    fail(app, msg)
+                }
+                app.cam.machines.reload();
+                let id = app.cam.machines.selected.clone();
+                app.cam.machines.select(id);
+            }
+            Err(e) => fail(app, format!("Could not sync the machines: {e}")),
+        },
         Act::Import => {
             let Some(p) = rfd::FileDialog::new().add_filter("rCAD machine", &[mf::EXT]).pick_file() else { return };
             match mf::import(&p, None, false) {

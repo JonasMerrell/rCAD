@@ -624,6 +624,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         ("cam_machine", "replace") => t("boolean", "import: replace the installed machine of that id (kept in machines/.trash)"),
         ("cam_machine", "take_settings") => t("boolean", "keep setup cam's machine settings in the machine file (name)"),
         ("cam_machine", "take_tools") => t("boolean", "add setup cam's tools to the machine file's tools (name)"),
+        ("cam_machine", "sync") => t("boolean", "sync the machines with the paired rCAD server"),
         ("cam_machine", "rename") => t("string", "the machine's new display name (its id stays)"),
         ("cam_machine", "maker") => t("string", "who made the machine"),
         ("cam_machine", "notes") => t("string", "notes about the machine"),

@@ -130,8 +130,8 @@ again to take theirs, or pass `"overwrite_remote": true` to replace theirs).
 A CNC machine (geometry and its states, vise stations, spindle and power curve, feeds and limits, post,
 tools) is one folder in `~/.config/cad-rust-app/machines/<id>/`, and one `.rcadmachine` file to back up
 or share (docs/machines.md). Setups name it in `machine.model`: `DMC2`, `DMC2#ATC` (a variant) or an
-old name such as `DMC2-carabiner`. `rcad machine list|export|import|migrate` and `cam_machine`
-`list`/`export`/`import` handle the files; the old one-file-per-state layout is migrated by itself and
+old name such as `DMC2-carabiner`. `rcad machine list|export|import|sync|migrate` and `cam_machine`
+`list`/`export`/`import`/`sync` handle the files (sync: through the paired rCAD server); the old one-file-per-state layout is migrated by itself and
 its files are left where they were.
 
 ## Plugins

@@ -17,6 +17,8 @@ const USAGE: &str = "usage:
   rcad machine duplicate ID NEW_ID [--name NAME]
   rcad machine rename ID [--name NAME] [--maker MAKER] [--notes TEXT]
   rcad machine delete ID                         (moved to machines/.trash)
+  rcad machine sync                              with the paired rCAD server: send machines changed here, install
+                                                 ones changed there (both changed: theirs is installed beside yours)
   rcad machine migrate [--dry-run]               move old machines/<name>.json files and machine.json into machine
                                                  folders (rCAD does this by itself; the old files are left as they were)";
 
@@ -124,6 +126,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let to = mf::delete(&need(1, "ID")?)?;
             println!("{}", json!({"trash": to}));
             Ok(())
+        }
+        Some("sync") => {
+            let r = mf::sync()?;
+            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+            if r.errors.is_empty() { Ok(()) } else { Err(format!("{} error(s)", r.errors.len())) }
         }
         Some("migrate") => {
             let r = mf::migrate(has("--dry-run"))?;

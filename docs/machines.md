@@ -138,6 +138,25 @@ default one marked, revision, size, number of states), and the chosen one on the
 `take_settings` keeps that setup's machine settings in the machine file; `take_tools` adds its tools
 (a tool of the same number and name is replaced).
 
+## Sync between computers
+
+Machines are installed per computer. A computer paired with the rCAD server (netdash's receiver, the
+same pairing as for documents) syncs them with *Sync with <server>* in the machine manager,
+`rcad machine sync`, or `cam_machine {"sync": true}`:
+
+- a machine only here is sent; one only on the server is installed;
+- one changed on one side since the last sync goes to the other (`machines/.sync.json` keeps, per
+  server, the local export's sha256 and the server's etag from the last sync);
+- one changed on both keeps this computer's and installs the server's beside it as
+  `<id> (<server>)`, on this computer only. The next change made here goes up as usual;
+- nothing is deleted by a sync. A machine deleted here comes back from the server.
+
+The server keeps each machine as `<first projects folder>/.rcad-machines/<id>.rcadmachine` (hidden from
+the projects): `GET /api/machines`, `GET /api/machines/<id>` (ETag = sha256), `PUT /api/machines/<id>`
+with `If-Match` (412 when it changed since) or `If-None-Match: *`. `rcad serve` checks every file it
+takes: a machine file of that id, under 64 MB, every mesh matching its hash. netdash's receiver passes
+these routes on to `rcad serve` (its `--serve-url`) and says `"machines": true` in its ping.
+
 ## Privacy
 
 An export leaves out the settings' model reference (the file is the machine) and replaces this

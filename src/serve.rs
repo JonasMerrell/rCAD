@@ -23,6 +23,12 @@
 //!     GET  /api/doc/<id>/files/<dir>/<file>   one of those; PUT a chat (If-Match, or If-None-Match: * for a new one)
 //!     GET  /api/doc/<id>/files/.rcad-cache/[<kind>/]<key>.<ext>
 //!                                             a cache entry; PUT a new one (If-None-Match: *; checked, never replaced)
+//!     GET  /api/machines                      the CNC machines kept here for every computer (`machine_file` sync):
+//!                                             {"machines": [{"id", "name", "revision", "etag", "size", "modified"}]}
+//!     GET  /api/machines/<id>                 one, as a .rcadmachine file with its sha256 as ETag
+//!     PUT  /api/machines/<id>                 keep one: If-Match "<etag>" of the copy it replaces (412 when it changed
+//!                                             since) or If-None-Match: * for a new one; checked (a machine file of that
+//!                                             id, every mesh matching its hash). Kept in <first projects folder>/.rcad-machines
 //!
 //! Projects can be kept in folders (`CNC/Spindle mount/Spindle mount.json`). A folder that holds a
 //! document itself, or is a git repository, is a project, and everything below it belongs to it;
@@ -53,6 +59,9 @@ const MAX_DEPTH: usize = 8;
 const MAX_FILES: usize = 2000;
 /// Where moved projects' old document paths are remembered, in each projects folder.
 const MOVES_FILE: &str = ".rcad-moves.json";
+/// Where the machines every computer shares are kept, in the first projects folder (hidden from the projects).
+#[cfg(feature = "cam")]
+const MACHINES_DIR: &str = ".rcad-machines";
 /// Biggest upload: a document carries its imported STEP and mesh files inside it.
 const MAX_UPLOAD: usize = 512 << 20;
 /// Requests handled at once (long downloads don't hold up the rest).
@@ -484,9 +493,16 @@ impl Server {
         match p {
             ["api", "ping"] => ok(json!({
                 "ok": true, "server": "rcad", "version": env!("CARGO_PKG_VERSION"), "host": self.host,
-                "roots": self.roots, "files": true, "projects": true,
+                "roots": self.roots, "files": true, "projects": true, "machines": cfg!(feature = "cam"),
             })),
             ["api", "projects"] => ok(self.list()),
+            #[cfg(feature = "cam")]
+            ["api", "machines"] => ok(self.machines()),
+            #[cfg(feature = "cam")]
+            ["api", "machines", id] => match self.machine_file(id).filter(|f| f.is_file()) {
+                Some(f) => self.send_tagged(rq, f),
+                None => err(404, "no such machine"),
+            },
             ["api", "doc", id, "content"] => match self.resolve(id) {
                 Some(path) => self.send_tagged(rq, path),
                 None => err(404, "no such document"),
@@ -529,6 +545,10 @@ impl Server {
     }
 
     fn put(&self, rq: &mut Request, p: &[&str], q: &HashMap<String, String>) -> Res {
+        #[cfg(feature = "cam")]
+        if let ["api", "machines", id] = p {
+            return self.put_machine(rq, id);
+        }
         if let ["api", "doc", id, "files", rest @ ..] = p {
             if rest.first() == Some(&crate::cache_sync::DIR) {
                 return self.put_cache(rq, id, &rest.join("/"));
@@ -1212,6 +1232,71 @@ impl Server {
         Some(hex)
     }
 
+    /// Where a machine's file is kept (`machine_file` sync): none for an id that can't be one.
+    #[cfg(feature = "cam")]
+    fn machine_file(&self, id: &str) -> Option<PathBuf> {
+        crate::machine_file::valid_id(id).ok()?;
+        Some(self.roots.first()?.join(MACHINES_DIR).join(format!("{id}.{}", crate::machine_file::EXT)))
+    }
+
+    #[cfg(feature = "cam")]
+    fn machines(&self) -> Value {
+        let dir = self.roots.first().map(|r| r.join(MACHINES_DIR));
+        let mut v: Vec<Value> = dir
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|r| {
+                r.flatten()
+                    .filter_map(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        let id = n.strip_suffix(&format!(".{}", crate::machine_file::EXT))?.to_string();
+                        let p = e.path();
+                        let meta = std::fs::metadata(&p).ok()?;
+                        let (name, revision) = crate::machine_file::peek_package(&std::fs::read(&p).ok()?).unwrap_or_default();
+                        Some(json!({"id": id, "name": name, "revision": revision, "etag": self.etag(&p)?, "size": meta.len(), "modified": mtime_secs(&meta)}))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        json!({"machines": v})
+    }
+
+    #[cfg(feature = "cam")]
+    fn put_machine(&self, rq: &mut Request, id: &str) -> Res {
+        let Some(target) = self.machine_file(id) else { return err(400, "that can't be a machine id") };
+        let want = if get_header(rq, "If-None-Match").map(|v| v.trim()) == Some("*") { Some(String::new()) } else { get_header(rq, "If-Match").map(bare_tag) };
+        let Some(want) = want else { return err(428, "say which copy this replaces (If-Match) or that it is new (If-None-Match: *)") };
+        let n = rq.body_length().unwrap_or(0);
+        if n == 0 || n as u64 > crate::machine_file::MAX_PACKAGE {
+            return err(if n > 0 { 413 } else { 411 }, "bad size");
+        }
+        let bytes = match read_body(rq, crate::machine_file::MAX_PACKAGE as usize) {
+            Ok(b) => b,
+            Err(e) => return err(400, e),
+        };
+        if let Err(e) = crate::machine_file::check_package(&bytes, id) {
+            return err(422, e);
+        }
+        let _guard = self.write_lock.lock().unwrap();
+        let now = if target.is_file() { self.etag(&target) } else { None };
+        let fits = match (want.as_str(), &now) {
+            ("", None) | ("*", _) => true,
+            ("", Some(_)) => false,
+            (t, Some(n)) => t == n,
+            (_, None) => false,
+        };
+        if !fits {
+            return (412, Body::Json(json!({"error": "the machine changed here since", "etag": now})));
+        }
+        let _ = std::fs::create_dir_all(target.parent().unwrap());
+        let tmp = target.with_extension(format!("tmp{}", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &target)) {
+            let _ = std::fs::remove_file(&tmp);
+            return err(500, format!("can't keep it: {e}"));
+        }
+        ok(json!({"id": id, "etag": crate::remote::sha256_hex(&bytes)}))
+    }
+
     fn send_tagged(&self, rq: &Request, p: PathBuf) -> Res {
         let Some(tag) = self.etag(&p) else { return err(404, "no such file") };
         let modified = std::fs::metadata(&p).map(|m| mtime_secs(&m)).unwrap_or(0);
@@ -1292,6 +1377,79 @@ mod tests {
 
     fn client(r: &Running) -> Client {
         Client::connect(&Paired { urls: vec![r.url.clone()], token: "secret".into(), host: String::new() }).unwrap()
+    }
+
+    /// Two computers share their machines through the server: sent, installed, edits go across, a stale send is
+    /// refused, an edit on both sides keeps both, and what isn't a machine file is refused.
+    #[cfg(feature = "cam")]
+    #[test]
+    fn machines_sync_between_computers() {
+        use crate::machine_file as mf;
+        let r = start("machines");
+        let c = client(&r);
+        // (b has no machines folder yet: the sync makes it)
+        let (a, b) = (r.dir.join("a/machines"), r.dir.join("b/machines"));
+        std::fs::create_dir_all(&a).unwrap();
+        // a machine on computer a, from an old-layout file
+        let part = crate::cam_machine::MachinePart { name: "Base".into(), mesh: crate::cam_machine::pack_tris(&crate::cam_machine::cuboid([10.0, 5.0, 2.0])), ..Default::default() };
+        let m = crate::cam_machine::MachineModel { name: "Mill".into(), parts: vec![part], ..Default::default() };
+        std::fs::write(a.join("Mill.json"), serde_json::to_string(&m).unwrap()).unwrap();
+        assert!(mf::migrate_in(&a, None, false).errors.is_empty());
+        let ra = mf::sync_in(&a, &c).unwrap();
+        assert_eq!((ra.pushed.clone(), ra.errors.clone()), (vec!["Mill".to_string()], vec![]));
+        assert_eq!(c.machines().unwrap()[0]["name"], json!("Mill"));
+        // computer b gets it, identical
+        let rb = mf::sync_in(&b, &c).unwrap();
+        assert_eq!(rb.pulled, ["Mill"]);
+        let read = |d: &Path| mf::parse(&std::fs::read_to_string(d.join("Mill/machine.json")).unwrap()).unwrap();
+        assert_eq!(read(&a).parts, read(&b).parts);
+        assert_eq!(mf::sync_in(&b, &c).unwrap().unchanged, ["Mill"]);
+        // the sync's own record isn't taken for an old machine file
+        assert!(mf::migrate_in(&b, None, true).machines.is_empty());
+        // an edit on b goes to a
+        let mut f = read(&b);
+        f.notes = "new spindle".into();
+        write_machine(&b, &mut f);
+        assert_eq!(mf::sync_in(&b, &c).unwrap().pushed, ["Mill"]);
+        assert_eq!(mf::sync_in(&a, &c).unwrap().pulled, ["Mill"]);
+        assert_eq!(read(&a).notes, "new spindle");
+        // edits on both: a keeps its own and gets b's beside it
+        let mut fa = read(&a);
+        fa.maker = "A".into();
+        write_machine(&a, &mut fa);
+        let mut fb = read(&b);
+        fb.maker = "B".into();
+        write_machine(&b, &mut fb);
+        assert_eq!(mf::sync_in(&b, &c).unwrap().pushed, ["Mill"]);
+        let ra = mf::sync_in(&a, &c).unwrap();
+        assert_eq!(ra.conflicts.len(), 1, "{ra:?}");
+        assert_eq!(read(&a).maker, "A");
+        let copy = mf::parse(&std::fs::read_to_string(a.join(&ra.conflicts[0].1).join("machine.json")).unwrap()).unwrap();
+        assert_eq!(copy.maker, "B");
+        // settled: the next sync makes no more copies and sends none; a's next change goes up, b gets it
+        let again = mf::sync_in(&a, &c).unwrap();
+        assert!(again.conflicts.is_empty() && again.pushed.is_empty(), "{again:?}");
+        assert_eq!(c.machines().unwrap().len(), 1, "the copy stays on a");
+        let mut fa = read(&a);
+        fa.notes = "A wins".into();
+        write_machine(&a, &mut fa);
+        assert_eq!(mf::sync_in(&a, &c).unwrap().pushed, ["Mill"]);
+        assert_eq!(mf::sync_in(&b, &c).unwrap().pulled, ["Mill"]);
+        assert_eq!((read(&b).notes.as_str(), read(&b).maker.as_str()), ("A wins", "A"));
+        // a stale send and junk are refused
+        let (bytes, tag) = c.machine("Mill").unwrap();
+        assert!(matches!(c.put_machine("Mill", &bytes, "0000"), Err(SaveError::Stale(Some(t))) if t == tag));
+        assert!(matches!(c.put_machine("Other", &bytes, ""), Err(SaveError::Other(e)) if e.contains("not \"Other\"")));
+        assert!(matches!(c.put_machine("Mill", b"PK junk", &tag), Err(SaveError::Other(_))));
+        assert!(c.machine("../x").is_err());
+        // the machines folder is no project
+        assert_eq!(c.documents().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "cam")]
+    fn write_machine(root: &Path, f: &mut crate::machine_file::MachineFile) {
+        f.revision += 1;
+        std::fs::write(root.join(&f.id).join("machine.json"), serde_json::to_string_pretty(&*f).unwrap()).unwrap();
     }
 
     #[test]
