@@ -15,6 +15,7 @@ moved to another computer or given to someone else as one `.rcadmachine` file.
 | spindle | `settings.max_rpm`, `min_rpm`, `settings.machine.spin_up`, the power curve (`spindle_power`, `spindle_efficiency`, `spindle_rated_rpm`, `spindle_low_rpm` / `spindle_low_torque` under the rated speed, `spindle_above_rated` over it), `spindle_never_exceed`, `spindle_caution`, `spindle_rated_slip` |
 | cutting limits | `settings.machine`: `max_chamfer_cut`, `max_cut_force`, `holder_stiffness`, `tool_damping`, `chatter_scale`, `chip_clearing`; `settings.coolant`, `clearance`, `retract`, `arcs` |
 | tools | `tools`: the tools the machine has, as the tool library writes them (number, holder, stick-out, measured mode, speeds and feeds) |
+| tool changer | `settings.machine.tool_changer` and `tool_pockets` (how many pockets; 0 = not known). The setup sheet's tool list checks a job against them and the `tools` table: a tool whose number isn't in the table, or holds another tool there, two tools wanting one pocket, a number past the last pocket, more tools than pockets |
 | post | `settings.post` (rcnc, linuxcnc, grbl, fanuc, mach3), `settings.post_text` (your own start, tool-change and end G-code), `settings.probe` (touch plate or tool setter), `settings.rcnc` (bog guard, recording, dwell after speed changes) |
 
 `settings` is the same `MachineSettings` the old `machine.json` held and `create_cam {save_machine}`
