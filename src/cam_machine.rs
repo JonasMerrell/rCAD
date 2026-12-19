@@ -441,7 +441,7 @@ impl MachineModel {
 }
 
 fn machines_dir() -> Option<std::path::PathBuf> {
-    crate::cam::library_path().map(|p| p.with_file_name("machines"))
+    crate::machine_file::root()
 }
 
 fn file_name(name: &str) -> String {
@@ -449,19 +449,23 @@ fn file_name(name: &str) -> String {
     format!("{}.json", s.trim())
 }
 
-/// Names of the machines in the library.
+/// The machine models to choose from: each installed machine (`id`) and its states (`id#variant`, see
+/// `machine_file`), and any old one-file machine not migrated.
 pub fn list() -> Vec<String> {
-    let mut v: Vec<String> = machines_dir()
-        .and_then(|d| std::fs::read_dir(d).ok())
-        .map(|r| r.flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().into_owned())).collect())
-        .unwrap_or_default();
+    let mut v = crate::machine_file::model_refs();
+    for n in crate::machine_file::legacy_names() {
+        if !v.contains(&n) {
+            v.push(n);
+        }
+    }
     v.sort();
     v
 }
 
-/// Where a machine is: a library name, or a path to a machine file (scripts, examples).
+/// The old one-file machine a name means (a path given as such, or `machines/<name>.json`), when it isn't an
+/// installed machine.
 pub(crate) fn path_of(name: &str) -> Option<std::path::PathBuf> {
-    if name.ends_with(".json") || name.contains('/') || name.contains('\\') {
+    if crate::machine_file::is_path(name) {
         return Some(std::path::PathBuf::from(name));
     }
     machines_dir().map(|d| d.join(file_name(name)))
@@ -472,37 +476,55 @@ pub fn save(m: &MachineModel) -> Result<std::path::PathBuf, String> {
     save_to(m, &m.name)
 }
 
-/// Keep a machine where `name` (a library name or a path, as given to `load`) points, and drop the copy
-/// cached for that place.
+/// Keep a machine where `name` (a library reference or a path, as given to `load`) points: an installed
+/// machine or one of its variants (a name that is neither becomes a new machine), or a file at a path.
 pub fn save_to(m: &MachineModel, name: &str) -> Result<std::path::PathBuf, String> {
-    let p = path_of(name).ok_or("no config folder (HOME isn't set)")?;
-    if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    if crate::machine_file::is_path(name) {
+        let p = std::path::PathBuf::from(name);
+        if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&p, serde_json::to_string(m).unwrap_or_default()).map_err(|e| e.to_string())?;
+        forget_cached();
+        return Ok(p);
     }
-    std::fs::write(&p, serde_json::to_string(m).unwrap_or_default()).map_err(|e| e.to_string())?;
-    if let Ok(mut c) = cache().lock() {
-        c.remove(&cache_key(name));
-    }
-    Ok(p)
+    let r = crate::machine_file::store_model(name, m)?;
+    Ok(machines_dir().unwrap_or_default().join(r.id))
 }
 
 /// Whether the library already has a machine of that name.
 pub fn exists(name: &str) -> bool {
-    path_of(name).map(|p| p.exists()).unwrap_or(false)
+    crate::machine_file::resolve(name).is_some() || (!crate::machine_file::is_path(name) && path_of(name).map(|p| p.exists()).unwrap_or(false))
 }
 
 /// A library name for a new machine that doesn't replace one already there ("Mill", "Mill 2", …).
 pub fn free_name(name: &str) -> String {
-    if !exists(name) {
+    if !exists(name) && !machines_dir().map(|d| d.join(crate::machine_file::id_from(name)).exists()).unwrap_or(false) {
         return name.to_string();
     }
-    (2..).map(|k| format!("{name} {k}")).find(|n| !exists(n)).unwrap_or_default()
+    (2..).map(|k| format!("{name} {k}")).find(|n| !exists(n) && !machines_dir().map(|d| d.join(crate::machine_file::id_from(n)).exists()).unwrap_or(false)).unwrap_or_default()
 }
 
-/// The cache's key for a machine name: the file it is in, so "Mill v1.2" and "Mill v1_2" (its file's
-/// name, as `list` shows it) are the same machine.
+/// The cache's key for a machine name: the installed machine and state it resolves to, else the file it is
+/// in, so "Mill v1.2" and "Mill v1_2" (its file's name, as `list` shows it) are the same machine.
 fn cache_key(name: &str) -> String {
+    if let Some(r) = crate::machine_file::resolve(name) {
+        return format!("machine:{}", r.text());
+    }
     path_of(name).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string())
+}
+
+/// Forget every machine unpacked so far (after a machine file changed).
+pub fn forget_cached() {
+    if let Ok(mut c) = cache().lock() {
+        c.clear();
+    }
+}
+
+/// What identifies a machine's content, for caches of results computed with it: the model as rCAD writes it
+/// (for a model saved by rCAD in the old layout, its file's bytes), so it doesn't change with where it is kept.
+pub fn fingerprint(name: &str) -> Option<Vec<u8>> {
+    load(name).ok().and_then(|l| serde_json::to_vec(&l.model).ok())
 }
 
 /// A machine with its meshes unpacked.
@@ -533,9 +555,23 @@ pub fn load(name: &str) -> Result<Arc<Loaded>, String> {
     if let Some(m) = cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
         return Ok(m);
     }
-    let p = path_of(name).ok_or("no config folder (HOME isn't set)")?;
-    let text = std::fs::read_to_string(&p).map_err(|e| format!("can't read machine {name} ({}): {e}", p.display()))?;
-    let model: MachineModel = serde_json::from_str(&text).map_err(|e| format!("machine {name} is damaged: {e}"))?;
+    let model = match crate::machine_file::resolve(name) {
+        Some(r) => crate::machine_file::model(&r)?,
+        None => {
+            let p = path_of(name).ok_or("no config folder (HOME isn't set)")?;
+            if p.is_dir() || p.file_name().map(|n| n == "machine.json").unwrap_or(false) {
+                // a machine folder given by its path
+                let dir = if p.is_dir() { p.clone() } else { p.parent().map(|d| d.to_path_buf()).unwrap_or_default() };
+                crate::machine_file::model_at(&dir, None)?
+            } else {
+                let text = std::fs::read_to_string(&p).map_err(|e| {
+                    let have = list();
+                    format!("can't read machine {name} ({}): {e}{}", p.display(), if have.is_empty() { String::new() } else { format!(" (installed: {})", have.join(", ")) })
+                })?;
+                serde_json::from_str(&text).map_err(|e| format!("machine {name} is damaged: {e}"))?
+            }
+        }
+    };
     let l = Arc::new(Loaded::new(model));
     if let Ok(mut c) = cache().lock() {
         c.insert(key, l.clone());

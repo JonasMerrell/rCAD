@@ -83,8 +83,7 @@ pub fn key(cam: &Cam, part: &Part, stock: (DVec3, DVec3), paths: &[Toolpath], st
     h.write(&(resolution as u64).to_le_bytes());
     h.write(&extra.to_le_bytes());
     if !cam.machine.model.is_empty() {
-        let path = crate::cam_machine::path_of(&cam.machine.model)?;
-        h.write(&std::fs::read(path).ok()?);
+        h.write(&crate::cam_machine::fingerprint(&cam.machine.model)?);
     }
     Some(h.finish().max(1))
 }
