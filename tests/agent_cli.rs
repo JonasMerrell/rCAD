@@ -849,3 +849,68 @@ fn machine_files_export_and_import() {
     assert!(o.status.success() && !machines.join("Mill copy 2").exists() && machines.join(".trash").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A document keeps a copy of its machine: on a computer (profile) without that machine it still opens and
+/// simulates with it, the same as where the machine is installed. Saving a setup's machine puts the settings in
+/// the machine file, and new setups in another document start from it.
+#[test]
+#[cfg(feature = "cam")]
+fn documents_carry_their_machine() {
+    let dir = scratch("machine-snapshot");
+    let (home, clean) = (dir.join("cfg-home"), dir.join("cfg-clean"));
+    let run = |cfg: &Path, steps: Value| -> Vec<Value> {
+        let script = dir.join("s.json");
+        std::fs::write(&script, steps.to_string()).unwrap();
+        let o = Command::new(exe()).args(["run", "--no-parts"]).arg(&script).current_dir(&dir).env("XDG_CONFIG_HOME", cfg).env("RCAD_NO_BUILD_CACHE", "1").output().unwrap();
+        let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        for l in &lines {
+            assert!(l.get("error").is_none(), "{l}\n{}", String::from_utf8_lossy(&o.stderr));
+        }
+        lines
+    };
+    run(
+        &home,
+        json!([
+            {"tool": "create_sketch", "args": {"plane": "top"}},
+            {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [-150, -100], "corner2": [150, 100]}]}},
+            {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 30}}},
+            {"tool": "export", "args": {"format": "step", "path": "table.step"}},
+            {"tool": "cam_machine", "args": {"import": "table.step", "name": "Mill"}}
+        ]),
+    );
+    let part = |n: i64| {
+        vec![
+            json!({"tool": "new_document", "args": {}}),
+            json!({"tool": "create_sketch", "args": {"plane": "top"}}),
+            json!({"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [n, 30]}]}}),
+            json!({"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}}}),
+        ]
+    };
+    let mut steps = part(40);
+    steps.extend([
+        json!({"tool": "create_cam", "args": {"post": "linuxcnc", "max_rpm": 18000, "machine": {"model": "Mill", "max_feed": 2500}, "save_machine": true}}),
+        json!({"tool": "cam_tool", "args": {"cam": 0, "kind": "flat", "diameter": 6, "number": 3}}),
+        json!({"tool": "cam_op", "args": {"cam": 0, "kind": "contour", "tool": 1}}),
+        json!({"tool": "simulate_cam", "args": {"cam": 0}}),
+        json!({"tool": "save_document", "args": {"path": "job.json"}}),
+    ]);
+    steps.extend(part(50));
+    steps.extend([json!({"tool": "create_cam", "args": {}}), json!({"tool": "cam_info", "args": {"cam": 0}})]);
+    let a = run(&home, json!(steps));
+    let sim_home = a[7]["result"].clone();
+    let fresh = &a[14]["result"];
+    assert_eq!((fresh["machine"]["max_feed"].clone(), fresh["machine"]["max_rpm"].clone()), (json!(2500.0), json!(18000.0)), "{fresh}");
+    assert_eq!(fresh["machine_model"]["model"], json!("Mill"));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join("cad-rust-app/machines/Mill/machine.json")).unwrap()).unwrap();
+    assert_eq!(saved["settings"]["post"], json!("linuxcnc"));
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("job.json")).unwrap()).unwrap();
+    assert_eq!((doc["machines"][0]["reference"].clone(), doc["machines"][0]["id"].clone()), (json!("Mill"), json!("Mill")));
+
+    // a computer that has never seen the machine
+    let b = run(&clean, json!([{"tool": "open_document", "args": {"path": "job.json"}}, {"tool": "cam_info", "args": {"cam": 0}}, {"tool": "simulate_cam", "args": {"cam": 0}}]));
+    assert_eq!(b[1]["result"]["machine_model"]["source"], json!("document"), "{}", b[1]["result"]["machine_model"]);
+    assert_eq!(b[2]["result"]["machine"], json!("Mill"));
+    assert_eq!(b[2]["result"], sim_home);
+    assert!(!clean.join("cad-rust-app/machines/Mill").exists(), "opening the document installs nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}

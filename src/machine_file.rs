@@ -845,6 +845,171 @@ pub fn rename(id: &str, name: Option<&str>, maker: Option<&str>, notes: Option<&
     Ok(f)
 }
 
+// ---------------------------------------------------------------- documents
+
+/// A copy of a machine model kept in a document (`Workspace::machines`), so the document still computes on a
+/// computer that doesn't have the machine: the reference it was made for, the machine's id, variant and
+/// revision, and the model itself.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Snapshot {
+    /// As the setups write it (`machine.model`).
+    pub reference: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    pub revision: u64,
+    pub name: String,
+    /// SHA-256 of the model as rCAD writes it (`cam_machine::fingerprint`).
+    pub sha256: String,
+    /// The model's JSON, compressed (`import::pack`).
+    pub model: String,
+}
+
+fn registry() -> &'static std::sync::Mutex<HashMap<String, Snapshot>> {
+    static R: OnceLock<std::sync::Mutex<HashMap<String, Snapshot>>> = OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Make the snapshots of a document just opened available to `cam_machine::load` for references this computer
+/// has no machine for (the latest opened wins).
+pub fn register(snaps: &[Snapshot]) {
+    if snaps.is_empty() {
+        return;
+    }
+    if let Ok(mut r) = registry().lock() {
+        for s in snaps {
+            if r.get(&s.reference).map(|o| o.sha256 != s.sha256).unwrap_or(true) {
+                r.insert(s.reference.clone(), s.clone());
+                crate::cam_machine::forget_cached();
+            }
+        }
+    }
+}
+
+/// The model a document's snapshot holds for a reference.
+pub fn registered(reference: &str) -> Option<MachineModel> {
+    let s = registry().lock().ok()?.get(reference).cloned()?;
+    let b = crate::import::unpack(&s.model).ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
+/// Bring a document's snapshots up to date with `refs` (its setups' machine references): a reference this
+/// computer has a machine for is copied when the copy differs; one it hasn't keeps the copy it came with;
+/// copies nothing refers to are dropped. Returns whether anything changed.
+pub fn refresh(snaps: &mut Vec<Snapshot>, refs: &[String]) -> bool {
+    let mut want: Vec<&String> = refs.iter().filter(|r| !r.is_empty() && !is_path(r)).collect();
+    want.sort();
+    want.dedup();
+    let before = snaps.clone();
+    let mut out = vec![];
+    for r in want {
+        let installed = resolve(r).and_then(|x| read(&x.id).ok().map(|f| (x, f)));
+        match installed {
+            Some((x, f)) => {
+                let Some(bytes) = crate::cam_machine::fingerprint(r) else { continue };
+                let h = sha(&bytes);
+                match snaps.iter().find(|s| s.reference == *r && s.sha256 == h) {
+                    Some(s) => out.push(Snapshot { revision: f.revision, id: x.id.clone(), variant: x.variant.clone(), ..s.clone() }),
+                    None => {
+                        out.push(Snapshot { reference: r.clone(), id: x.id, variant: x.variant, revision: f.revision, name: f.name, sha256: h, model: crate::import::pack(&bytes) })
+                    }
+                }
+            }
+            None => out.extend(snaps.iter().find(|s| s.reference == *r).cloned()),
+        }
+    }
+    *snaps = out;
+    register(snaps);
+    *snaps != before
+}
+
+/// Where a setup's machine model comes from: this computer's machine, the document's copy, or nowhere.
+pub fn status(reference: &str, snaps: &[Snapshot]) -> serde_json::Value {
+    if reference.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let snap = snaps.iter().find(|s| s.reference == reference);
+    let mut v = serde_json::json!({"model": reference});
+    if is_path(reference) {
+        v["source"] = "file".into();
+        return v;
+    }
+    if let Some(r) = resolve(reference) {
+        let f = read(&r.id).ok();
+        v["source"] = "installed".into();
+        v["machine"] = r.id.clone().into();
+        v["revision"] = f.as_ref().map(|f| f.revision).unwrap_or(0).into();
+        if let Some(s) = snap {
+            v["document_revision"] = s.revision.into();
+            let same = crate::cam_machine::fingerprint(reference).map(|b| sha(&b) == s.sha256).unwrap_or(false);
+            if !same {
+                v["note"] = "the document's copy of the machine is older or from another computer; this computer's machine is used and saving the document updates its copy".into();
+            }
+        }
+    } else if let Some(s) = snap {
+        v["source"] = "document".into();
+        v["machine"] = s.id.clone().into();
+        v["document_revision"] = s.revision.into();
+        v["note"] = format!("this computer has no machine {}: the copy kept in the document is used (install it with cam_machine import to edit it)", s.id).into();
+    } else if root().map(|r| r.join(format!("{reference}.json")).is_file()).unwrap_or(false) {
+        v["source"] = "old machine file".into();
+    } else {
+        v["source"] = "missing".into();
+    }
+    v
+}
+
+// ---------------------------------------------------------------- the default machine
+
+fn default_file() -> Option<PathBuf> {
+    root().map(|r| r.join("default"))
+}
+
+/// The machine new setups start from (set when a setup's machine is saved).
+pub fn default_id() -> Option<String> {
+    let id = std::fs::read_to_string(default_file()?).ok()?.trim().to_string();
+    root().filter(|r| installed_in(r, &id)).map(|_| id)
+}
+
+pub fn set_default(id: &str) -> Result<(), String> {
+    let p = default_file().ok_or("no config folder (HOME isn't set)")?;
+    std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+    write_atomic(&p, id.as_bytes())
+}
+
+/// The settings new setups start from: the default machine's, else the only machine with settings. Their model
+/// reference points at the machine when it has geometry and they name none.
+pub fn default_settings() -> Option<MachineSettings> {
+    ensure_migrated();
+    let id = default_id().or_else(|| {
+        let with: Vec<String> = ids().into_iter().filter(|i| read(i).map(|f| f.settings.is_some()).unwrap_or(false)).collect();
+        (with.len() == 1).then(|| with[0].clone())
+    })?;
+    let f = read(&id).ok()?;
+    let mut s = f.settings?;
+    if s.machine.model.is_empty() && !f.model.parts.is_empty() {
+        s.machine.model = id;
+    }
+    Some(s)
+}
+
+/// Keep setup settings as their machine's (the machine `settings.machine.model` names), and make it the default.
+/// None when they name no installed machine.
+pub fn save_settings(s: &MachineSettings) -> Option<Result<PathBuf, String>> {
+    let r = resolve(&s.machine.model)?;
+    Some((|| {
+        let mut f = read(&r.id)?;
+        let mut keep = s.clone();
+        // the machine's own reference is the machine; a variant is the setup's business
+        keep.machine.model = String::new();
+        f.settings = Some(keep);
+        let dir = save(&mut f)?;
+        set_default(&r.id)?;
+        Ok(dir.join("machine.json"))
+    })())
+}
+
 // ---------------------------------------------------------------- migration from the old layout
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1086,6 +1251,9 @@ pub fn migrate_in(root: &Path, settings_file: Option<&Path>, dry_run: bool) -> R
                                 f.settings = Some(s);
                                 match write_dir(&dir, &mut f, &BTreeMap::new()) {
                                     Ok(()) => {
+                                        if !root.join("default").exists() {
+                                            let _ = write_atomic(&root.join("default"), target.as_bytes());
+                                        }
                                         manifest.settings.insert(key, Migrated { sha256: h, to: target, at: now_secs() });
                                     }
                                     Err(e) => rep.errors.push(format!("machine.json: {e}")),
