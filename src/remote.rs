@@ -420,6 +420,44 @@ impl Client {
         Ok((s("id"), s("etag"), s("name")))
     }
 
+    /// Whether the server keeps CNC machines (`/api/machines`).
+    pub fn has_machines(&self) -> bool {
+        self.get_json("/api/ping").ok().and_then(|v| v.get("machines").and_then(|m| m.as_bool())).unwrap_or(false)
+    }
+
+    /// The machines kept on the server: {"id", "name", "revision", "etag", "size", "modified"} each.
+    pub fn machines(&self) -> Result<Vec<Value>, String> {
+        let v = self.get_json("/api/machines")?;
+        Ok(v.get("machines").and_then(|m| m.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// One machine's .rcadmachine file and its etag.
+    pub fn machine(&self, id: &str) -> Result<(Vec<u8>, String), String> {
+        let resp = self.req("GET", &format!("/api/machines/{}", url_part(id))).call().map_err(http_error)?;
+        let tag = resp.header("ETag").map(|t| t.trim().trim_start_matches("W/").trim_matches('"').to_string()).unwrap_or_default();
+        let mut bytes = vec![];
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+        let tag = if tag.is_empty() { sha256_hex(&bytes) } else { tag };
+        Ok((bytes, tag))
+    }
+
+    /// Keep a machine on the server: `base` the etag of the copy it replaces, `""` for a new one.
+    pub fn put_machine(&self, id: &str, bytes: &[u8], base: &str) -> Result<String, SaveError> {
+        let mut r = self.req("PUT", &format!("/api/machines/{}", url_part(id))).set("X-Rcad-Client", &this_computer()).set("Content-Type", "application/zip");
+        r = if base.is_empty() { r.set("If-None-Match", "*") } else { r.set("If-Match", &format!("\"{base}\"")) };
+        match r.send_bytes(bytes) {
+            Ok(resp) => {
+                let v = json_of(resp).map_err(SaveError::Other)?;
+                Ok(v.get("etag").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| sha256_hex(bytes)))
+            }
+            Err(ureq::Error::Status(412, r)) => {
+                let v = json_of(r).unwrap_or(json!({}));
+                Err(SaveError::Stale(v.get("etag").and_then(|t| t.as_str()).map(String::from)))
+            }
+            Err(e) => Err(SaveError::Other(http_error(e))),
+        }
+    }
+
     pub fn files(&self, id: &str) -> Result<Vec<RemoteFile>, String> {
         let v = self.get_json(&format!("/api/doc/{id}/files"))?;
         serde_json::from_value(v.get("files").cloned().unwrap_or(json!([]))).map_err(|e| e.to_string())
@@ -431,6 +469,11 @@ impl Client {
         std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
         Ok(bytes)
     }
+}
+
+/// A path segment with everything but letters, digits and -._~ percent-encoded (machine ids have spaces).
+fn url_part(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 pub fn sha256_hex(b: &[u8]) -> String {

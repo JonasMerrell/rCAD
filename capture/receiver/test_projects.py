@@ -521,6 +521,76 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("cad-rust-app/workspace-1", body)
 
+    def test_machines_go_to_rcad_serve(self):
+        # without rcad serve: the ping says so and the routes can't be reached
+        self.assertFalse(self.req("GET", "/api/ping")[1].get("machines"))
+        self.assertEqual(self.req("GET", "/api/machines")[0], 503)
+        seen = []
+
+        import http.server
+
+        class Serve(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def answer(self, code, body, ctype="application/json", etag=None):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                if etag:
+                    self.send_header("ETag", f'"{etag}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                seen.append(("GET", self.path))
+                if self.path == "/api/machines":
+                    self.answer(200, json.dumps({"machines": [{"id": "DMC2", "etag": "ab"}]}).encode())
+                else:
+                    # chunked, as rcad serve (tiny_http) sends files
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("ETag", '"ab"')
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for part in (b"PK ", b"machine"):
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                    self.wfile.write(b"0\r\n\r\n")
+
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(("PUT", self.path, self.headers.get("If-Match"), self.headers.get("If-None-Match"), body))
+                if self.headers.get("If-Match") == '"stale"':
+                    self.answer(412, json.dumps({"error": "changed", "etag": "ab"}).encode())
+                else:
+                    self.answer(200, json.dumps({"id": "DMC2", "etag": "cd"}).encode())
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), Serve)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.shutdown)
+        r.Handler.app.projects.serve_url = f"http://127.0.0.1:{fake.server_address[1]}"
+        def put(path, data, headers):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            c.request("PUT", path, body=data, headers={"Authorization": "Bearer tok", **headers})
+            resp = c.getresponse()
+            out = resp.status, json.loads(resp.read() or b"{}")
+            c.close()
+            return out
+
+        self.assertTrue(self.req("GET", "/api/ping")[1].get("machines"))
+        self.assertEqual(self.req("GET", "/api/machines"), (200, {"machines": [{"id": "DMC2", "etag": "ab"}]}))
+        self.assertEqual(self.req("GET", "/api/machines/DMC2%202", raw=True), (200, "PK machine"))
+        self.assertEqual(seen[-1], ("GET", "/api/machines/DMC2%202"))
+        st, res = put("/api/machines/DMC2", b"PK new", {"If-Match": '"ab"'})
+        self.assertEqual((st, res), (200, {"id": "DMC2", "etag": "cd"}))
+        self.assertEqual(seen[-1], ("PUT", "/api/machines/DMC2", '"ab"', None, b"PK new"))
+        st, res = put("/api/machines/DMC2", b"PK new", {"If-Match": '"stale"'})
+        self.assertEqual((st, res["etag"]), (412, "ab"))
+        put("/api/machines/New", b"PK", {"If-None-Match": "*"})
+        self.assertEqual(seen[-1][3], "*")
+
     def test_folders_without_rcad_serve(self):
         # projects kept in folders, two of them with the same name, names with spaces
         doc = open(os.path.join(self.projects_dir, "Bracket", "bracket.json")).read()

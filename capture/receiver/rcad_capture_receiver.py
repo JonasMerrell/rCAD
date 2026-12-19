@@ -397,7 +397,9 @@ class Handler(BaseHTTPRequestHandler):
                                         # desktop rCAD can open and save the documents (/content, /files)
                                         "files": bool(self.app.projects),
                                         # folders of projects, through rcad serve
-                                        "folders": bool(self.app.projects and self.app.projects.serve_url)})
+                                        "folders": bool(self.app.projects and self.app.projects.serve_url),
+                                        # CNC machines shared between computers, kept by rcad serve
+                                        "machines": bool(self.app.projects and self.app.projects.serve_url)})
         if not self.authed():
             return
         if p == ["api", "sessions"]:

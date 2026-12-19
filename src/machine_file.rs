@@ -1010,6 +1010,160 @@ pub fn save_settings(s: &MachineSettings) -> Option<Result<PathBuf, String>> {
     })())
 }
 
+// ---------------------------------------------------------------- sync through the rCAD server
+
+/// Biggest `.rcadmachine` a server takes.
+pub const MAX_PACKAGE: u64 = 64 << 20;
+const SYNC_FILE: &str = ".sync.json";
+
+/// Check a `.rcadmachine` file sent to a server as machine `id`: a machine file of that id whose meshes are all
+/// there and match their hashes.
+pub fn check_package(bytes: &[u8], id: &str) -> Result<MachineFile, String> {
+    if !bytes.starts_with(b"PK") {
+        return Err("not a .rcadmachine file (a ZIP)".into());
+    }
+    let files: HashMap<String, Vec<u8>> = crate::grabcad::unzip(bytes)?.into_iter().collect();
+    let text = files.get("machine.json").ok_or("the file has no machine.json")?;
+    let f = parse(std::str::from_utf8(text).map_err(|_| "machine.json isn't text")?)?;
+    if f.id != id {
+        return Err(format!("that is machine {:?}, not {id:?}", f.id));
+    }
+    for p in &f.parts {
+        let b = files.get(&p.mesh).ok_or_else(|| format!("the file has no {} (part {})", p.mesh, p.name))?;
+        if !sha(b).starts_with(p.mesh.trim_start_matches("parts/").trim_end_matches(".bin")) {
+            return Err(format!("{} is damaged (its checksum doesn't match)", p.mesh));
+        }
+    }
+    Ok(f)
+}
+
+/// A `.rcadmachine` file's name and revision, without checking the meshes.
+pub fn peek_package(bytes: &[u8]) -> Option<(String, u64)> {
+    let files = crate::grabcad::unzip(bytes).ok()?;
+    let text = files.into_iter().find(|(n, _)| n == "machine.json")?.1;
+    let f = parse(std::str::from_utf8(&text).ok()?).ok()?;
+    Some((f.name, f.revision))
+}
+
+/// What both sides had the last time a machine was synced with a server: the local export's sha256 and the
+/// server's etag.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Synced {
+    pub local: String,
+    pub remote: String,
+    /// A copy a conflict installed here: kept on this computer only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+}
+
+/// What a sync did.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SyncReport {
+    pub host: String,
+    /// Sent to the server (new there, or changed here only).
+    pub pushed: Vec<String>,
+    /// Installed or updated from the server (new here, or changed there only).
+    pub pulled: Vec<String>,
+    pub unchanged: Vec<String>,
+    /// Changed on both sides since the last sync: this computer's is kept and the server's is installed
+    /// beside it as (id, the copy's id). Nothing is overwritten.
+    pub conflicts: Vec<(String, String)>,
+    pub errors: Vec<String>,
+}
+
+/// Sync every machine with the paired rCAD server (`remote::load_server`).
+pub fn sync() -> Result<SyncReport, String> {
+    ensure_migrated();
+    let s = crate::remote::load_server().ok_or("this computer isn't paired with an rCAD server (start screen: another computer)")?;
+    let c = crate::remote::Client::connect(&s)?;
+    let root = root().ok_or("no config folder (HOME isn't set)")?;
+    sync_in(&root, &c)
+}
+
+/// Sync the machines in `root` with server `c`. A machine only here is sent; one only there is installed; one
+/// changed on one side since the last sync goes to the other; one changed on both keeps this computer's and
+/// installs the server's beside it. A machine deleted here comes back from the server (delete it there too by
+/// not syncing it: nothing is deleted by a sync).
+pub fn sync_in(root: &Path, c: &crate::remote::Client) -> Result<SyncReport, String> {
+    if !c.has_machines() {
+        return Err(format!("{} doesn't keep machines yet (its rCAD server needs updating)", if c.host.is_empty() { "the server" } else { &c.host }));
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("can't make {}: {e}", root.display()))?;
+    let host = if c.host.is_empty() { c.base.clone() } else { c.host.clone() };
+    let mut rep = SyncReport { host: host.clone(), ..Default::default() };
+    let state_path = root.join(SYNC_FILE);
+    let mut state: BTreeMap<String, BTreeMap<String, Synced>> = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mine = state.entry(host.clone()).or_default();
+    let remote: BTreeMap<String, String> = c.machines()?.into_iter().filter_map(|v| Some((v.get("id")?.as_str()?.to_string(), v.get("etag")?.as_str()?.to_string()))).collect();
+    let local: Vec<String> = ids_in(root);
+    let mut all: Vec<String> = local.iter().cloned().chain(remote.keys().cloned()).collect();
+    all.sort();
+    all.dedup();
+    let pull = |id: &str, as_id: &str, replace: bool| -> Result<(), String> {
+        let (bytes, _) = c.machine(id)?;
+        let tmp = root.join(format!(".sync-{}-{}.{EXT}", std::process::id(), now_secs()));
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        let r = import_in(root, &tmp, Some(as_id), replace);
+        let _ = std::fs::remove_file(&tmp);
+        r.map(|_| ())
+    };
+    for id in all {
+        let here = local.contains(&id);
+        let there = remote.get(&id).cloned();
+        let base = mine.get(&id).cloned();
+        let res: Result<(), String> = (|| {
+            let hl = if here { Some(sha(&export_in(root, &id)?)) } else { None };
+            match (hl, there) {
+                (Some(_), None) if base.as_ref().is_some_and(|b| b.local_only) => rep.unchanged.push(id.clone()),
+                (Some(hl), None) => {
+                    let tag = c.put_machine(&id, &export_in(root, &id)?, "").map_err(|e| e.to_string())?;
+                    mine.insert(id.clone(), Synced { local: hl, remote: tag, local_only: false });
+                    rep.pushed.push(id.clone());
+                }
+                (None, Some(hr)) => {
+                    pull(&id, &id, false)?;
+                    mine.insert(id.clone(), Synced { local: sha(&export_in(root, &id)?), remote: hr, local_only: false });
+                    rep.pulled.push(id.clone());
+                }
+                (Some(hl), Some(hr)) => {
+                    let lc = base.as_ref().map(|b| b.local != hl).unwrap_or(true);
+                    let rc = base.as_ref().map(|b| b.remote != hr).unwrap_or(true);
+                    if hl == hr || (!lc && !rc) {
+                        mine.insert(id.clone(), Synced { local: hl, remote: hr, local_only: false });
+                        rep.unchanged.push(id.clone());
+                    } else if lc && !rc {
+                        let tag = c.put_machine(&id, &export_in(root, &id)?, &hr).map_err(|e| e.to_string())?;
+                        mine.insert(id.clone(), Synced { local: hl, remote: tag, local_only: false });
+                        rep.pushed.push(id.clone());
+                    } else if rc && !lc {
+                        pull(&id, &id, true)?;
+                        mine.insert(id.clone(), Synced { local: sha(&export_in(root, &id)?), remote: hr, local_only: false });
+                        rep.pulled.push(id.clone());
+                    } else {
+                        // keep this computer's (the next change here goes up as usual) and theirs beside it,
+                        // on this computer only
+                        let copy = free_id_in(root, &format!("{id} ({host})"));
+                        pull(&id, &copy, false)?;
+                        mine.insert(id.clone(), Synced { local: hl, remote: hr, local_only: false });
+                        mine.insert(copy.clone(), Synced { local: sha(&export_in(root, &copy)?), remote: String::new(), local_only: true });
+                        rep.conflicts.push((id.clone(), copy));
+                    }
+                }
+                (None, None) => {}
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            rep.errors.push(format!("{id}: {e}"));
+        }
+    }
+    if let Ok(t) = serde_json::to_string_pretty(&state) {
+        let _ = write_atomic(&state_path, t.as_bytes());
+    }
+    Ok(rep)
+}
+
 // ---------------------------------------------------------------- migration from the old layout
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1059,7 +1213,7 @@ fn legacy_files(root: &Path) -> Vec<(String, String)> {
                 .filter_map(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
                     let stem = n.strip_suffix(".json")?.to_string();
-                    (n != MANIFEST && !stem.starts_with('.')).then_some((n, stem))
+                    (n != MANIFEST && n != SYNC_FILE && !stem.starts_with('.')).then_some((n, stem))
                 })
                 .collect()
         })

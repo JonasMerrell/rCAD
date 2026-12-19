@@ -52,6 +52,9 @@ token as the Capture app). Standard library only.
     POST /api/folders, /api/folder/<id>/(rename|move|remove), /api/project/<id>/(move|documents)
     GET  /api/project/<id>/file/<path>
     POST /api/projects                      (with a "folder", or always while rcad serve is up)
+    GET  /api/machines, GET|PUT /api/machines/<id>
+                                            the CNC machines every computer shares (.rcadmachine files,
+                                            src/machine_file.rs sync), kept by rcad serve
 
     and GET /api/projects adds its "folders" and "projects", and each document's real "project"
     and "folder". Without rcad serve everything else here works as before, with no folders.
@@ -145,6 +148,8 @@ SIDE_DIRS = {".rcad-chats": r"[A-Za-z0-9-]{1,64}(\.context)?\.json"}
 # here: by subfolder of .rcad-cache ("" itself), the file names allowed there and what each starts
 # with unpacked (one of these, then the key of its name)
 SIDE_CACHE = ".rcad-cache"
+# biggest machine file passed on to rcad serve (src/machine_file.rs MAX_PACKAGE)
+MAX_MACHINE = 64 << 20
 CACHE_KINDS = {
     "": (r"[0-9a-f]{16}\.part\.gz", (b"RCADPRT1",)),
     "cam-build": (r"[0-9a-f]{16}\.build\.gz", (b"RCADBLD1",)),
@@ -594,14 +599,18 @@ class Projects:
 
     # ---------------------------------------------------------------- rcad serve
 
-    def to_serve(self, method, path, auth, body=None, timeout=15):
+    def to_serve(self, method, path, auth, body=None, timeout=15, raw=None, headers=None):
         """A request to rcad serve: (status, response) with the response still to be read (and
-        closed), or (None, error text) when it can't be reached."""
+        closed), or (None, error text) when it can't be reached. `raw`: bytes sent as they are
+        (with `headers`) instead of a JSON `body`."""
         if not self.serve_url:
             return None, "folders need rcad serve, which isn't set up on this computer"
-        data = json.dumps(body).encode() if body is not None else None
+        data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.serve_url + path, data=data, method=method, headers={"Authorization": auth or ""})
-        if data is not None:
+        for k, v in (headers or {}).items():
+            if v:
+                req.add_header(k, v)
+        if data is not None and raw is None:
             req.add_header("Content-Type", "application/json")
         try:
             r = urllib.request.urlopen(req, timeout=timeout)
@@ -2321,7 +2330,7 @@ def handle(h, method, p, projects, body=None):
     if method == "POST" and (p == ["api", "folders"] or (len(p) == 4 and p[1] == "folder") or (len(p) == 4 and p[1] == "project" and p[3] in ("move", "documents"))) and p[0] == "api":
         h.send_json(*projects.serve_json("POST", h.path, auth, body, timeout=60))
         return True
-    if method == "GET" and len(p) >= 5 and p[:2] == ["api", "project"] and p[3] == "file":
+    if method == "GET" and (len(p) >= 5 and p[:2] == ["api", "project"] and p[3] == "file" or p[:2] == ["api", "machines"] and len(p) <= 3):
         code, r = projects.to_serve("GET", h.path, auth, timeout=60)
         if code is None:
             h.send_json(503, {"error": r})
@@ -2331,6 +2340,11 @@ def handle(h, method, p, projects, body=None):
             for k in ("Content-Type", "Content-Length", "ETag", "X-Rcad-Modified"):
                 if r.headers.get(k):
                     h.send_header(k, r.headers.get(k))
+            if not r.headers.get("Content-Length"):
+                # rcad serve sends files chunked (unpacked here): without a length the end of the
+                # body is the end of the connection
+                h.send_header("Connection", "close")
+                h.close_connection = True
             h.end_headers()
             shutil.copyfileobj(r, h.wfile, 1 << 20)
         return True
@@ -2503,6 +2517,26 @@ def handle_put(h, p, projects):
                                                 never replaced (CACHE_KINDS)
 
     True if handled (the body is read or drained either way)."""
+    if len(p) == 3 and p[:2] == ["api", "machines"]:
+        # the machines every computer shares: rcad serve keeps and checks them
+        n = h.length()
+        if n <= 0 or n > MAX_MACHINE:
+            h.drain()
+            h.send_json(413 if n > 0 else 411, {"error": "bad size"})
+            return True
+        data = h.rfile.read(n)
+        heads = {k: h.headers.get(k) for k in ("If-Match", "If-None-Match", "X-Rcad-Client", "Content-Type")}
+        code, r = projects.to_serve("PUT", h.path, h.headers.get("Authorization"), raw=data, headers=heads, timeout=120)
+        if code is None:
+            h.send_json(503, {"error": r})
+            return True
+        with r:
+            raw = r.read()
+        try:
+            h.send_json(code, json.loads(raw or b"{}"))
+        except ValueError:
+            h.send_json(502, {"error": "rcad serve gave something that isn't JSON"})
+        return True
     if not (len(p) >= 4 and p[:2] == ["api", "doc"]):
         return False
     did = p[2]
