@@ -1286,6 +1286,9 @@ fn machine_checks(cam: &Cam, ctx: &Ctx, paths: &mut [Toolpath]) {
                 ));
             }
         }
+        if let Some(e) = crate::cam::coating_problem(tool, &cam.stock.material) {
+            tp.warnings.push(e);
+        }
         if let Some(other) = cam.tools.iter().find(|t| t.number == tool.number && t.id != tool.id) {
             tp.warnings.push(format!(
                 "T{} is also the number of {}: the machine can't tell them apart (tool change and length offset H{})",
@@ -4276,6 +4279,60 @@ mod tests {
         c.op_mut(a).unwrap().power_cap = Some(2000.0);
         let (_, cap) = budget(&c);
         assert!((cap - 765.0).abs() < 2.0, "never over the never-exceed: {cap}");
+    }
+
+    /// A36 on the DMC2: T9 (3/8" 4-flute AlTiN, 32 out) roughing the plinth at 4500 rpm from the power budget.
+    /// Under the 9000 rpm knee the spindle has half of 9k's power, so the budget is 335 W with a 425 W cap (0.9
+    /// N·m), not 9k's 671 / 850 W, and the peak stays under it. A DLC tool on the same job is warned about.
+    #[test]
+    fn a36_adaptive_at_4500_stays_under_the_torque_limit() {
+        let part = plinth();
+        let mut c = Cam::default();
+        c.stock.size = Some([86.0, 86.0, 30.0]);
+        c.stock.bottom = 0.0;
+        c.stock.material = "A36 steel".into();
+        (c.machine.spindle_power, c.machine.spindle_efficiency, c.machine.spindle_rated_rpm) = (2600.0, 0.43, 9000.0);
+        (c.machine.spindle_above_rated, c.machine.spindle_never_exceed, c.machine.spindle_caution) = (0.76, 0.85, 0.76);
+        c.machine.max_feed = 3000.0;
+        let t9 = Tool {
+            name: "3/8 4 FLUTE AlTiN 1in LOC (steel)".into(),
+            number: 9,
+            kind: ToolKind::Flat,
+            diameter: 9.525,
+            shank_diameter: 9.525,
+            flutes: 4,
+            flute_length: 25.4,
+            stickout: 32.0,
+            rpm: 4500.0,
+            feed: 630.0,
+            plunge_feed: 150.0,
+            stepdown: 6.0,
+            stepover: 0.07,
+            ..Default::default()
+        };
+        let t = c.add_tool(t9.clone());
+        let a = c.add_op(OpKind::Adaptive, t);
+        {
+            let o = c.op_mut(a).unwrap();
+            o.bottom = Some(-12.0);
+            o.stepdown = Some(6.0);
+            o.power_target = Some(0.0);
+        }
+        let (target, cap) = power_budget(&c, c.op(a).unwrap(), &t9).unwrap();
+        assert!((target - 335.0).abs() < 2.0 && (cap - 425.0).abs() < 2.0, "{target} {cap}");
+        let tp = generate(&c, &part).remove(0);
+        assert!(!tp.warnings.iter().any(|w| w.contains("coated")), "{:?}", tp.warnings);
+        let note = tp.warnings.iter().find(|w| w.starts_with("power budget")).unwrap_or_else(|| panic!("{:?}", tp.warnings));
+        let i = note.find(" W at the most").unwrap();
+        let peak: f64 = note[..i].trim_end().rsplit(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap().parse().unwrap();
+        assert!(peak > 100.0 && peak <= cap + 1.0, "{note}");
+        // the aluminium tool on the steel job
+        let mut t8 = t9;
+        (t8.name, t8.number, t8.flutes) = ("3/8 3 FLUTE DLC 1in LOC".into(), 8, 3);
+        let t = c.add_tool(t8);
+        c.op_mut(a).unwrap().tool = t;
+        let tp = generate(&c, &part).remove(0);
+        assert!(tp.warnings.iter().any(|w| w.starts_with("T8 is DLC coated")), "{:?}", tp.warnings);
     }
 
     /// The feed schedule on the plinth (the DMC2 at S9000, F3000 top feed, 1118 W at the shaft, never past 85 %,
