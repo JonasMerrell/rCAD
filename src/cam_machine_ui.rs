@@ -34,6 +34,8 @@ pub struct MachineUi {
 pub enum Action {
     Import,
     Edit,
+    /// The machine manager.
+    Manage,
 }
 
 /// The machine model rows of a setup's Machine section.
@@ -57,6 +59,9 @@ pub fn setup_rows(ui: &mut Ui, c: &mut Cam, importing: bool) -> Option<Action> {
             ui.label(RichText::new("Reading the machine…").size(12.0));
         } else if ui.button("Import machine STEP…").on_hover_text("Read a STEP (or Parasolid .x_t) assembly of the machine; name its axes X/Y/Z axis and its frame Base, or set them afterwards").clicked() {
             act = Some(Action::Import);
+        }
+        if ui.button("Machines…").on_hover_text("Your machines: import, export (one .rcadmachine file to back up or share), duplicate, delete; their settings and tools").clicked() {
+            act = Some(Action::Manage);
         }
         if !c.machine.model.is_empty() && ui.button("Axes…").on_hover_text("Which axis moves each part, where the spindle and the table are, and the travel").clicked() {
             act = Some(Action::Edit);

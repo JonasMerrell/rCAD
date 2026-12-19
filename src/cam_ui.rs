@@ -69,6 +69,8 @@ pub struct CamUi {
     /// Name to save the operations under as a template.
     tpl_name: String,
     pub machine: crate::cam_machine_ui::MachineUi,
+    /// The machine manager window.
+    pub machines: crate::machine_ui::Manager,
     /// The machine placed for the setup, kept while the setup and machine stay the same: (key, placed).
     placed: Option<(u64, Arc<crate::cam_machine::Placed>)>,
     /// The setup page shown under the work tree when no operation or tool is picked.
@@ -1520,6 +1522,7 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
     }
     match machine_act {
         Some(crate::cam_machine_ui::Action::Import) => crate::cam_machine_ui::start_import(app, &ui.ctx().clone(), ci),
+        Some(crate::cam_machine_ui::Action::Manage) => crate::machine_ui::open(app),
         Some(crate::cam_machine_ui::Action::Edit) => {
             let n = app.ws.cams[ci].machine.model.clone();
             crate::cam_machine_ui::edit(app, &n);
@@ -3293,6 +3296,7 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
     crate::cam_hd_ui::step(app, &ctx);
     library_window(app, &ctx);
     crate::cam_machine_ui::window(app, &ctx);
+    crate::machine_ui::window(app, &ctx);
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     if app.viewport_rect != rect {
