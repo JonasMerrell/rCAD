@@ -100,6 +100,21 @@ rCAD migrates the old files the first time it looks at the machines:
 `rcad machine migrate --dry-run` shows what it would do; `RCAD_NO_MACHINE_MIGRATION=1` turns the
 automatic migration off.
 
+## In the editor
+
+A Manufacture tab's *Machine* section has **Machines…**: the installed machines on the left (the
+default one marked, revision, size, number of states), and the chosen one on the right:
+
+- *Import machine file…*, *Export…* (one `.rcadmachine`), *Duplicate* (under a new id), *Delete…*
+  (to `machines/.trash`), *Use in this setup*, *Make default*;
+- identity (name, maker, notes), geometry (parts, travel, *Axes…* for the normal state and each
+  state), the vise stations, the settings people change most (post, spindle rpm, power and its curve,
+  load limits, feeds, rapids, max chamfer cut, spin-up, tool changer) with *Take from* the open setup,
+  and the tools (number, stick-out, remove; *Add* the setup's tools, *Put in this setup*);
+- *Save* writes `machine.json` (the revision goes up), *Revert* drops the edits.
+
+![](screenshots/machine-manager.png)
+
 ## Command line
 
     rcad machine list [--json]

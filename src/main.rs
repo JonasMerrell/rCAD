@@ -39,6 +39,8 @@ mod machine_file;
 #[cfg(feature = "cam")]
 mod machine_cli;
 #[cfg(feature = "cam")]
+mod machine_ui;
+#[cfg(feature = "cam")]
 mod cam_machine_ui;
 #[cfg(feature = "cam")]
 mod cam_sheet;
