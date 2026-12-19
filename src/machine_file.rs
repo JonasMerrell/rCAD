@@ -647,13 +647,18 @@ pub fn export(id: &str, out: &Path) -> Result<u64, String> {
     Ok(b.len() as u64)
 }
 
+/// This computer's home folder: `HOME`, or `USERPROFILE` on Windows.
+fn home_dir() -> Option<String> {
+    std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok())
+}
+
 /// Make a machine file fit to give away: the settings' model reference points at the machine itself, and
 /// anything naming this computer's home folder or carrying a token is taken out.
 fn scrub(f: &mut MachineFile) {
     if let Some(s) = &mut f.settings {
         s.machine.model = String::new();
     }
-    let home = std::env::var("HOME").ok().filter(|h| h.len() > 1);
+    let home = home_dir().filter(|h| h.len() > 1);
     let mut v = serde_json::to_value(&*f).unwrap_or_default();
     fn walk(v: &mut serde_json::Value, home: Option<&str>) {
         match v {
@@ -1546,7 +1551,7 @@ mod tests {
         put_model(&mut f, None, &mill("Mill", &[]), &mut meshes).unwrap();
         put_model(&mut f, Some("ATC"), &mill("Mill ATC", &["ATC/arm"]), &mut meshes).unwrap();
         f.variants[0].aliases.push("Mill-ATC".into());
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/someone".into());
+        let home = home_dir().unwrap_or_else(|| "/home/someone".into());
         f.settings = Some(MachineSettings {
             post: "rcnc".into(),
             machine: crate::cam::Machine { model: format!("{home}/machines/Mill.json"), ..Default::default() },
