@@ -125,6 +125,15 @@ is an error listing what is there.
 the remote copy changed since it was opened the call fails and says so (open it
 again to take theirs, or pass `"overwrite_remote": true` to replace theirs).
 
+## Machines
+
+A CNC machine (geometry and its states, vise stations, spindle and power curve, feeds and limits, post,
+tools) is one folder in `~/.config/cad-rust-app/machines/<id>/`, and one `.rcadmachine` file to back up
+or share (docs/machines.md). Setups name it in `machine.model`: `DMC2`, `DMC2#ATC` (a variant) or an
+old name such as `DMC2-carabiner`. `rcad machine list|export|import|migrate` and `cam_machine`
+`list`/`export`/`import` handle the files; the old one-file-per-state layout is migrated by itself and
+its files are left where they were.
+
 ## Plugins
 
 Plugins add feature types, commands and exporters to rCAD: a folder with a `plugin.toml` and Rhai
@@ -240,7 +249,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `plan_part_job` | the standard two-station part job (op 1 from the raw blank in one vise station, op 2 flipped in the other, one job with first/cycle/last programs): from the part, the measured blank, its material and the carrier's locating bores it makes both setups and the standard operations (Find stock from the saved vise location, facing, power-budget adaptive roughing in laps, the whole side profile in one finishing pass, carrier bores, edge breaks; op 2: a stop to blow the bores out, Find bores, facing, the band rough, the seam chamfer), checks where the op 1 / op 2 seam falls, takes the part's own operations as `extra`, overrides (`ops`) and `skip`, adds everything with `build: false` and returns the exact steps; see docs/part-job.md |
 | `cam_template` | list, save, apply or delete operation templates (operations and their tools, without part-specific heights and picks) |
 | `cam_op` / `cam_info` | add, edit, reorder or delete operations (2.5D, plus 3D adaptive, parallel, waterline, scallop, pencil and deburr, and trace / vcarve on the Part Studio's `sketches`; a 3D finish's `boundary` sketches keep its tool centre inside them; `rest` to cut only what is left); toolpath stats, cycle time and warnings |
-| `cam_machine` | the mill's own geometry: `import` a STEP assembly of the machine (parts named "X axis", "Base", … are put on those axes; the spindle, table and travel are guessed), fix what carries each part (`carriers`), `rides`, `travel`, `spindle`, `table`, `holders`, `vise` (its stations: fixed jaw face and side, ledge height, grip, the moving jaw's parts and the grid they move on), `move` (parts out of place in the CAD); `cam` makes it that setup's machine with `on_table` placing the work on the table |
+| `cam_machine` | the machine file (docs/machines.md): `list`; `export` one `.rcadmachine` file with its geometry, variants, vise stations, settings and tools, `import` one (`id`, `replace`); `take_settings` / `take_tools` from a setup into it; and the mill's own geometry: `import` a STEP assembly of the machine (parts named "X axis", "Base", … are put on those axes; the spindle, table and travel are guessed), fix what carries each part (`carriers`), `rides`, `travel`, `spindle`, `table`, `holders`, `vise` (its stations: fixed jaw face and side, ledge height, grip, the moving jaw's parts and the grid they move on), `move` (parts out of place in the CAD); `cam` makes it that setup's machine with `on_table` placing the work on the table |
 | `simulate_cam` / `render_cam` | material removal simulation with crash detection and the cycle time split into cutting, air cutting, rapids and between operations (`air_time`; rapids into stock, shank/holder hits, gouges; with a machine model also the head, column and table against each other, the stock, the part and the fixtures, the tool against the table, and moves beyond the travel; a chamfer pass wider than the machine's `max_chamfer_cut`, 0.75 mm by default), optional PNG; toolpath render. `simulate_cam` `detail` is the high-detail simulation instead: what the setup and those it follows leave, every move swept exactly, in a `box` at micrometres, compared with the design (largest cut-in and stock left, where and by which operation, per-face deviation in µm; PNG coloured by deviation or operation); `verify_gcode` `detail` does the same on a posted program; see docs/hd-simulation.md |
 | `export_gcode` | G-code for GRBL, LinuxCNC, Fanuc or Mach3 |
 | `compare_gcode` | two G-code files side by side, operation by operation (paired by work offset and name): identical, same path with other moves or feeds, or how far the cutting paths stray from each other and where; plus the tool changes, speeds, dwells, stops, messages and `(RCNC …)` probing lines that differ, and the header (tools, stick-outs, stations). For checking a re-post against the program that was cut |

@@ -798,3 +798,54 @@ fn scaling_bench() {
         }
     }
 }
+
+/// A machine made from a STEP file goes into its own folder, exports to one .rcadmachine file and imports
+/// under a new id with the same model, all on a profile of its own; `rcad machine` sees both.
+#[test]
+fn machine_files_export_and_import() {
+    let dir = scratch("machine-file");
+    let cfg = dir.join("cfg");
+    let script = dir.join("machine.json");
+    std::fs::write(
+        &script,
+        json!([
+            {"tool": "new_document", "args": {}},
+            {"tool": "create_sketch", "args": {"plane": "top"}},
+            {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [-100, -60], "corner2": [100, 60]}]}},
+            {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 20}}},
+            {"tool": "export", "args": {"format": "step", "path": "frame.step"}},
+            {"tool": "cam_machine", "args": {"import": "frame.step", "name": "Mill"}},
+            {"tool": "cam_machine", "args": {"name": "Mill", "maker": "Test shop", "notes": "a block"}},
+            {"tool": "cam_machine", "args": {"name": "Mill", "export": "out/mill.rcadmachine"}},
+            {"tool": "cam_machine", "args": {"import": "out/mill.rcadmachine", "id": "Mill copy"}},
+            {"tool": "cam_machine", "args": {"list": true}}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let o = Command::new(exe()).args(["run", "--no-parts"]).arg(&script).current_dir(&dir).env("XDG_CONFIG_HOME", &cfg).output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(o.status.success(), "{:?}\n{}", lines, String::from_utf8_lossy(&o.stderr));
+    assert_eq!(lines[7]["result"]["exported"], json!("Mill"));
+    assert_eq!(lines[8]["result"]["imported"]["id"], json!("Mill copy"));
+    let list = &lines[9]["result"];
+    assert_eq!(list["machines"], json!(["Mill", "Mill copy"]));
+    assert_eq!(list["installed"][1]["maker"], json!("Test shop"));
+    let machines = cfg.join("cad-rust-app/machines");
+    let a: Value = serde_json::from_str(&std::fs::read_to_string(machines.join("Mill/machine.json")).unwrap()).unwrap();
+    let b: Value = serde_json::from_str(&std::fs::read_to_string(machines.join("Mill copy/machine.json")).unwrap()).unwrap();
+    assert_eq!((a["format"].clone(), a["version"].clone()), (json!("rcad-machine"), json!(1)));
+    assert_eq!((a["model"].clone(), a["parts"].clone(), a["notes"].clone()), (b["model"].clone(), b["parts"].clone(), b["notes"].clone()));
+    // the command line
+    let o = Command::new(exe()).args(["machine", "list", "--json"]).env("XDG_CONFIG_HOME", &cfg).output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["machines"].as_array().unwrap().len(), 2);
+    let o = Command::new(exe()).args(["machine", "export", "Mill copy"]).arg(dir.join("copy.rcadmachine")).env("XDG_CONFIG_HOME", &cfg).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(exe()).args(["machine", "import"]).arg(dir.join("copy.rcadmachine")).env("XDG_CONFIG_HOME", &cfg).output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["id"], json!("Mill copy 2"));
+    let o = Command::new(exe()).args(["machine", "delete", "Mill copy 2"]).env("XDG_CONFIG_HOME", &cfg).output().unwrap();
+    assert!(o.status.success() && !machines.join("Mill copy 2").exists() && machines.join(".trash").is_dir());
+    let _ = std::fs::remove_dir_all(&dir);
+}

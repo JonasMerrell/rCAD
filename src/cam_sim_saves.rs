@@ -125,7 +125,7 @@ pub fn keep_ops(sim: &mut Sim, cam: &Cam, paths: &[Toolpath], extra: u64) {
     h.write(format!("rcad {} cam ops {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
     hash_setup(&mut h, cam);
     if sim.machine.is_some() && !cam.machine.model.is_empty() {
-        let Some(bytes) = crate::cam_machine::path_of(&cam.machine.model).and_then(|p| std::fs::read(p).ok()) else { return };
+        let Some(bytes) = crate::cam_machine::fingerprint(&cam.machine.model) else { return };
         h.write(&bytes);
     }
     if let Some(m) = &sim.machine {
