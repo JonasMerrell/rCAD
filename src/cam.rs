@@ -1387,6 +1387,10 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 fn is_zero3(t: &[f64; 3]) -> bool {
     t.iter().all(|v| *v == 0.0)
 }
@@ -1448,6 +1452,10 @@ pub struct Machine {
     pub rapid_z: f64,
     /// Automatic tool changer; without one the program pauses (M0) for each tool change.
     pub tool_changer: bool,
+    /// Pockets in the tool changer (tool numbers 1 to this); 0 = not known. The setup sheet flags a job
+    /// needing more, or a tool numbered past it.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tool_pockets: u32,
     /// Seconds to wait after starting the spindle before cutting (a VFD spindle needs a few to come up to speed).
     pub spin_up: f64,
     /// The machine's own geometry for the simulation (a machine in ~/.config/cad-rust-app/machines, or a
@@ -1505,6 +1513,7 @@ impl Default for Machine {
             link_feed: 0.0,
             rapid_z: 0.0,
             tool_changer: false,
+            tool_pockets: 0,
             spin_up: 5.0,
             model: String::new(),
             spindle_power: 0.0,

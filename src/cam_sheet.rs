@@ -1,5 +1,7 @@
 //! Setup sheet: a printable HTML page for the operator with the stock, work zero, fixtures, tools and
-//! operations of a setup, and a picture of the part on the machine.
+//! operations of a setup, and a picture of the part on the machine. It starts with the tools to load (`Load`):
+//! each tool's number and pocket, checked against the machine's tool table and the changer's pockets, per setup
+//! and for the whole job.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -7,7 +9,7 @@ use std::fmt::Write;
 use base64::Engine;
 use glam::DVec3;
 
-use crate::cam::{fmt_mm, Cam, OpKind, ToolKind};
+use crate::cam::{fmt_mm, Cam, OpKind, Tool, ToolKind};
 use crate::cam_paths::{self, Move, Part, Toolpath};
 use crate::cam_sim::{class_rgb, Sim, CLASS_GOUGE, CLASS_PATH, CLASS_STOCK};
 use crate::kernel::BodyMesh;
@@ -309,6 +311,10 @@ pub struct Visuals {
     pub air: Vec<crate::cam_sim::OpAir>,
     /// Each operation's chip evacuation.
     pub chips: Vec<crate::cam_sim::OpChips>,
+    /// The other setups of the job, not built here (their tools join the load list).
+    pub others: Vec<SetupTools>,
+    /// The machine's tool table, to check the load against.
+    pub machine: Option<MachineTools>,
 }
 
 /// The simulation for the sheet: from what the setup before left (`left`), with the setup's machine model
@@ -333,7 +339,7 @@ pub fn visuals(cam: &Cam, part: &Part, paths: &[Toolpath], sim: Option<Sim>) -> 
     let iso = setup_shot(cam, part, sim.as_ref(), "iso", 760, 540);
     let top = setup_shot(cam, part, sim.as_ref(), "top", 400, 300);
     let front = setup_shot(cam, part, sim.as_ref(), "front", 400, 300);
-    let mut v = Visuals { iso, top, front, ops: vec![], sim: None, events: vec![], loads: vec![], unfinished: None, air: vec![], chips: vec![] };
+    let mut v = Visuals { iso, top, front, ops: vec![], sim: None, events: vec![], loads: vec![], unfinished: None, air: vec![], chips: vec![], others: vec![], machine: machine_tools(cam) };
     let Some(mut sim) = sim else {
         v.ops = paths.iter().map(|_| None).collect();
         return v;
@@ -461,9 +467,12 @@ fn rgb(c: [u8; 3]) -> String {
 }
 
 /// The setup sheet as a self-contained HTML page, with pictures of the setup, each operation and the
-/// simulation (run here: give `new_sim`, or None for the setup pictures only).
-pub fn sheet(cam: &Cam, part: &Part, paths: &[Toolpath], sim: Option<Sim>) -> String {
-    html(cam, part, paths, &visuals(cam, part, paths, sim))
+/// simulation (run here: give `new_sim`, or None for the setup pictures only). `others`: the job's other
+/// setups (`related`), whose tools join the load list.
+pub fn sheet(cam: &Cam, part: &Part, paths: &[Toolpath], sim: Option<Sim>, others: Vec<SetupTools>) -> String {
+    let mut vis = visuals(cam, part, paths, sim);
+    vis.others = others;
+    html(cam, part, paths, &vis)
 }
 
 /// The setup sheet as a self-contained HTML page.
@@ -500,13 +509,24 @@ figure{{text-align:center}} figcaption{{text-align:left}}
 .op .body{{display:grid;grid-template-columns:1fr auto;gap:10px;margin-top:8px}} .op table td{{padding:2px 6px}}
 svg.tool{{display:block;max-width:90px;height:auto}} td.draw{{width:60px}} td.draw svg{{max-height:110px;width:auto}}
 .legend{{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0}} .legend span{{display:flex;gap:6px;align-items:center}}
+.load h2{{margin-top:14px}} .load .small{{font-size:11px;margin:6px 0 0}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;margin-top:8px}}
+.tc{{border:2px solid #1d2330;border-radius:8px;padding:6px 10px 8px;break-inside:avoid;line-height:1.3}} .tc.bad{{border-color:#b3401a;background:#fdf1ec}}
+.tt{{display:flex;align-items:baseline;justify-content:space-between}} .tn{{font-size:34px;font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums}}
+.ord{{font-size:13px;font-weight:700;color:#556;border:1px solid #9aa3ae;border-radius:10px;padding:0 6px}} .pk{{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:#445}}
+.nm{{font-weight:700;margin-top:3px}} .ds{{font-size:14px;font-weight:600;margin-top:2px}} .so{{margin-top:3px}} .so b{{font-size:16px}} .hd{{color:#556;font-size:12px}}
+.us{{display:flex;flex-wrap:wrap;gap:3px;margin-top:4px}} .chip{{background:#eef1f5;border-radius:4px;padding:0 5px;font-size:11px}}
+.tf{{color:#b3401a;font-size:12px;font-weight:600;margin-top:3px}} .flag{{color:#b3401a;font-weight:700;margin:2px 0}} .okline{{color:#1d7a3e;font-weight:700;margin:2px 0}}
+table.order{{margin-top:8px;width:auto}} table.order td,table.order th{{padding:2px 10px 2px 0}}
 @media (max-width:700px){{.grid,.views,.ops{{grid-template-columns:1fr}} table{{display:block;overflow-x:auto}}}}
-@media print{{body{{margin:0;max-width:none}} h2{{break-after:avoid}} tr,figure,.kpis{{break-inside:avoid}} .ops{{grid-template-columns:1fr 1fr}}}}
+@media print{{body{{margin:0;max-width:none}} h2{{break-after:avoid}} tr,figure,.kpis,.load{{break-inside:avoid}} .ops{{grid-template-columns:1fr 1fr}} .cards{{grid-template-columns:repeat(4,1fr)}} .tc.bad{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}}}
 </style></head><body><h1>{name}</h1><div class="muted">Setup sheet · program {program} · {post}</div>"#,
         name = esc(&cam.name),
         program = cam.program,
         post = esc(crate::cam::POSTS.iter().find(|p| p.0 == cam.post).map(|p| p.1).unwrap_or(&cam.post)),
     );
+    // what to load, first: the operator reads it standing at the tool changer
+    s.push_str(&load(cam, paths, &vis.others, vis.machine.as_ref()).html());
     let n_ops = paths.iter().filter(|p| !p.moves.is_empty()).count();
     let mut kpis = vec![
         ("Cycle time", time(total), false),
@@ -630,26 +650,25 @@ svg.tool{{display:block;max-width:90px;height:auto}} td.draw{{width:60px}} td.dr
         s.push_str("</table>");
     }
     // tools
-    s.push_str("<h2>Tools</h2><table><tr><th></th><th>T</th><th>Tool</th><th>Ø</th><th>Flutes</th><th>Flute length</th><th>Stick-out</th><th>Holder</th><th>Speed</th><th>Feed / plunge</th><th>Used by</th></tr>");
+    // the details of each tool (what to load is at the top)
+    s.push_str("<h2>Tool details</h2><table><tr><th></th><th>T</th><th>Tool</th><th>Ø</th><th>Flutes</th><th>Flute length</th><th>Stick-out</th><th>Speed</th><th>Feed / plunge</th><th>Used by</th></tr>");
     for id in &used {
         let Some(t) = cam.tool(*id) else { continue };
         let ops: Vec<String> = paths.iter().filter(|p| p.tool == *id && !p.moves.is_empty()).filter_map(|p| cam.op(p.op)).map(|o| esc(&o.name)).collect();
         let desc = t.describe();
         let name = if t.name.is_empty() || t.name == desc { esc(&desc) } else { format!("{}<div class=\"muted\">{}</div>", esc(&t.name), esc(&desc)) };
-        let holder = if t.holder_name.is_empty() { format!("Ø{} mm", fmt_mm(t.holder_diameter)) } else { esc(&t.holder_name) };
         // what the program runs: scaled with a capped spindle speed and capped at the machine's top feed
         let (feed, plunge) = cam.feeds(t);
         let _ = write!(
             s,
-            "<tr><td class=\"draw\">{}</td><td>T{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{} rpm</td><td class=\"n\">{} / {}</td><td>{}</td></tr>",
+            "<tr><td class=\"draw\">{}</td><td>T{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{} mm</td><td class=\"n\">{} rpm</td><td class=\"n\">{} / {}</td><td>{}</td></tr>",
             tool_svg(t, 110.0),
             t.number,
             name,
             fmt_mm(t.diameter),
             t.flutes,
             fmt_mm(t.flute_length),
-            format!("<b style=\"font-size:1.3em\">{} mm</b><div class=\"muted\">from the collet nut face; what the simulation assumed: set it when you load the tool</div>", fmt_mm(t.stickout)),
-            if t.kind == ToolKind::Tap && t.tapping_head { format!("{holder}, self-reversing tapping head") } else { holder },
+            fmt_mm(t.stickout),
             cam.spindle_rpm(t).round(),
             feed.round(),
             plunge.round(),
@@ -864,6 +883,403 @@ svg.tool{{display:block;max-width:90px;height:auto}} td.draw{{width:60px}} td.dr
     s
 }
 
+// ---------------------------------------------------------------- what to load in the tool changer
+
+/// One setup's tools, in the order its program first uses them.
+#[derive(Clone, Debug, Default)]
+pub struct SetupTools {
+    pub name: String,
+    pub tools: Vec<Tool>,
+}
+
+impl SetupTools {
+    /// A setup whose toolpaths aren't built here: the tools of its operations that aren't suppressed, in their order.
+    pub fn from_ops(cam: &Cam) -> SetupTools {
+        let mut tools: Vec<Tool> = vec![];
+        for o in cam.ops.iter().filter(|o| !o.suppressed) {
+            if let Some(t) = cam.tool(o.tool) {
+                if !tools.iter().any(|x| x.id == t.id) {
+                    tools.push(t.clone());
+                }
+            }
+        }
+        SetupTools { name: cam.name.clone(), tools }
+    }
+}
+
+/// The other setups of the job setup `ci` belongs to: those it runs `with` (or that run it), and those it
+/// follows or that follow it, all the way along, in the document's order.
+pub fn related(cams: &[Cam], ci: usize) -> Vec<usize> {
+    let linked = |a: &Cam, b: &Cam| a.follows == b.name || b.follows == a.name || a.with.contains(&b.name) || b.with.contains(&a.name);
+    let mut set = vec![ci];
+    let mut k = 0;
+    while k < set.len() {
+        let a = &cams[set[k]];
+        for (j, b) in cams.iter().enumerate() {
+            if !set.contains(&j) && b.name != a.name && linked(a, b) {
+                set.push(j);
+            }
+        }
+        k += 1;
+    }
+    set.retain(|&j| j != ci);
+    set.sort();
+    set
+}
+
+/// The tools a machine has (its machine file's tool table), to check the job against.
+#[derive(Clone, Debug, Default)]
+pub struct MachineTools {
+    pub name: String,
+    pub tools: Vec<Tool>,
+}
+
+/// The tool table of the installed machine the setup's `machine.model` names (None: no model, or one that isn't
+/// installed here).
+pub fn machine_tools(cam: &Cam) -> Option<MachineTools> {
+    let r = crate::machine_file::resolve(&cam.machine.model)?;
+    let f = crate::machine_file::read(&r.id).ok()?;
+    Some(MachineTools { name: f.name, tools: f.tools })
+}
+
+/// Are these the same cutter (whatever their numbers, names and holders)?
+pub fn same_tool(a: &Tool, b: &Tool) -> bool {
+    let near = |x: f64, y: f64, tol: f64| (x - y).abs() <= tol;
+    a.kind == b.kind
+        && near(a.diameter, b.diameter, 0.01)
+        && near(a.corner_radius, b.corner_radius, 0.01)
+        && (!matches!(a.kind, ToolKind::Chamfer | ToolKind::Engrave | ToolKind::Drill | ToolKind::SpotDrill | ToolKind::CenterDrill | ToolKind::TaperedBall | ToolKind::Dovetail) || near(a.angle, b.angle, 0.5))
+        && (!matches!(a.kind, ToolKind::Tap | ToolKind::ThreadMill) || near(a.pitch, b.pitch, 1e-3))
+        && (a.kind != ToolKind::Slot || near(a.cutting_width, b.cutting_width, 0.01))
+}
+
+/// One tool to load.
+#[derive(Clone, Debug)]
+pub struct LoadTool {
+    pub tool: Tool,
+    /// Where the job first uses it, 1 = the first tool.
+    pub order: usize,
+    /// The setups that use it (indexes into `Load::setups`).
+    pub setups: Vec<usize>,
+    /// What's wrong: not in the machine's tool table, another tool wants the pocket, …
+    pub flags: Vec<String>,
+}
+
+/// What to put in the tool changer (or have ready, without one) for a job.
+#[derive(Clone, Debug, Default)]
+pub struct Load {
+    pub changer: bool,
+    /// Pockets in the changer, 0 = not known.
+    pub pockets: u32,
+    /// The machine whose tool table the tools were checked against.
+    pub machine: Option<String>,
+    /// Each setup and its tool numbers in the order it uses them.
+    pub setups: Vec<(String, Vec<u32>)>,
+    /// Every tool of the job, in the order it is first used.
+    pub tools: Vec<LoadTool>,
+    /// Problems with the load as a whole.
+    pub flags: Vec<String>,
+    /// Things to know that aren't problems.
+    pub notes: Vec<String>,
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A tool in a few words: its name if it has one, else what it is.
+fn tool_words(t: &Tool) -> String {
+    let d = t.describe();
+    if t.name.is_empty() || t.name == d { d } else { format!("{} ({d})", t.name) }
+}
+
+impl Load {
+    /// The title of the block: with a changer, what goes in it; without, the tools to have at hand.
+    pub fn title(&self) -> &'static str {
+        if self.changer { "Load in the tool changer" } else { "Tools for this job (changed by hand)" }
+    }
+
+    /// One load does the whole job: no pocket wanted by two tools and no more tools than pockets.
+    pub fn one_load(&self) -> bool {
+        self.flags.is_empty() && self.tools.iter().all(|t| t.flags.is_empty())
+    }
+
+    /// From the setups' tools (`uses`: setup index and tool, in the order the job uses them; a tool may come
+    /// more than once), with the machine settings of `cam` and the machine's own tool table if there is one.
+    pub fn new(cam: &Cam, names: Vec<String>, uses: &[(usize, Tool)], table: Option<&MachineTools>) -> Load {
+        let changer = cam.machine.tool_changer;
+        let pockets = cam.machine.tool_pockets;
+        let mut load = Load { changer, pockets, machine: table.map(|m| m.name.clone()), setups: names.iter().map(|n| (n.clone(), vec![])).collect(), ..Default::default() };
+        let multi = names.len() > 1;
+        let setup_name = |i: usize| names.get(i).cloned().unwrap_or_else(|| format!("setup {}", i + 1));
+        for (si, t) in uses {
+            if let Some(s) = load.setups.get_mut(*si) {
+                if !s.1.contains(&t.number) {
+                    s.1.push(t.number);
+                }
+            }
+            match load.tools.iter_mut().find(|l| l.tool.number == t.number && same_tool(&l.tool, t)) {
+                Some(l) => {
+                    if !l.setups.contains(si) {
+                        l.setups.push(*si);
+                    }
+                }
+                None => {
+                    let order = load.tools.len() + 1;
+                    load.tools.push(LoadTool { tool: t.clone(), order, setups: vec![*si], flags: vec![] });
+                }
+            }
+        }
+        let slot = if changer { "pocket" } else { "number" };
+        let used_by = |l: &LoadTool| if multi { format!(" in {}", l.setups.iter().map(|&i| setup_name(i)).collect::<Vec<_>>().join(", ")) } else { String::new() };
+        // two different tools with one number
+        let n = load.tools.len();
+        for i in 0..n {
+            let rivals: Vec<String> = (0..n)
+                .filter(|&j| j != i && load.tools[j].tool.number == load.tools[i].tool.number)
+                .map(|j| format!("{}{}", tool_words(&load.tools[j].tool), used_by(&load.tools[j])))
+                .collect();
+            if !rivals.is_empty() {
+                let f = format!("{slot} {} is also wanted by {}", load.tools[i].tool.number, rivals.join(" and "));
+                load.tools[i].flags.push(f);
+            }
+        }
+        let mut seen = vec![];
+        for l in &load.tools {
+            let num = l.tool.number;
+            if seen.contains(&num) {
+                continue;
+            }
+            let k = load.tools.iter().filter(|x| x.tool.number == num).count();
+            if k > 1 {
+                seen.push(num);
+                load.flags.push(format!("T{num}: {k} different tools want {slot} {num}; renumber one so a single load does the job"));
+            }
+        }
+        // one tool under two numbers: it takes two pockets
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = (&load.tools[i], &load.tools[j]);
+                if same_tool(&a.tool, &b.tool) && a.tool.number != b.tool.number {
+                    load.notes.push(format!(
+                        "the {} is T{}{} and T{}{}: one tool, two {slot}s (give both the same number to load it once)",
+                        a.tool.describe(),
+                        a.tool.number,
+                        used_by(a),
+                        b.tool.number,
+                        used_by(b)
+                    ));
+                }
+            }
+        }
+        // the changer's size
+        if changer && pockets > 0 {
+            let mut nums: Vec<u32> = load.tools.iter().map(|l| l.tool.number).collect();
+            nums.sort();
+            nums.dedup();
+            if nums.len() > pockets as usize {
+                load.flags.push(format!("the job needs {} pockets and the changer has {pockets}: some tools go in by hand during the job", nums.len()));
+            }
+            for l in load.tools.iter_mut() {
+                if l.tool.number == 0 || l.tool.number > pockets {
+                    l.flags.push(format!("pocket {} isn't in the changer (pockets 1 to {pockets})", l.tool.number));
+                }
+            }
+        }
+        // the machine's tool table
+        match table {
+            Some(m) if m.tools.is_empty() => {
+                load.notes.push(format!("{}'s machine file has no tool table yet, so the pockets aren't checked (add its tools under Machines, or cam_machine take_tools)", m.name))
+            }
+            Some(m) => {
+                for l in load.tools.iter_mut() {
+                    let t = &l.tool;
+                    match m.tools.iter().find(|x| x.number == t.number) {
+                        Some(x) if same_tool(x, t) => {
+                            if (x.stickout - t.stickout).abs() > 0.5 {
+                                l.flags.push(format!("{}'s tool table has it at {} mm stick-out", m.name, fmt_mm(x.stickout)));
+                            }
+                        }
+                        Some(x) => l.flags.push(format!("{}'s tool table has the {} in {slot} {}", m.name, x.describe(), t.number)),
+                        None => {
+                            let elsewhere = m.tools.iter().find(|x| same_tool(x, t)).map(|x| format!(" (it has this tool as T{})", x.number)).unwrap_or_default();
+                            l.flags.push(format!("not in {}'s tool table{elsewhere}", m.name));
+                        }
+                    }
+                }
+            }
+            None if !cam.machine.model.is_empty() => load.notes.push(format!("the machine {} isn't installed here, so the pockets aren't checked against its tool table", cam.machine.model)),
+            None => {}
+        }
+        load
+    }
+
+    /// The job's tools as JSON, for the agent's result.
+    pub fn json(&self) -> serde_json::Value {
+        let tools: Vec<serde_json::Value> = self
+            .tools
+            .iter()
+            .map(|l| {
+                let t = &l.tool;
+                let mut v = serde_json::json!({
+                    "t": t.number,
+                    "tool": t.describe(),
+                    "stickout": t.stickout,
+                    "holder": holder_text(t),
+                    "first_use": l.order,
+                });
+                if !t.name.is_empty() && t.name != t.describe() {
+                    v["name"] = t.name.clone().into();
+                }
+                if self.setups.len() > 1 {
+                    v["setups"] = l.setups.iter().filter_map(|&i| self.setups.get(i).map(|s| s.0.clone())).collect::<Vec<_>>().into();
+                }
+                if !l.flags.is_empty() {
+                    v["flags"] = l.flags.clone().into();
+                }
+                v
+            })
+            .collect();
+        let mut v = serde_json::json!({"title": self.title(), "tool_changer": self.changer, "tools": tools, "one_load": self.one_load()});
+        if self.pockets > 0 {
+            v["pockets"] = self.pockets.into();
+        }
+        if let Some(m) = &self.machine {
+            v["checked_against"] = m.clone().into();
+        }
+        if self.setups.len() > 1 {
+            v["setups"] = self.setups.iter().map(|(n, t)| serde_json::json!({"name": n, "tools": t})).collect::<Vec<_>>().into();
+        }
+        if !self.flags.is_empty() {
+            v["flags"] = self.flags.clone().into();
+        }
+        if !self.notes.is_empty() {
+            v["notes"] = self.notes.clone().into();
+        }
+        v
+    }
+
+    /// The block at the top of the sheet.
+    pub fn html(&self) -> String {
+        let mut s = String::new();
+        let mut sub = vec![plural(self.tools.len(), "tool", "tools")];
+        if let Some(m) = &self.machine {
+            sub.push(esc(m));
+        }
+        if self.changer && self.pockets > 0 {
+            sub.push(format!("{} pockets", self.pockets));
+        }
+        if self.setups.len() > 1 {
+            sub.push(plural(self.setups.len(), "setup", "setups"));
+        }
+        let _ = write!(s, "<section class=\"load\"><h2>{} <span class=\"muted\">· {}</span></h2>", self.title(), sub.join(" · "));
+        if self.tools.is_empty() {
+            s.push_str("<p class=\"muted\">No operation has a toolpath yet.</p></section>");
+            return s;
+        }
+        let bad = self.flags.len() + self.tools.iter().filter(|t| !t.flags.is_empty()).count();
+        for f in &self.flags {
+            let _ = write!(s, "<div class=\"flag\">{}</div>", esc(f));
+        }
+        if bad > 0 && self.flags.is_empty() {
+            let _ = write!(s, "<div class=\"flag\">{} to check: see the red cards</div>", plural(bad, "tool", "tools"));
+        } else if bad == 0 && self.setups.len() > 1 {
+            let _ = write!(s, "<div class=\"okline\">One load covers all {} setups.</div>", self.setups.len());
+        }
+        s.push_str("<div class=\"cards\">");
+        for l in &self.tools {
+            let t = &l.tool;
+            let _ = write!(s, "<div class=\"tc{}\"><div class=\"tt\"><b class=\"tn\">T{}</b><span class=\"ord\">#{}</span></div>", if l.flags.is_empty() { "" } else { " bad" }, t.number, l.order);
+            if self.changer {
+                let _ = write!(s, "<div class=\"pk\">pocket {}</div>", t.number);
+            }
+            let d = t.describe();
+            if !t.name.is_empty() && t.name != d {
+                let _ = write!(s, "<div class=\"nm\">{}</div>", esc(&t.name));
+            }
+            let _ = write!(s, "<div class=\"ds\">{}</div>", esc(&d));
+            let _ = write!(s, "<div class=\"so\"><b>{} mm</b> stick-out</div><div class=\"hd\">{}</div>", fmt_mm(t.stickout), esc(&holder_text(t)));
+            if self.setups.len() > 1 {
+                // in every setup: one chip, not a list of long setup names
+                let names: Vec<String> = if l.setups.len() == self.setups.len() {
+                    vec![format!("<span class=\"chip\">all {} setups</span>", self.setups.len())]
+                } else {
+                    l.setups.iter().filter_map(|&i| self.setups.get(i)).map(|x| format!("<span class=\"chip\">{}</span>", esc(&x.0))).collect()
+                };
+                let _ = write!(s, "<div class=\"us\">{}</div>", names.join(""));
+            }
+            for f in &l.flags {
+                let _ = write!(s, "<div class=\"tf\">{}</div>", esc(f));
+            }
+            s.push_str("</div>");
+        }
+        s.push_str("</div>");
+        if self.setups.len() > 1 {
+            s.push_str("<table class=\"order\">");
+            for (n, nums) in &self.setups {
+                let seq: Vec<String> = nums.iter().map(|k| format!("T{k}")).collect();
+                let _ = write!(s, "<tr><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>", esc(n), if seq.is_empty() { "-".into() } else { seq.join(" → ") }, plural(nums.len(), "tool", "tools"));
+            }
+            let mut all: Vec<u32> = self.tools.iter().map(|l| l.tool.number).collect();
+            all.dedup();
+            let _ = write!(
+                s,
+                "<tr><th>Whole job</th><th>{}</th><th class=\"n\">{}</th></tr></table>",
+                all.iter().map(|k| format!("T{k}")).collect::<Vec<_>>().join(" "),
+                plural(self.tools.len(), "tool", "tools")
+            );
+        }
+        let mut foot = vec!["#: the order the job first uses each tool".to_string(), "stick-out from the collet nut face, as the simulation assumed: set it when you load the tool".to_string()];
+        foot.extend(self.notes.iter().cloned());
+        let _ = write!(s, "<p class=\"muted small\">{}.</p></section>", esc(&foot.join("; ")));
+        s
+    }
+}
+
+/// The holder: its name, else its diameter.
+fn holder_text(t: &Tool) -> String {
+    let h = if t.holder_name.is_empty() { format!("Ø{} mm holder", fmt_mm(t.holder_diameter)) } else { t.holder_name.clone() };
+    if t.kind == ToolKind::Tap && t.tapping_head { format!("{h}, self-reversing tapping head") } else { h }
+}
+
+/// The job's tools in the order it uses them, from built toolpaths (a job's combined setup gives each station's
+/// tools ids of their own, `cam_job::ID_STRIDE` apart, and its name is the stations' joined by " + "), then the
+/// tools of `others`, setups of the same job not built here.
+pub fn job_uses(cam: &Cam, paths: &[Toolpath], others: &[SetupTools]) -> (Vec<String>, Vec<(usize, Tool)>) {
+    let stride = crate::cam_job::ID_STRIDE;
+    let mut uses: Vec<(usize, Tool)> = vec![];
+    for p in paths.iter().filter(|p| !p.moves.is_empty()) {
+        let Some(t) = cam.tool(p.tool) else { continue };
+        let st = (t.id / stride) as usize;
+        if !uses.iter().any(|(s, u)| *s == st && u.id == t.id) {
+            uses.push((st, t.clone()));
+        }
+    }
+    let stations = uses.iter().map(|u| u.0 + 1).max().unwrap_or(1).max(cam.tools.iter().map(|t| (t.id / stride) as usize + 1).max().unwrap_or(1));
+    let joined: Vec<&str> = cam.name.split(" + ").collect();
+    let mut names: Vec<String> = if stations == 1 {
+        vec![cam.name.clone()]
+    } else if joined.len() == stations {
+        joined.iter().map(|s| s.to_string()).collect()
+    } else {
+        (1..=stations).map(|k| format!("station {k}")).collect()
+    };
+    for o in others {
+        if names.contains(&o.name) {
+            continue;
+        }
+        names.push(o.name.clone());
+        uses.extend(o.tools.iter().map(|t| (names.len() - 1, t.clone())));
+    }
+    (names, uses)
+}
+
+/// The load list of a sheet: the setup's (or job's) tools with those of `others`, checked against `table`.
+pub fn load(cam: &Cam, paths: &[Toolpath], others: &[SetupTools], table: Option<&MachineTools>) -> Load {
+    let (names, uses) = job_uses(cam, paths, others);
+    Load::new(cam, names, &uses, table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,6 +1316,106 @@ mod tests {
         fast.tools[0].plunge_feed = 300.0;
         let h = html(&fast, &part, &paths, &vis);
         assert!(h.contains("617 / 150") && h.contains("10000 rpm / 617 mm/min") && !h.contains("1234"));
+        // the tools to load come first, before the setup; without a changer they're changed by hand
+        let top = h.find("<section class=\"load\">").unwrap();
+        assert!(top < h.find("<h2>Setup</h2>").unwrap() && top < h.find("class=\"kpis\"").unwrap());
+        assert!(h.contains("Tools for this job (changed by hand)") && h.contains("<b class=\"tn\">T1</b>") && h.contains("<b>24 mm</b> stick-out"));
+        assert!(!h.contains("pocket 1") && h.contains("Tool details"));
+        let mut atc = c.clone();
+        atc.machine.tool_changer = true;
+        let h = html(&atc, &part, &paths, &vis);
+        assert!(h.contains("Load in the tool changer") && h.contains("pocket 1") && !h.contains("class=\"flag\""));
+        // the job's other setups join the list: the same tool in both, one load does it
+        let mut vis = vis;
+        let mut op2 = atc.clone();
+        op2.name = "Op 2".into();
+        let drill = crate::cam::presets().into_iter().find(|t| t.kind == ToolKind::Drill).unwrap();
+        let d = op2.add_tool(drill);
+        op2.add_op(OpKind::Drill, d);
+        vis.others = vec![SetupTools::from_ops(&op2)];
+        let h = html(&atc, &part, &paths, &vis);
+        assert!(h.contains("One load covers all 2 setups") && h.contains("<span class=\"chip\">all 2 setups</span>") && h.contains("<span class=\"chip\">Op 2</span>") && h.contains("T1 → T2") && h.contains("<th>Whole job</th><th>T1 T2</th>"));
+        let l = load(&atc, &paths, &vis.others, None);
+        assert_eq!(l.tools.iter().map(|t| (t.tool.number, t.setups.clone(), t.order)).collect::<Vec<_>>(), [(1, vec![0, 1], 1), (2, vec![1], 2)]);
+        assert!(l.one_load() && l.json()["setups"][1]["tools"] == serde_json::json!([1, 2]));
+    }
+
+    fn tool(kind: ToolKind, d: f64, number: u32) -> Tool {
+        let mut t = crate::cam::presets().into_iter().find(|t| t.kind == kind).unwrap();
+        t.diameter = d;
+        t.number = number;
+        t.name.clear();
+        t
+    }
+
+    fn atc(pockets: u32) -> Cam {
+        let mut c = Cam::default();
+        c.machine.tool_changer = true;
+        c.machine.tool_pockets = pockets;
+        c
+    }
+
+    /// Two different tools wanting one pocket (across setups), and one tool under two numbers.
+    #[test]
+    fn load_flags_pocket_conflicts() {
+        let names = vec!["Op 1".to_string(), "Op 2".to_string()];
+        let uses = [(0, tool(ToolKind::Flat, 6.0, 1)), (0, tool(ToolKind::Chamfer, 6.0, 2)), (1, tool(ToolKind::Drill, 5.0, 2)), (1, tool(ToolKind::Flat, 6.0, 3))];
+        let l = Load::new(&atc(0), names, &uses, None);
+        assert_eq!(l.tools.len(), 4);
+        assert!(!l.one_load());
+        assert!(l.flags.iter().any(|f| f.contains("T2: 2 different tools want pocket 2")), "{:?}", l.flags);
+        let chamfer = l.tools.iter().find(|t| t.tool.kind == ToolKind::Chamfer).unwrap();
+        assert!(chamfer.flags[0].starts_with("pocket 2 is also wanted by Ø5") && chamfer.flags[0].ends_with("in Op 2"), "{:?}", chamfer.flags);
+        assert!(l.tools[0].flags.is_empty() && l.notes.iter().any(|n| n.contains("is T1 in Op 1 and T3 in Op 2: one tool, two pockets")), "{:?}", l.notes);
+        let h = l.html();
+        assert!(h.contains("class=\"tc bad\"") && h.contains("class=\"flag\""));
+        let j = l.json();
+        assert_eq!(j["one_load"], false);
+        assert!(j["tools"][1]["flags"][0].as_str().unwrap().contains("also wanted"));
+    }
+
+    /// Tools missing from the machine's tool table, or with another tool in their pocket there, and more tools than pockets.
+    #[test]
+    fn load_flags_missing_pockets() {
+        let table = MachineTools { name: "DMC2".into(), tools: vec![tool(ToolKind::Flat, 6.0, 1), tool(ToolKind::Chamfer, 6.0, 4), tool(ToolKind::Drill, 3.0, 3)] };
+        let mut long = tool(ToolKind::Flat, 6.0, 1);
+        long.stickout = table.tools[0].stickout + 5.0;
+        let uses = [(0, long), (0, tool(ToolKind::Chamfer, 6.0, 2)), (0, tool(ToolKind::Drill, 5.0, 3)), (0, tool(ToolKind::Ball, 4.0, 9))];
+        let l = Load::new(&atc(3), vec!["Op 1".into()], &uses, Some(&table));
+        let f: Vec<&Vec<String>> = l.tools.iter().map(|t| &t.flags).collect();
+        assert!(f[0].len() == 1 && f[0][0].contains("DMC2's tool table has it at"), "{f:?}");
+        assert_eq!(f[1], &vec!["not in DMC2's tool table (it has this tool as T4)".to_string()]);
+        assert!(f[2][0].starts_with("DMC2's tool table has the Ø3") && f[2][0].ends_with("in pocket 3"), "{f:?}");
+        assert!(f[3].contains(&"pocket 9 isn't in the changer (pockets 1 to 3)".to_string()) && f[3].contains(&"not in DMC2's tool table".to_string()), "{f:?}");
+        assert!(l.flags.iter().any(|x| x.contains("needs 4 pockets and the changer has 3")), "{:?}", l.flags);
+        assert!(l.html().contains("Load in the tool changer <span class=\"muted\">· 4 tools · DMC2 · 3 pockets"));
+        // all in their pockets: nothing flagged; an empty table is a note, not a problem
+        let ok = Load::new(&atc(8), vec!["Op 1".into()], &[(0, tool(ToolKind::Flat, 6.0, 1)), (0, tool(ToolKind::Chamfer, 6.0, 4))], Some(&table));
+        assert!(ok.one_load() && ok.notes.is_empty());
+        let empty = Load::new(&atc(8), vec!["Op 1".into()], &uses, Some(&MachineTools { name: "DMC2".into(), tools: vec![] }));
+        assert!(empty.notes[0].contains("no tool table yet") && empty.tools.iter().all(|t| t.flags.iter().all(|f| f.contains("isn't in the changer"))));
+    }
+
+    /// The setups of one job: those it follows or runs with, all the way along; and a job's combined setup split by station.
+    #[test]
+    fn load_of_a_job() {
+        let named = |n: &str, follows: &str, with: &[&str]| Cam { name: n.into(), follows: follows.into(), with: with.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let cams = vec![named("Op 1", "", &["Op 2"]), named("Jaws", "", &[]), named("Op 2", "Op 1", &[]), named("Engrave", "Op 2", &[])];
+        assert_eq!(related(&cams, 0), [2, 3]);
+        assert_eq!(related(&cams, 3), [0, 2]);
+        assert!(related(&cams, 1).is_empty());
+        // a combined job setup: station 1's tools are ID_STRIDE on
+        let mut c = atc(0);
+        c.name = "Op 1 + Op 2".into();
+        let mut a = tool(ToolKind::Flat, 6.0, 1);
+        a.id = 1;
+        let mut b = a.clone();
+        b.id += crate::cam_job::ID_STRIDE;
+        c.tools = vec![a, b];
+        let path = |tool: u64| Toolpath { tool, moves: vec![Move::Rapid([0.0; 3])], ..Default::default() };
+        let (names, uses) = job_uses(&c, &[path(1), path(1 + crate::cam_job::ID_STRIDE)], &[SetupTools::from_ops(&cams[3])]);
+        assert_eq!(names, ["Op 1", "Op 2", "Engrave"]);
+        assert_eq!(uses.iter().map(|u| u.0).collect::<Vec<_>>(), [0, 1]);
     }
 }
 

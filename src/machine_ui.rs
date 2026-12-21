@@ -391,7 +391,15 @@ fn settings_rows(ui: &mut Ui, s: &mut MachineSettings) -> bool {
     });
     theme::row(ui, "Max chamfer cut", |ui| ch |= num(ui, &mut mc.max_chamfer_cut, " mm", 0.01));
     theme::row(ui, "Spin-up", |ui| ch |= num(ui, &mut mc.spin_up, " s", 0.1));
-    theme::row(ui, "Tool changer", |ui| ch |= ui.checkbox(&mut mc.tool_changer, "").changed());
+    theme::row(ui, "Tool changer", |ui| {
+        ch |= ui.checkbox(&mut mc.tool_changer, "").changed();
+        if mc.tool_changer {
+            ch |= ui
+                .add(egui::DragValue::new(&mut mc.tool_pockets).range(0..=200).custom_formatter(|x, _| if x == 0.0 { "pockets?".into() } else { format!("{x} pockets") }))
+                .on_hover_text("Pockets in the changer: the setup sheet flags a job that needs more, or a tool numbered past them. 0: not known")
+                .changed();
+        }
+    });
     ui.label(RichText::new("Feeds mm/min. The power curve, limits and other settings are explained on the setup's Machine section.").color(theme::muted()).size(11.0));
     ch
 }

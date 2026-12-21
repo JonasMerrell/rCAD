@@ -1449,7 +1449,13 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
                 .on_hover_text("The widest chamfer a chamfer mill, V-bit or spot drill may take in one pass; the simulation flags a pass that takes more. 0: no check");
             });
             coolant_combo(ui, "cam-setup-coolant", &mut c.coolant, "auto (flood on metal)");
-            ui.checkbox(&mut c.machine.tool_changer, "Automatic tool changer").on_hover_text("Without one the program stops (M0) with a message for you to change tools");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.machine.tool_changer, "Automatic tool changer").on_hover_text("Without one the program stops (M0) with a message for you to change tools");
+                if c.machine.tool_changer {
+                    ui.add(egui::DragValue::new(&mut c.machine.tool_pockets).range(0..=200).custom_formatter(|x, _| if x == 0.0 { "pockets?".into() } else { format!("{x} pockets") }))
+                        .on_hover_text("Pockets in the changer: the setup sheet flags a job that needs more, or a tool numbered past them. 0: not known");
+                }
+            });
             ui.checkbox(&mut c.arcs, "Arcs in the G-code (G2/G3)")
                 .on_hover_text("Write arcs where the toolpath runs along circles: shorter files and smoother motion than many short lines");
             row(ui, "Tool probing", |ui| {
@@ -2873,7 +2879,8 @@ pub(crate) fn send_to_rcnc(app: &mut App) {
     let mut body = crate::rcnc::payload(&c, &app.cam.paths, &format!("{name}.nc"), text);
     // rcnc shows the setup sheet beside the program
     let sim = crate::cam_sheet::new_sim(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
-    let vis = crate::cam_sheet::visuals(&c, &part, &app.cam.paths, Some(sim));
+    let mut vis = crate::cam_sheet::visuals(&c, &part, &app.cam.paths, Some(sim));
+    vis.others = sheet_others(app);
     body["setup_sheet"] = crate::cam_sheet::html(&c, &part, &app.cam.paths, &vis).into();
     match crate::rcnc::send(&body) {
         Ok(msg) => {
@@ -2889,6 +2896,12 @@ pub(crate) fn send_to_rcnc(app: &mut App) {
     }
 }
 
+/// The other setups of the open setup's job, for the setup sheet's load list.
+fn sheet_others(app: &App) -> Vec<crate::cam_sheet::SetupTools> {
+    let Some(ci) = cam_index(app) else { return vec![] };
+    crate::cam_sheet::related(&app.ws.cams, ci).into_iter().map(|i| crate::cam_sheet::SetupTools::from_ops(&app.ws.cams[i])).collect()
+}
+
 pub(crate) fn sheet_dialog(app: &mut App) {
     let (Some(c), Some(part)) = (cam(app).cloned(), app.cam.part.clone()) else { return };
     if app.cam.computing {
@@ -2898,7 +2911,7 @@ pub(crate) fn sheet_dialog(app: &mut App) {
     let name: String = c.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_".contains(ch) { ch } else { '_' }).collect();
     let Some(p) = app.save_file_dialog("Web page", &["html", "htm"], format!("{name} setup sheet.html")) else { return };
     let sim = crate::cam_sheet::new_sim(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
-    match std::fs::write(&p, crate::cam_sheet::sheet(&c, &part, &app.cam.paths, Some(sim))) {
+    match std::fs::write(&p, crate::cam_sheet::sheet(&c, &part, &app.cam.paths, Some(sim), sheet_others(app))) {
         Ok(()) => app.flash_info(format!("Saved {}", p.display()), Some(std::time::Duration::from_secs(3))),
         Err(e) => app.flash(format!("Could not save: {e}"), ToastKind::Error),
     }
