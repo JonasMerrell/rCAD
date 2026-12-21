@@ -200,6 +200,7 @@ mod icon_paths;
 mod icons;
 mod import;
 mod kernel;
+mod wire;
 mod occ;
 mod orca;
 mod regions;

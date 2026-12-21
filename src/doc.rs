@@ -266,6 +266,34 @@ pub enum Op {
         path: Vec<Ref>,
         op: BoolOp,
     },
+    /// A round wire, or a flat ribbon of several side by side (a servo lead), through points:
+    /// straight runs joined by bends of `bend_radius`. Built from exact cylinders and torus
+    /// bends. Each conductor is its own part, coloured from `colors` in order.
+    Wire {
+        /// Points the wire runs through, in order: any point (a vertex ref), a sketch point, the
+        /// middle of an edge, or a point on a face (the wire then lies on the face).
+        points: Vec<Ref>,
+        /// Outside diameter of one conductor, insulation included.
+        diameter: String,
+        /// Centreline radius of the bends; a corner without room for it gets the largest that fits.
+        #[serde(default = "wire_bend")]
+        bend_radius: String,
+        /// Conductors side by side (1: a single wire; 3: a servo lead).
+        #[serde(default = "one")]
+        count: String,
+        /// Centre-to-centre spacing of the conductors; empty: just over the diameter.
+        #[serde(default)]
+        pitch: String,
+        /// A plane or flat face the ribbon lies flat on at its start (empty: the first point's
+        /// face, else the Top plane).
+        #[serde(default)]
+        lay_on: Option<Ref>,
+        /// Colours of the conductors, "#rrggbb", in order (repeated when there are more conductors).
+        #[serde(default)]
+        colors: Vec<String>,
+        #[serde(default)]
+        op: BoolOp,
+    },
     Loft {
         profiles: Vec<Ref>,
         ruled: bool,
@@ -526,6 +554,7 @@ impl Op {
             Op::Extrude { .. } => "extrude",
             Op::Revolve { .. } => "revolve",
             Op::Sweep { .. } => "sweep",
+            Op::Wire { .. } => "wire",
             Op::Loft { .. } => "loft",
             Op::Fillet { .. } => "fillet",
             Op::Chamfer { .. } => "chamfer",
@@ -592,6 +621,16 @@ impl Op {
             }
             "revolve" => Op::Revolve { profiles: vec![], axis: None, mode: s("full"), angle: s("360"), op: BoolOp::New },
             "sweep" => Op::Sweep { profiles: vec![], path: vec![], op: BoolOp::New },
+            "wire" => Op::Wire {
+                points: vec![],
+                diameter: s("1.4"),
+                bend_radius: wire_bend(),
+                count: s("1"),
+                pitch: String::new(),
+                lay_on: None,
+                colors: vec![s("#d03a2f")],
+                op: BoolOp::New,
+            },
             "loft" => Op::Loft { profiles: vec![], ruled: false, op: BoolOp::New },
             "fillet" => Op::Fillet { edges: vec![], radius: s("2"), variable: false, end_radius: s("4") },
             "chamfer" => Op::Chamfer { edges: vec![], distance: s("1"), mode: s("equal"), distance2: s("1"), angle: s("45") },
@@ -630,6 +669,7 @@ pub fn kind_label(kind: &str) -> &'static str {
         "extrude" => "Extrude",
         "revolve" => "Revolve",
         "sweep" => "Sweep",
+        "wire" => "Wire",
         "loft" => "Loft",
         "fillet" => "Fillet",
         "chamfer" => "Chamfer",
@@ -729,6 +769,53 @@ pub const MATERIALS: &[(&str, f64)] = &[
     ("Oak", 0.75),
     ("Pine", 0.50),
 ];
+
+/// "#rrggbb" (or "rrggbb") as RGB.
+pub fn parse_hex_color(c: &str) -> Option<[u8; 3]> {
+    let h = c.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some([b(0)?, b(2)?, b(4)?])
+}
+
+impl Document {
+    /// Gives the conductors of each wire feature their colours (the feature's `colors`, in order)
+    /// and a name, where the part has none of its own yet. `bodies` are the parts of the last
+    /// rebuild. True when something changed.
+    pub fn seed_wire_parts(&mut self, bodies: &[BodyId]) -> bool {
+        let mut changed = false;
+        for f in &self.features {
+            let Op::Wire { colors, .. } = &f.op else { continue };
+            let cols: Vec<[u8; 3]> = colors.iter().filter_map(|c| parse_hex_color(c)).collect();
+            let mine: Vec<BodyId> = bodies.iter().copied().filter(|b| b.0 == f.id && b.1 < 1000).collect();
+            for b in mine {
+                let p = self.parts.entry(body_key(b)).or_default();
+                if p.color.is_none() && !cols.is_empty() {
+                    p.color = Some(cols[b.1 as usize % cols.len()]);
+                    changed = true;
+                }
+                if p.name.is_none() {
+                    p.name = Some(if b.1 == 0 { f.name.clone() } else { format!("{} ({})", f.name, b.1 + 1) });
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Forgets the colours of a wire feature's conductors, so the next `seed_wire_parts` takes
+    /// them from its `colors` again (after the colours were edited).
+    pub fn reset_wire_colors(&mut self, fid: FeatId) {
+        let prefix = format!("{fid}:");
+        for (k, p) in self.parts.iter_mut() {
+            if k.starts_with(&prefix) {
+                p.color = None;
+            }
+        }
+    }
+}
 
 pub fn body_key(id: BodyId) -> String {
     format!("{}:{}", id.0, id.1)
@@ -987,6 +1074,9 @@ impl Document {
 
 fn plane_mode() -> String {
     "offset".into()
+}
+fn wire_bend() -> String {
+    "3".into()
 }
 fn zero() -> String {
     "0".into()

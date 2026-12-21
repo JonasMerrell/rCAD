@@ -26,10 +26,11 @@ pub(super) const VIEWS: [&str; 15] = [
 ];
 
 /// Feature kinds `add_feature` takes (every kind `Op::new_default` knows).
-pub(super) const FEATURE_KINDS: [&str; 37] = [
+pub(super) const FEATURE_KINDS: [&str; 38] = [
     "extrude",
     "revolve",
     "sweep",
+    "wire",
     "loft",
     "fillet",
     "chamfer",

@@ -237,6 +237,9 @@ impl Session {
         }
         // persistent names of the faces and edges features refer to, so later changes keep them
         self.doc.apply_ref_updates(&self.result.refs);
+        // a new wire's conductors take its colours and name
+        let ids: Vec<crate::doc::BodyId> = self.result.bodies.iter().map(|b| b.id).collect();
+        self.doc.seed_wire_parts(&ids);
         if built_from {
             // the frames and names just taken in come from this very geometry (as the editor does): it is the
             // document's geometry now too, kept under its key when the document is saved
@@ -674,6 +677,10 @@ impl Session {
                 merge(&mut cur, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
                 let op: Op = serde_json::from_value(cur).map_err(|e| format!("bad params: {e}"))?;
                 check_values(&op, &self.doc)?;
+                let recolor = matches!((&f.op, &op), (Op::Wire { colors: a, .. }, Op::Wire { colors: b, .. }) if a != b);
+                if recolor {
+                    self.doc.reset_wire_colors(id);
+                }
                 if let Some(f) = self.doc.feature_mut(id) {
                     f.op = op;
                     if let Some(s) = a.get("suppressed").and_then(|s| s.as_bool()) {
@@ -715,7 +722,11 @@ impl Session {
                     if let Some(o) = params.as_object_mut() {
                         o.remove("type");
                     }
-                    json!({"kind": kind, "params": params, "note": "Numbers are expressions in document units (angles in degrees). Refs: see add_feature."})
+                    let mut v = json!({"kind": kind, "params": params, "note": "Numbers are expressions in document units (angles in degrees). Refs: see add_feature."});
+                    if kind == "wire" {
+                        v["about"] = json!(WIRE_ABOUT);
+                    }
+                    v
                 }
                 None => json!({"kinds": schema::FEATURE_KINDS.to_vec()}),
             },
@@ -1962,6 +1973,8 @@ fn merge(base: &mut Value, params: &Value, s: &Session) -> R<()> {
     }
     for (k, v) in p {
         let v = expand_refs(v, s)?;
+        // a wire's route points can be plain [x, y, z] coordinates
+        let v = if kind == "wire" && k == "points" { bare_points(v) } else { v };
         match (b.get(k), &v) {
             (Some(Value::String(_)), Value::Number(n)) => {
                 b.insert(k.clone(), json!(n.to_string()));
@@ -1986,6 +1999,21 @@ fn custom_values_as_text(params: &Value) -> Value {
         }
     }
     p
+}
+
+const WIRE_ABOUT: &str = "A wire or flat ribbon cable routed through `points` in order: [x, y, z] coordinates, vertex/sketch-point refs, or face refs (the wire then lies on the face, its centreline one radius off it). Corners are rounded to bend_radius (centreline), smaller where the runs are too short. count > 1 makes a ribbon of conductors `pitch` apart (default diameter + 0.05), lying flat on `lay_on` (a plane or planar face; default the first face point's face, else the XY plane). Each conductor is its own part, coloured from `colors` in turn and named after the feature. op remove cuts a channel the wire's shape.";
+
+fn bare_points(v: Value) -> Value {
+    let Value::Array(items) = v else { return v };
+    Value::Array(
+        items
+            .into_iter()
+            .map(|it| match &it {
+                Value::Array(c) if c.len() == 3 && c.iter().all(|x| x.is_number()) => json!({"kind": "vertex", "point": it}),
+                _ => it,
+            })
+            .collect(),
+    )
 }
 
 fn expand_refs(v: &Value, s: &Session) -> R<Value> {

@@ -50,6 +50,7 @@ pub const ICONS: &[(&str, &str)] = &[
     ("extrude", "M4 16l8 4 8-4M4 16V8l8-4 8 4v8M12 20v-8M4 8l8 4 8-4"),
     ("revolve", "M12 3v18M8 6a6 3 0 1 0 8 0M6 12a6 3 0 0 0 12 0"),
     ("sweep", "M4 18c4 0 4-12 10-12h6M18 3l3 3-3 3M4 15v6"),
+    ("wire", "M3 20h5a3 3 0 0 0 3-3V7a3 3 0 0 1 3-3h7M3 17h5M18 2v4M21 2v4"),
     ("loft", "M6 18h12l-3-12H9zM6 18l3-12M18 18l-3-12"),
     ("fillet", "M4 20V10a6 6 0 0 1 6-6h10"),
     ("chamfer", "M4 20V10l6-6h10"),

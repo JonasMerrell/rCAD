@@ -23,7 +23,7 @@ pub const FEATURE_GROUPS: &[&[&str]] = &[
     &["extrude", "revolve", "sweep", "loft"],
     &["fillet", "chamfer", "shell", "hole", "draft"],
     &["linearPattern", "circularPattern", "curvePattern", "pointPattern", "mirror", "boolean", "split"],
-    &["thicken", "rib", "helix", "transform", "moveFace", "deleteFace"],
+    &["thicken", "rib", "helix", "wire", "transform", "moveFace", "deleteFace"],
     &["surfaceExtrude", "surfaceRevolve", "surfaceLoft", "fill", "offsetSurface", "knit"],
     &["sheetMetal", "flange", "tab", "convertSheet", "derived", "heal"],
 ];
@@ -1422,6 +1422,9 @@ impl App {
                     if clean && self.content_hash() != self.session.saved_hash {
                         self.mark_saved();
                     }
+                    // a new wire's conductors take its colours and name
+                    let ids: Vec<crate::doc::BodyId> = r.bodies.iter().map(|b| b.id).collect();
+                    self.doc.seed_wire_parts(&ids);
                     // parts of a new import take the names and colours their file gives them
                     if !self.name_imports.is_empty() {
                         let built: Vec<doc::FeatId> = self.name_imports.iter().copied().filter(|id| r.features.iter().any(|f| f.id == *id)).collect();

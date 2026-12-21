@@ -804,6 +804,79 @@ impl<'a> Model<'a> {
                 }
                 self.apply(fid, tools, *op)
             }
+            Op::Wire { points, diameter, bend_radius, count, pitch, lay_on, op, .. } => {
+                let d = self.len(diameter)?;
+                if d <= 0.0 {
+                    return Err("diameter must be positive".into());
+                }
+                let r = d / 2.0;
+                let n = self.count(count)?.max(1);
+                let pitch = if n > 1 && !pitch.trim().is_empty() { self.len(pitch)? } else { d + 0.05 };
+                if n > 1 && pitch <= d {
+                    return Err(format!("pitch ({pitch:.2} mm) must be more than the diameter ({d:.2} mm), or the conductors run into each other"));
+                }
+                let bend = self.len(bend_radius)?.max(0.0);
+                // points on a face sit on it: the centreline is one radius off the surface
+                let mut pts = vec![];
+                let mut first_normal = None;
+                for p in points {
+                    let q = self.point_of(p)?;
+                    if let Ref::Face { normal, .. } = p {
+                        let (f, _) = self.find_face_ref(p)?;
+                        let stored = v3(*normal);
+                        let mut nn = occ::face_at(&Shape::from(&f), q).map(|a| a.normal).unwrap_or(stored);
+                        if nn.dot(stored) < 0.0 {
+                            nn = -nn;
+                        }
+                        let nn = nn.normalize_or(DVec3::Z);
+                        first_normal.get_or_insert(nn);
+                        pts.push(q + nn * r);
+                    } else {
+                        pts.push(q);
+                    }
+                }
+                // a ribbon is at least a conductor's width wide: its own bends can't be tighter
+                let width = (n as f64 - 1.0) * pitch;
+                let min_bend = if n > 1 { r } else { r * 1.01 };
+                let pieces = crate::wire::plan(&pts, bend.max(min_bend), min_bend)?;
+                let lay = match lay_on {
+                    Some(l) => self.frame_of(l)?.normal(),
+                    None => first_normal.unwrap_or(DVec3::Z),
+                };
+                let w0 = crate::wire::start_side(pieces[0].tangent(), lay);
+                let sides = crate::wire::sides(&pieces, w0);
+                let offs = crate::wire::offsets(n, pitch);
+                crate::wire::check_bends(&pieces, &sides, &offs, r).map_err(|e| if width > 0.0 { e } else { e.replace("for this ribbon", "for this wire") })?;
+                let mut tools = vec![];
+                for o in &offs {
+                    let mut segs = vec![];
+                    for (pc, w) in pieces.iter().zip(&sides) {
+                        let off = *w * *o;
+                        let (start, t) = match pc {
+                            crate::wire::Piece::Line { a, .. } => (*a + off, pc.tangent()),
+                            crate::wire::Piece::Bend { start, .. } => (*start + off, pc.tangent()),
+                        };
+                        let disc = Shape::from(&occ::face(&occ::wire(&[Edge::circle(start, t, r)])?, &[])?);
+                        let s = match pc {
+                            crate::wire::Piece::Line { a, b } => occ::prism(&disc, *b - *a)?,
+                            crate::wire::Piece::Bend { centre, axis, angle, .. } => occ::revolve(&disc, *centre, *axis, *angle)?,
+                        };
+                        segs.push(s);
+                    }
+                    let c = occ::checked(fuse_all(segs)?, "the wire", " (does it run into itself?)")?;
+                    tools.push(c);
+                }
+                if *op == BoolOp::New {
+                    // one body per conductor, in order, so each keeps its colour and name
+                    self.tools.insert(fid, (tools.iter().map(dup).collect(), *op));
+                    for (i, s) in tools.into_iter().enumerate() {
+                        self.bodies.push(Body { id: (fid, i as u32), shape: s });
+                    }
+                    Ok(())
+                } else {
+                    self.apply(fid, tools, *op)
+                }
+            }
             Op::Loft { profiles, ruled, op } => {
                 let faces = self.profile_faces(profiles)?;
                 if faces.len() < 2 {
