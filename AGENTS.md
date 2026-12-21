@@ -213,7 +213,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `sketch_add` | points, lines, polylines, rectangles, circles, arcs, ellipses, splines, polygons, text |
 | `sketch_constrain` | geometric constraints and dimensions (values can be expressions) |
 | `sketch_info` | points, curves, degrees of freedom, regions |
-| `add_feature` / `edit_feature` / `delete_feature` | extrude, revolve, sweep, loft, fillet, chamfer, shell, hole, draft, thicken, rib, moveFace, deleteFace, helix, plane, linear/circular/curve/sketch-point patterns, mirror, boolean, split, transform, deleteBody, sheetMetal, heal |
+| `add_feature` / `edit_feature` / `delete_feature` | extrude, revolve, sweep, wire (a wire or ribbon cable routed through points, rounded at the corners, one coloured part per conductor), loft, fillet, chamfer, shell, hole, draft, thicken, rib, moveFace, deleteFace, helix, plane, linear/circular/curve/sketch-point patterns, mirror, boolean, split, transform, deleteBody, sheetMetal, heal |
 | `import_file` | bring in STEP, Parasolid .x_t, IGES (exact solids), STL or OBJ (meshes become solids with merged flat faces); stored in the document. DXF and SVG drawings go into a sketch (new, or `sketch_id`) |
 | `scan_photos` | photogrammetry: a folder of photos (or a capture-app session) becomes a mesh reference body, via COLMAP and OpenMVS (installed separately); table cut away, stood on XY, scaled from a reference block, two ruler clicks or a number; takes minutes |
 | `printability` / `send_to_slicer` | overhang and thin-wall check; slice the parts with `orca-slice` (OrcaSlicer fork + SimpleCore presets) and get the G-code path, time and grams; it never uploads or prints |

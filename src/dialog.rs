@@ -25,6 +25,7 @@ enum Accept {
     Features,
     Curve,
     SheetProfile,
+    WirePoints,
 }
 
 impl Accept {
@@ -42,6 +43,7 @@ impl Accept {
             Accept::Features => matches!(r, Ref::Feature { .. }),
             Accept::SheetProfile => matches!(r, Ref::SketchCurve { .. } | Ref::Region { .. }),
             Accept::Curve => matches!(r, Ref::SketchCurve { .. } | Ref::Edge { .. } | Ref::Curve { .. } | Ref::Region { .. }),
+            Accept::WirePoints => matches!(r, Ref::SketchPoint { .. } | Ref::Vertex { .. } | Ref::Face { .. } | Ref::Edge { .. }),
         }
     }
     fn hint(self) -> &'static str {
@@ -58,6 +60,7 @@ impl Accept {
             Accept::Features => "features in the feature list",
             Accept::SheetProfile => "connected sketch lines, or a region for a flat plate",
             Accept::Curve => "a curve or edge",
+            Accept::WirePoints => "points, vertices or spots on faces, in order along the wire",
         }
     }
 }
@@ -90,6 +93,7 @@ fn sel_fields(op: &mut Op) -> Vec<(&'static str, Accept, Slot<'_>)> {
         Op::Revolve { profiles, axis, .. } => vec![("Profiles", Profiles, Slot::Many(profiles)), ("Axis", Axis, Slot::One(axis))],
         Op::Sweep { profiles, path, .. } => vec![("Profiles", Profiles, Slot::Many(profiles)), ("Path", Path, Slot::Many(path))],
         Op::Loft { profiles, .. } => vec![("Profiles", Profiles, Slot::Many(profiles))],
+        Op::Wire { points, lay_on, .. } => vec![("Route points", WirePoints, Slot::Many(points)), ("Lay flat on", Planar, Slot::One(lay_on))],
         Op::Fillet { edges, .. } | Op::Chamfer { edges, .. } => vec![("Edges or faces", EdgesOrFaces, Slot::Many(edges))],
         Op::Custom { refs, select, .. } => match select.as_str() {
             "points" => vec![("Points", Points, Slot::Many(refs))],
@@ -523,6 +527,27 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     Op::Sweep { op: bop, .. } => combo(ui, "Operation", bop, &bool_ops, &mut changed),
+                    Op::Wire { diameter, bend_radius, count, pitch, colors, op: bop, .. } => {
+                        combo(ui, "Operation", bop, &bool_ops, &mut changed);
+                        val(ui, "Diameter", diameter, Kind::Length, &mut changed);
+                        val(ui, "Bend radius", bend_radius, Kind::Length, &mut changed);
+                        val(ui, "Conductors", count, Kind::Count, &mut changed);
+                        if count.trim() != "1" {
+                            if pitch.trim().is_empty() {
+                                *pitch = format!("{}", crate::doc::eval(diameter, Kind::Length, &vars, units).map(|d| ((d + 0.05) * 100.0).round() / 100.0).unwrap_or(1.5));
+                            }
+                            val(ui, "Pitch", pitch, Kind::Length, &mut changed);
+                        }
+                        let mut text = colors.join(" ");
+                        ui.horizontal(|ui| {
+                            ui.add_sized([96.0, 20.0], egui::Label::new(RichText::new("Colours").color(theme::muted())));
+                            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(ui.available_width()).hint_text("#d03a2f #222222"));
+                            if r.changed() {
+                                *colors = text.split([' ', ',']).filter(|c| !c.is_empty()).map(String::from).collect();
+                                changed = true;
+                            }
+                        });
+                    }
                     Op::Loft { op: bop, ruled, .. } => {
                         combo(ui, "Operation", bop, &bool_ops, &mut changed);
                         check(ui, "Straight (ruled) sides", ruled, &mut changed);
