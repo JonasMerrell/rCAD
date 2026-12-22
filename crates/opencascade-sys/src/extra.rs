@@ -74,10 +74,11 @@ mod inner {
         pub fn ex_is_equal(a: &TopoDS_Shape, b: &TopoDS_Shape) -> bool;
         pub fn ex_edge_info(e: &TopoDS_Shape) -> Vec<f64>;
         pub fn ex_edge_points(e: &TopoDS_Shape, deflection: f64) -> Vec<f64>;
+        pub fn ex_merge_harder(on: bool);
         pub fn ex_conic_split(s: &TopoDS_Shape) -> bool;
         pub fn ex_is_same(a: &TopoDS_Shape, b: &TopoDS_Shape) -> bool;
         pub fn ex_bbox(s: &TopoDS_Shape, optimal: bool) -> Vec<f64>;
-        pub fn ex_boolean_n(args: &TopTools_ListOfShape, tools: &TopTools_ListOfShape, op: i32, fuzzy: f64, unify: bool) -> UniquePtr<TopoDS_Shape>;
+        pub fn ex_boolean_n(args: &TopTools_ListOfShape, tools: &TopTools_ListOfShape, op: i32, fuzzy: f64, unify: bool, keep: bool) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_offset2d(f: &TopoDS_Shape, d: f64, arc: bool) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_face_towards(f: &TopoDS_Shape, nx: f64, ny: f64, nz: f64) -> UniquePtr<TopoDS_Shape>;
 

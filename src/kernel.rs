@@ -289,6 +289,10 @@ pub struct Model<'a> {
     updates: std::cell::RefCell<Vec<crate::doc::RefUpdate>>,
     /// Names and colours of imported parts, from their files.
     file_props: HashMap<BodyId, FileProps>,
+    /// A part was made with several tools at once (`boolean_at_once`), which lists its faces in another order
+    /// than one tool at a time: from there on faces are merged whatever their order. Without one, everything
+    /// is built just as it always was.
+    at_once: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -340,6 +344,7 @@ impl<'a> Model<'a> {
             current: Default::default(),
             updates: Default::default(),
             file_props: HashMap::new(),
+            at_once: false,
         }
     }
 
@@ -355,6 +360,7 @@ impl<'a> Model<'a> {
             sheet: self.sheet.clone(),
             named: self.named.iter().map(|n| n.dup()).collect(),
             file_props: self.file_props.clone(),
+            at_once: self.at_once,
         }
     }
 
@@ -369,6 +375,7 @@ impl<'a> Model<'a> {
         m.sheet = s.sheet.clone();
         m.named = s.named.iter().map(|n| n.dup()).collect();
         m.file_props = s.file_props.clone();
+        m.at_once = s.at_once;
         m
     }
 
@@ -1463,7 +1470,10 @@ impl<'a> Model<'a> {
                 }
                 let all: Vec<&Shape> = tool_idx.iter().map(|&i| &self.bodies[i].shape).collect();
                 let shape = match boolean_at_once(&self.bodies[t].shape, &all, *kind) {
-                    Some(s) => s,
+                    Some(s) => {
+                        self.at_once = true;
+                        s
+                    }
                     None => {
                         let mut shape = dup(&self.bodies[t].shape);
                         for tool in all {
@@ -2017,6 +2027,7 @@ struct Saved {
     sheet: HashMap<BodyId, SheetInfo>,
     named: Vec<naming::Named>,
     file_props: HashMap<BodyId, FileProps>,
+    at_once: bool,
 }
 
 /// One document's last rebuild, feature by feature, so the next rebuild of it carries on after the features
@@ -2269,7 +2280,10 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
             m.current.set(f.id);
             let e = {
                 let _p = prof::scope("other");
-                m.run(f.id).err()
+                ffi::extra::ex_merge_harder(m.at_once);
+                let e = m.run(f.id).err();
+                ffi::extra::ex_merge_harder(false);
+                e
             };
             m.current.set(0);
             prof::report(&format!("feature {} {}", f.id, f.op.kind()), t.elapsed(), c);
@@ -2854,7 +2868,7 @@ fn boolean_at_once(target: &Shape, tools: &[&Shape], kind: BooleanKind) -> Optio
     if tools.len() < 2 {
         return None;
     }
-    let r = occ::boolean_n(&[target], tools, op, 1e-6, false).ok()?;
+    let r = occ::try_boolean_n(&[target], tools, op, 1e-6).ok()?;
     if !occ::is_valid(&r) {
         return None;
     }

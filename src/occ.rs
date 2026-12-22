@@ -414,9 +414,18 @@ pub fn boolean_agrees(r: &Shape, args: &[&Shape], tools: &[&Shape], op: i32) -> 
 
 /// op 0 fuse, 1 cut, 2 common of all `args` with all `tools`.
 pub fn boolean_n(args: &[&Shape], tools: &[&Shape], op: i32, fuzzy: f64, unify: bool) -> R<Shape> {
+    boolean_n_with(args, tools, op, fuzzy, unify, false)
+}
+
+/// `boolean_n`, not merged, as an attempt: the inputs stay exactly as they are, for doing it another way after.
+pub fn try_boolean_n(args: &[&Shape], tools: &[&Shape], op: i32, fuzzy: f64) -> R<Shape> {
+    boolean_n_with(args, tools, op, fuzzy, false, true)
+}
+
+fn boolean_n_with(args: &[&Shape], tools: &[&Shape], op: i32, fuzzy: f64, unify: bool, keep: bool) -> R<Shape> {
     let a = list(args.iter().map(|s| &*s.inner));
     let t = list(tools.iter().map(|s| &*s.inner));
-    take(ex::ex_boolean_n(&a, &t, op, fuzzy, unify), ["fuse", "cut", "common"][op.clamp(0, 2) as usize])
+    take(ex::ex_boolean_n(&a, &t, op, fuzzy, unify, keep), ["fuse", "cut", "common"][op.clamp(0, 2) as usize])
 }
 
 /// 2D offset of a planar face: a compound of faces (empty when it vanishes).

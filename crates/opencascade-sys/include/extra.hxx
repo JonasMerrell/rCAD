@@ -266,6 +266,13 @@ inline TopoDS_Shape ex_shuffled(const TopoDS_Shape &s, uint32_t seed) {
   return out;
 }
 
+/// Whether `ex_unify_raw` tries other orders when it leaves faces apart (see there), on this thread.
+inline bool &ex_merge_harder_flag() {
+  static thread_local bool on = false;
+  return on;
+}
+inline void ex_merge_harder(bool on) { ex_merge_harder_flag() = on; }
+
 inline TopoDS_Shape ex_unify_raw(const TopoDS_Shape &s) {
   ExScope prof("unify");
   try {
@@ -284,7 +291,8 @@ inline TopoDS_Shape ex_unify_raw(const TopoDS_Shape &s) {
       return s;
     // which faces it manages to merge depends on the order they come in (the same wall can stay in patches in
     // one and not in another): when some are left, try a few others and keep the one with the fewest faces
-    if (ex_left_apart(r)) {
+    // (only when asked: a part that has been built without this keeps the faces it has)
+    if (ex_merge_harder_flag() && ex_left_apart(r)) {
       TopTools_IndexedMapOfShape rm;
       TopExp::MapShapes(r, TopAbs_FACE, rm);
       int best = rm.Extent();
@@ -1639,7 +1647,8 @@ inline rust::Vec<double> ex_bbox(const TopoDS_Shape &s, bool optimal) {
 
 /// Boolean of several arguments with several tools: op 0 fuse, 1 cut, 2 common. `fuzzy` treats gaps
 /// smaller than it as touching; `unify` merges coplanar faces afterwards (remove splitter).
-inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &args, const TopTools_ListOfShape &tools, int op, double fuzzy, bool unify) {
+/// `keep`: leave the inputs exactly as they are (a boolean may otherwise widen their edges' tolerances).
+inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &args, const TopTools_ListOfShape &tools, int op, double fuzzy, bool unify, bool keep) {
   ExScope prof("boolean");
   EX_TRY
   std::unique_ptr<BRepAlgoAPI_BooleanOperation> bop;
@@ -1654,6 +1663,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &ar
   if (fuzzy > 0.0)
     bop->SetFuzzyValue(fuzzy);
   bop->SetRunParallel(true);
+  bop->SetNonDestructive(keep);
   bop->Build();
   if (!bop->IsDone() || bop->HasErrors())
     return ex_null(op == 0 ? "fuse failed" : op == 1 ? "cut failed" : "common failed");
