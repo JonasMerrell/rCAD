@@ -2024,12 +2024,8 @@ fn expand_refs(v: &Value, s: &Session) -> R<Value> {
             let (sk, _) = s.sketch(sid)?;
             let regions = find_regions(sk);
             let all = item.get("all").and_then(|a| a.as_bool()).unwrap_or(false);
-            for r in &regions {
-                // like a part outline: regions that are holes in another region stay empty
-                let is_hole = regions.iter().any(|o| o.holes.iter().any(|h| crate::regions::point_in_poly(r.sample, &h.poly)));
-                if all || !is_hole {
-                    out.push(json!({"kind": "region", "sketch": sid, "point": [r.sample.x, r.sample.y]}));
-                }
+            for p in crate::regions::whole_sketch(&regions, all) {
+                out.push(json!({"kind": "region", "sketch": sid, "point": [p.x, p.y], "whole": if all { "all" } else { "outline" }}));
             }
         } else {
             out.push(item.clone());

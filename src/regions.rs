@@ -357,6 +357,13 @@ fn intersections(p: &Prim, q: &Prim) -> Vec<DVec2> {
 }
 
 /// Compute the minimal closed regions formed by the sketch's non-construction curves.
+/// A point in each region a sketch used whole stands for: not in those that are holes in another region, as in
+/// a part's outline, unless `all`.
+pub fn whole_sketch(regions: &[Region], all: bool) -> Vec<DVec2> {
+    let hole = |r: &Region| regions.iter().any(|o| o.holes.iter().any(|h| point_in_poly(r.sample, &h.poly)));
+    regions.iter().filter(|r| all || !hole(r)).map(|r| r.sample).collect()
+}
+
 pub fn find_regions(s: &Sketch) -> Vec<Region> {
     let prims: Vec<Prim> = s
         .curves

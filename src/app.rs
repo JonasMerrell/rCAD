@@ -685,10 +685,9 @@ impl App {
             self.flash("The sketch has no closed regions to extrude", ToastKind::Info);
             return;
         }
-        self.picks = regions
-            .iter()
-            .filter(|r| !regions.iter().any(|o| o.holes.iter().any(|h| crate::regions::point_in_poly(r.sample, &h.poly))))
-            .map(|r| Ref::Region { sketch: fid, point: r.sample.into() })
+        self.picks = crate::regions::whole_sketch(&regions, false)
+            .into_iter()
+            .map(|p| Ref::Region { sketch: fid, point: p.into(), whole: crate::doc::Whole::Outline })
             .collect();
         self.start_feature("extrude");
     }

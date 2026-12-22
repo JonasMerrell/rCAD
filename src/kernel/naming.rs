@@ -454,7 +454,7 @@ impl Model<'_> {
         let named_now =
             matches!((old, &new), (Ref::Face { name: a, .. }, Ref::Face { name: b, .. }) | (Ref::Edge { name: a, .. }, Ref::Edge { name: b, .. }) if a.0 != b.0);
         if moved || named_now {
-            self.updates.borrow_mut().push(RefUpdate { feature: self.current.get(), old: old.clone(), new });
+            self.updates.borrow_mut().push(RefUpdate { feature: self.current.get(), old: old.clone(), new, all: vec![] });
         }
     }
 
@@ -498,7 +498,7 @@ mod tests {
     fn extrude(doc: &mut Document, sk: FeatId, at: [f64; 2], depth: &str, end: EndType, op: BoolOp) -> FeatId {
         let mut o = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth: d, end: e, op: bop, .. } = &mut o {
-            profiles.push(Ref::Region { sketch: sk, point: at });
+            profiles.push(Ref::Region { sketch: sk, point: at, whole: crate::doc::Whole::No });
             *d = depth.into();
             *e = end;
             *bop = op;

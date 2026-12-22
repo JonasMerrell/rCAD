@@ -97,7 +97,7 @@ pub fn field_mut(op: &mut Op, field: Field) -> Option<&mut String> {
 /// Where a profile reference lies and the normal of its plane.
 fn profile_point(app: &App, r: &Ref) -> Option<(DVec3, DVec3)> {
     match r {
-        Ref::Region { sketch, point } => match app.doc.feature(*sketch).map(|f| &f.op) {
+        Ref::Region { sketch, point, .. } => match app.doc.feature(*sketch).map(|f| &f.op) {
             Some(Op::Sketch { frame, .. }) => Some((frame.to_world(DVec2::from(*point)), frame.normal())),
             _ => None,
         },

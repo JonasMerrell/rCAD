@@ -63,6 +63,9 @@ pub enum Ref {
     Region {
         sketch: FeatId,
         point: [f64; 2],
+        /// The profile is the whole sketch: its regions are found again at each rebuild.
+        #[serde(default, skip_serializing_if = "Whole::is_no")]
+        whole: Whole,
     },
     SketchCurve {
         sketch: FeatId,
@@ -86,6 +89,34 @@ pub enum Ref {
     Curve {
         feature: FeatId,
     },
+}
+
+/// Whether a region is picked by itself, or stands for its sketch as a whole (with the sketch's other regions
+/// in the same list). A sketch used whole is followed when it changes: regions that move, come or go are what
+/// it says then. The points are where they were at the last rebuild, which is all that programs from before
+/// this know of it.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whole {
+    #[default]
+    No,
+    /// Every region but those that are holes in another.
+    Outline,
+    /// Every region, holes too.
+    All,
+}
+
+impl Whole {
+    fn is_no(&self) -> bool {
+        matches!(self, Whole::No)
+    }
+}
+
+/// Not part of what a reference points at: the region clicked in the viewport is the one in the list.
+impl PartialEq for Whole {
+    fn eq(&self, _: &Whole) -> bool {
+        true
+    }
 }
 
 impl Ref {
@@ -149,6 +180,10 @@ pub struct RefUpdate {
     pub feature: FeatId,
     pub old: Ref,
     pub new: Ref,
+    /// `old` is a region of a sketch used whole: these are the sketch's regions now, in place of all those
+    /// the feature lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<Ref>,
 }
 
 /// (feature that created it, index among that feature's new bodies)
@@ -544,6 +579,70 @@ pub enum Op {
         #[serde(default = "yes")]
         merge: bool,
     },
+}
+
+/// Whether a JSON value is a reference to a region of a sketch used whole: the sketch, and how.
+fn whole_region(v: &serde_json::Value) -> Option<(FeatId, Whole)> {
+    let how = serde_json::from_value(v.get("whole")?.clone()).ok()?;
+    if matches!(how, Whole::No) || v.get("kind")?.as_str()? != "region" {
+        return None;
+    }
+    Some((v.get("sketch")?.as_u64()?, how))
+}
+
+impl Op {
+    /// The sketches this feature uses whole (see `Whole`).
+    pub fn whole_sketches(&self) -> Vec<(FeatId, Whole)> {
+        fn walk(v: &serde_json::Value, out: &mut Vec<(FeatId, Whole)>) {
+            if let Some(w) = whole_region(v) {
+                if !out.iter().any(|o| o.0 == w.0) {
+                    out.push(w);
+                }
+                return;
+            }
+            match v {
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        // (these have no profiles, and can be big)
+        if !matches!(self, Op::Sketch { .. } | Op::Import { .. }) {
+            if let Ok(v) = serde_json::to_value(self) {
+                walk(&v, &mut out);
+            }
+        }
+        out
+    }
+
+    /// This feature with `now` in place of the regions it lists of `sketch`, used whole. None when it is so
+    /// already.
+    pub fn with_whole_sketch(&self, sketch: FeatId, now: &[Ref]) -> Option<Op> {
+        fn walk(v: &mut serde_json::Value, sketch: FeatId, now: &[serde_json::Value]) -> bool {
+            match v {
+                serde_json::Value::Array(a) => {
+                    let of = |x: &serde_json::Value| whole_region(x).is_some_and(|w| w.0 == sketch);
+                    let Some(at) = a.iter().position(of) else { return a.iter_mut().fold(false, |c, x| walk(x, sketch, now) | c) };
+                    let old: Vec<serde_json::Value> = a.iter().filter(|x| of(x)).cloned().collect();
+                    if old == now {
+                        return false;
+                    }
+                    a.retain(|x| !of(x));
+                    a.splice(at..at, now.iter().cloned());
+                    true
+                }
+                serde_json::Value::Object(o) => o.values_mut().fold(false, |c, x| walk(x, sketch, now) | c),
+                _ => false,
+            }
+        }
+        let now: Vec<serde_json::Value> = now.iter().filter_map(|r| serde_json::to_value(r).ok()).collect();
+        let mut v = serde_json::to_value(self).ok()?;
+        if now.is_empty() || !walk(&mut v, sketch, &now) {
+            return None;
+        }
+        serde_json::from_value(v).ok()
+    }
 }
 
 impl Op {
@@ -1052,6 +1151,13 @@ impl Document {
         let mut changed = false;
         for u in updates {
             let Some(f) = self.feature_mut(u.feature) else { continue };
+            if let Ref::Region { sketch, .. } = &u.old {
+                if let Some(op) = f.op.with_whole_sketch(*sketch, &u.all) {
+                    f.op = op;
+                    changed = true;
+                }
+                continue;
+            }
             let (Ok(mut v), Ok(old), Ok(new)) = (serde_json::to_value(&f.op), serde_json::to_value(&u.old), serde_json::to_value(&u.new)) else { continue };
             if walk(&mut v, &old, &new) {
                 if let Ok(op) = serde_json::from_value(v) {

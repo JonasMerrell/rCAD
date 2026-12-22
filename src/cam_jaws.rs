@@ -695,7 +695,7 @@ pub fn print_doc(j: &Jaws) -> crate::doc::Document {
             }
         }
         let sid = doc.insert(doc.next_name("sketch"), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: sk, frame: crate::sketch::Frame::TOP });
-        let profiles = regions.iter().map(|p| Ref::Region { sketch: sid, point: [p.x, p.y] }).collect();
+        let profiles = regions.iter().map(|p| Ref::Region { sketch: sid, point: [p.x, p.y], whole: crate::doc::Whole::No }).collect();
         let s = |v: f64| crate::cam::fmt_mm((v * 1000.0).round() / 1000.0);
         doc.insert(
             name.to_string(),
@@ -742,7 +742,7 @@ pub fn print_doc(j: &Jaws) -> crate::doc::Document {
                     sk.add_curve(Geom::Circle { c: id, r: d / 2.0 }, false);
                 }
                 let sid = doc.insert(doc.next_name("sketch"), Op::Sketch { plane, sketch: sk, frame: crate::sketch::Frame::TOP });
-                j.holes[k].iter().map(|c| Ref::Region { sketch: sid, point: [c.x + shift.x, c.y + shift.y] }).collect::<Vec<_>>()
+                j.holes[k].iter().map(|c| Ref::Region { sketch: sid, point: [c.x + shift.x, c.y + shift.y], whole: crate::doc::Whole::No }).collect::<Vec<_>>()
             };
             let s = |v: f64| crate::cam::fmt_mm((v * 1000.0).round() / 1000.0);
             let profiles = circles(&mut doc, Ref::OriginPlane { plane: OriginPlane::Top }, m.drill);

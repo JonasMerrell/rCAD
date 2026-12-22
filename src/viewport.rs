@@ -384,7 +384,7 @@ pub fn pick(app: &App, s: Vec2) -> Option<Ref> {
                 for r in find_regions(sketch) {
                     if r.contains(p) {
                         // regions sit on faces; prefer them on ties
-                        consider(&mut best, t - 1e-3, Ref::Region { sketch: f.id, point: r.sample.into() });
+                        consider(&mut best, t - 1e-3, Ref::Region { sketch: f.id, point: r.sample.into(), whole: crate::doc::Whole::No });
                         break;
                     }
                 }
@@ -750,14 +750,14 @@ fn build_scene(app: &App) -> SceneData {
         if let Op::Sketch { sketch, frame, .. } = &f.op {
             let sk_picked = is_picked(app, &Ref::FeaturePlane { feature: f.id });
             for r in find_regions(sketch) {
-                let rr = Ref::Region { sketch: f.id, point: r.sample.into() };
-                let hov = app.hover.as_ref().map(|h| matches!(h, Ref::Region { sketch, point } if *sketch == f.id && r.contains(DVec2::from(*point)))).unwrap_or(false);
+                let rr = Ref::Region { sketch: f.id, point: r.sample.into(), whole: crate::doc::Whole::No };
+                let hov = app.hover.as_ref().map(|h| matches!(h, Ref::Region { sketch, point, .. } if *sketch == f.id && r.contains(DVec2::from(*point)))).unwrap_or(false);
                 let picked = is_picked(app, &rr)
                     || app
                         .picks
                         .iter()
                         .chain(crate::dialog::field_refs(app).iter())
-                        .any(|x| matches!(x, Ref::Region { sketch, point } if *sketch == f.id && r.contains(DVec2::from(*point))));
+                        .any(|x| matches!(x, Ref::Region { sketch, point, .. } if *sketch == f.id && r.contains(DVec2::from(*point))));
                 let (col, a) = if picked {
                     (vp::picked(), 0.45)
                 } else if hov {
