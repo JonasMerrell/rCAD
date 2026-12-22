@@ -31,6 +31,9 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepLib.hxx>
@@ -177,6 +180,92 @@ inline std::unique_ptr<TopoDS_Shape> ex_fixed(const TopoDS_Shape &s) {
 }
 
 /// Merge coplanar faces and collinear edges left over by modelling operations.
+/// Whether two faces lie on the same plane, cylinder, cone, sphere or torus.
+inline bool ex_same_surface(const TopoDS_Shape &a, const TopoDS_Shape &b) {
+  BRepAdaptor_Surface p(TopoDS::Face(a), Standard_False), q(TopoDS::Face(b), Standard_False);
+  const double lin = 1e-6, ang = 1e-7;
+  if (p.GetType() != q.GetType())
+    return false;
+  switch (p.GetType()) {
+  case GeomAbs_Plane:
+    return p.Plane().Axis().IsParallel(q.Plane().Axis(), ang) && p.Plane().Distance(q.Plane().Location()) < lin;
+  case GeomAbs_Cylinder:
+    return std::abs(p.Cylinder().Radius() - q.Cylinder().Radius()) < lin &&
+           p.Cylinder().Axis().IsCoaxial(q.Cylinder().Axis(), ang, lin);
+  case GeomAbs_Cone:
+    return std::abs(p.Cone().SemiAngle() - q.Cone().SemiAngle()) < ang && p.Cone().Apex().Distance(q.Cone().Apex()) < lin &&
+           p.Cone().Axis().Direction().IsEqual(q.Cone().Axis().Direction(), ang);
+  case GeomAbs_Sphere:
+    return std::abs(p.Sphere().Radius() - q.Sphere().Radius()) < lin &&
+           p.Sphere().Location().Distance(q.Sphere().Location()) < lin;
+  case GeomAbs_Torus:
+    return std::abs(p.Torus().MajorRadius() - q.Torus().MajorRadius()) < lin &&
+           std::abs(p.Torus().MinorRadius() - q.Torus().MinorRadius()) < lin &&
+           p.Torus().Location().Distance(q.Torus().Location()) < lin &&
+           p.Torus().Axis().Direction().IsParallel(q.Torus().Axis().Direction(), ang);
+  default:
+    return false;
+  }
+}
+
+/// Whether merging left faces apart that belong together: two on the same surface, side by side.
+inline bool ex_left_apart(const TopoDS_Shape &s) {
+  TopTools_IndexedDataMapOfShapeListOfShape map;
+  TopExp::MapShapesAndUniqueAncestors(s, TopAbs_EDGE, TopAbs_FACE, map);
+  for (int i = 1; i <= map.Extent(); i++) {
+    const TopTools_ListOfShape &f = map.FindFromIndex(i);
+    if (f.Extent() == 2 && ex_same_surface(f.First(), f.Last()))
+      return true;
+  }
+  return false;
+}
+
+/// Whether an ellipse (or parabola, hyperbola) between two faces is left in two pieces: merging edges joins
+/// lines, circles and splines but not these.
+inline bool ex_conic_split(const TopoDS_Shape &s) {
+  TopTools_IndexedDataMapOfShapeListOfShape edges, faces;
+  TopExp::MapShapesAndUniqueAncestors(s, TopAbs_VERTEX, TopAbs_EDGE, edges);
+  TopExp::MapShapesAndUniqueAncestors(s, TopAbs_EDGE, TopAbs_FACE, faces);
+  for (int i = 1; i <= edges.Extent(); i++) {
+    const TopTools_ListOfShape &e = edges.FindFromIndex(i);
+    if (e.Extent() != 2 || BRep_Tool::Degenerated(TopoDS::Edge(e.First())) || BRep_Tool::Degenerated(TopoDS::Edge(e.Last())))
+      continue;
+    GeomAbs_CurveType t = BRepAdaptor_Curve(TopoDS::Edge(e.First())).GetType();
+    if ((t != GeomAbs_Ellipse && t != GeomAbs_Parabola && t != GeomAbs_Hyperbola) ||
+        BRepAdaptor_Curve(TopoDS::Edge(e.Last())).GetType() != t)
+      continue;
+    int same = 0;
+    for (const TopoDS_Shape &a : faces.FindFromKey(e.First()))
+      for (const TopoDS_Shape &b : faces.FindFromKey(e.Last()))
+        same += a.IsSame(b);
+    if (same >= 2)
+      return true;
+  }
+  return false;
+}
+
+/// The same shape with each shell's faces listed in another order (the same one every time for a `seed`).
+inline TopoDS_Shape ex_shuffled(const TopoDS_Shape &s, uint32_t seed) {
+  if (s.ShapeType() > TopAbs_SHELL)
+    return s;
+  std::vector<TopoDS_Shape> parts;
+  for (TopoDS_Iterator it(s, Standard_False, Standard_False); it.More(); it.Next())
+    parts.push_back(s.ShapeType() == TopAbs_SHELL ? it.Value() : ex_shuffled(it.Value(), seed));
+  if (s.ShapeType() == TopAbs_SHELL) {
+    uint32_t r = seed * 2654435769u + 1;
+    for (size_t i = parts.size(); i > 1; i--) {
+      r = r * 1664525u + 1013904223u;
+      std::swap(parts[i - 1], parts[(r >> 8) % i]);
+    }
+  }
+  TopoDS_Shape out = s.EmptyCopied();
+  BRep_Builder b;
+  for (const TopoDS_Shape &p : parts)
+    b.Add(out, p);
+  out.Closed(s.Closed());
+  return out;
+}
+
 inline TopoDS_Shape ex_unify_raw(const TopoDS_Shape &s) {
   ExScope prof("unify");
   try {
@@ -185,10 +274,39 @@ inline TopoDS_Shape ex_unify_raw(const TopoDS_Shape &s) {
     TopExp::MapShapes(s, TopAbs_FACE, fm);
     if (fm.Extent() >= 1500)
       return s;
-    ShapeUpgrade_UnifySameDomain u(s, Standard_True, Standard_True, Standard_False);
-    u.Build();
-    TopoDS_Shape r = u.Shape();
-    return r.IsNull() ? s : r;
+    auto run = [](const TopoDS_Shape &x) {
+      ShapeUpgrade_UnifySameDomain u(x, Standard_True, Standard_True, Standard_False);
+      u.Build();
+      return u.Shape();
+    };
+    TopoDS_Shape r = run(s);
+    if (r.IsNull())
+      return s;
+    // which faces it manages to merge depends on the order they come in (the same wall can stay in patches in
+    // one and not in another): when some are left, try a few others and keep the one with the fewest faces
+    if (ex_left_apart(r)) {
+      TopTools_IndexedMapOfShape rm;
+      TopExp::MapShapes(r, TopAbs_FACE, rm);
+      int best = rm.Extent();
+      for (uint32_t seed = 1; seed <= 4; seed++) {
+        TopoDS_Shape t;
+        try {
+          t = run(ex_shuffled(s, seed));
+        } catch (Standard_Failure const &) {
+        }
+        if (t.IsNull())
+          continue;
+        TopTools_IndexedMapOfShape tm;
+        TopExp::MapShapes(t, TopAbs_FACE, tm);
+        if (tm.Extent() < best && BRepCheck_Analyzer(t).IsValid()) {
+          r = t;
+          best = tm.Extent();
+          if (!ex_left_apart(r))
+            break;
+        }
+      }
+    }
+    return r;
   } catch (...) {
     return s;
   }

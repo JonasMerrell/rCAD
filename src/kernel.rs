@@ -2320,6 +2320,8 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
         // need looking for among those added since. (Before the part is meshed: the triangles the features
         // made to name their faces are still there.)
         let faces = unique_faces(&b.shape);
+        // (the triangles count towards the part's box, and that sets how finely it is meshed: as it is before)
+        let bb = old.is_none().then(|| opencascade::bounding_box::aabb(&b.shape)).map(|b| (b.min(), b.max()));
         let names_now = (faces.len() <= 600).then(|| {
             let _p = prof::scope("naming");
             let kept = old.as_ref().and_then(|k| k.names.clone()).filter(|n| n.1 <= same_names);
@@ -2341,7 +2343,7 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
                 if resume && faces.len() < 1500 {
                     ffi::extra::ex_tris_keep(&b.shape.inner);
                 }
-                let mesh = mesh_body(&b.shape).map(|mut m| {
+                let mesh = mesh_body_in(&b.shape, bb).map(|mut m| {
                     m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     m
                 });
@@ -2841,7 +2843,7 @@ fn fuse_all(mut tools: Vec<Shape>) -> R<Shape> {
 /// A union or subtraction of several tools as one operation: one tool at a time takes time quadratic in
 /// their number, as each step works through everything made so far. None when it has to be done one at a
 /// time after all: an intersection, a single tool, or a result that isn't plainly right. That is, it must be
-/// valid, its volume within what the inputs allow, a union must not leave more pieces than the target had,
+/// valid, its edges in one piece, its volume within what the inputs allow, a union must not leave more pieces than the target had,
 /// and beside every face of the inputs there must be material just where the inputs say so.
 fn boolean_at_once(target: &Shape, tools: &[&Shape], kind: BooleanKind) -> Option<Shape> {
     let op = match kind {
@@ -2857,6 +2859,9 @@ fn boolean_at_once(target: &Shape, tools: &[&Shape], kind: BooleanKind) -> Optio
         return None;
     }
     let r = occ::unify(&r).ok()?;
+    if occ::conic_split(&r) {
+        return None;
+    }
     let (vt, vr) = (volume(target), volume(&r));
     let vs: Vec<f64> = tools.iter().map(|t| volume(t)).collect();
     let sum: f64 = vs.iter().sum();
@@ -3376,14 +3381,19 @@ fn circle_from_points(pts: &[DVec3]) -> Option<(DVec3, DVec3)> {
 /// Triangulate a body face by face, keeping the face index of each triangle,
 /// and collect its edges as polylines.
 pub fn mesh_body(shape: &Shape) -> R<BodyMesh> {
-    let m = mesh_body_level(shape, 0)?;
+    mesh_body_in(shape, None)
+}
+
+/// `mesh_body`, with the shape's box when it is known (it sets how finely it is meshed).
+fn mesh_body_in(shape: &Shape, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+    let m = mesh_body_level(shape, 0, bb)?;
     // a mesh that ran out of time (and fell back to a coarse one) would only take longer again
     if m.faces.len() >= 1500 || m.surface || ffi::extra::ex_mesh_timed_out() || mesh_open_edges(&m).is_empty() {
         return Ok(m);
     }
     // the mesher left gaps (it struggles with tiny edges): try more careful settings
     for level in 1..=3 {
-        if let Ok(m2) = mesh_body_level(shape, level) {
+        if let Ok(m2) = mesh_body_level(shape, level, None) {
             if mesh_open_edges(&m2).is_empty() {
                 return Ok(m2);
             }
@@ -3415,9 +3425,12 @@ pub fn mesh_open_edges(m: &BodyMesh) -> Vec<([f64; 3], [f64; 3])> {
     count.into_iter().filter(|(_, v)| *v > 0).map(|((a, b), _)| (f(a), f(b))).collect()
 }
 
-fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
-    let bb = opencascade::bounding_box::aabb(shape);
-    let diag = (bb.max() - bb.min()).length().max(1.0);
+fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+    let (lo, hi) = bb.unwrap_or_else(|| {
+        let b = opencascade::bounding_box::aabb(shape);
+        (b.min(), b.max())
+    });
+    let diag = (hi - lo).length().max(1.0);
     let tol = (diag * 0.0008).clamp(0.005, 0.5);
     // the angular limit keeps small and large curved faces smooth alike (~8.6°)
     let meshed = if level == 0 { ffi::extra::ex_mesh(&shape.inner, tol, 0.15) } else { ffi::extra::ex_mesh_careful(&shape.inner, tol, 0.15, level) };
@@ -3428,10 +3441,10 @@ fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
     let faceted = nfaces >= 1500;
     // faceted shapes: mass properties come from the (exact) triangles below, much faster
     let mut out = if faceted {
-        BodyMesh { bbox: [bb.min().into(), bb.max().into()], ..Default::default() }
+        BodyMesh { bbox: [lo.into(), hi.into()], ..Default::default() }
     } else {
         let inertia = occ::mass_props(shape, 0).map(|m| m.2.to_cols_array()).unwrap_or_default();
-        BodyMesh { bbox: [bb.min().into(), bb.max().into()], volume: volume(shape), area: surface_area(shape), centroid: centroid(shape).into(), inertia, ..Default::default() }
+        BodyMesh { bbox: [lo.into(), hi.into()], volume: volume(shape), area: surface_area(shape), centroid: centroid(shape).into(), inertia, ..Default::default() }
     };
     for (fi, face) in unique_faces(shape).into_iter().enumerate() {
         let mut loc = ffi::top_loc::Location_new();
@@ -3933,6 +3946,44 @@ mod more_feature_tests {
 
     fn error_of(r: &RebuildResult, id: FeatId) -> String {
         r.features.iter().find(|f| f.id == id).and_then(|f| f.error.clone()).unwrap_or_default()
+    }
+
+    /// Several tools at once give what one at a time gives, and a result that isn't right is not taken.
+    #[test]
+    fn many_tools_at_once_make_the_same_part() {
+        let block = Shape::box_from_corners(DVec3::ZERO, DVec3::new(60.0, 20.0, 5.0));
+        // rods crossing the block, each running into the next
+        let rod = |x: f64, tilt: f64| {
+            let c = Shape::cylinder(DVec3::new(x, 10.0, -3.0), 3.0, DVec3::Z, 12.0);
+            occ::rotate(&c, DVec3::new(x, 10.0, 0.0), DVec3::Y, tilt).unwrap()
+        };
+        let rods: Vec<Shape> = (0..9).map(|i| rod(6.0 + 5.5 * i as f64, 0.0)).collect();
+        let tools: Vec<&Shape> = rods.iter().collect();
+        for kind in [BooleanKind::Union, BooleanKind::Subtract] {
+            let at_once = boolean_at_once(&block, &tools, kind).expect("nothing here is hard");
+            let mut one = dup(&block);
+            for t in &tools {
+                one = if kind == BooleanKind::Union { fuse_checked(&one, t).unwrap() } else { occ::cut(&one, t).unwrap() };
+            }
+            let count = |s: &Shape| (solids_of(s).len(), unique_faces(s).len(), unique_edges(s).len());
+            assert_eq!(count(&at_once), count(&one), "{kind:?}");
+            assert!((volume(&at_once) - volume(&one)).abs() < 1e-6, "{kind:?}: {} and {}", volume(&at_once), volume(&one));
+            let op = if kind == BooleanKind::Union { 0 } else { 1 };
+            assert!(occ::boolean_agrees(&one, &[&block], &tools, op));
+            // a tool forgotten, or the other operation's result: seen
+            let less = boolean_at_once(&block, &tools[..8], kind).unwrap();
+            assert!(!occ::boolean_agrees(&less, &[&block], &tools, op), "{kind:?}");
+            assert!(!occ::boolean_agrees(&one, &[&block], &tools, 1 - op), "{kind:?}");
+        }
+        // a tilted rod cuts ellipses, which can stay in two pieces: left to the one at a time then
+        let mut leaning: Vec<Shape> = rods.iter().map(dup).collect();
+        leaning[4] = rod(28.0, 0.3);
+        if let Some(r) = boolean_at_once(&block, &leaning.iter().collect::<Vec<_>>(), BooleanKind::Union) {
+            assert!(!occ::conic_split(&r));
+        }
+        // a tool that doesn't touch: left to the one at a time, which says so
+        let far = rod(100.0, 0.0);
+        assert!(boolean_at_once(&block, &[&rods[0], &far], BooleanKind::Union).is_none());
     }
 
     #[test]

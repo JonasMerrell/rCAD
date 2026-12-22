@@ -392,6 +392,11 @@ pub fn distance(a: &Shape, b: &Shape) -> R<(f64, DVec3, DVec3)> {
     Ok((v[0], DVec3::new(v[1], v[2], v[3]), DVec3::new(v[4], v[5], v[6])))
 }
 
+/// Whether an ellipse between two faces is left in two pieces (OpenCascade doesn't join those).
+pub fn conic_split(s: &Shape) -> bool {
+    ex::ex_conic_split(&s.inner)
+}
+
 pub fn is_same(a: &Shape, b: &Shape) -> bool {
     ex::ex_is_same(&a.inner, &b.inner)
 }
