@@ -8,7 +8,7 @@ with their names, edges, mesh sizes, issues and references; then interference an
 Numbers may differ by --tol (relative, default 1e-9); every difference beyond it is listed. Documents
 (or `rcad run` scripts) are opened as copies in a temporary folder.
 """
-import argparse, gzip, json, os, re, shutil, struct, subprocess, sys, tempfile
+import argparse, gzip, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
 
 
 def entry(path):
@@ -62,6 +62,8 @@ def build(rcad, doc, no_asm):
             r = v.get("result") or {}
             if v.get("error"):
                 out.setdefault("tool errors", []).append(str(v["error"])[:300])
+            if isinstance(r, dict) and "interference_unchecked" in r:
+                out.setdefault("unchecked", []).append(r["interference_unchecked"])
             if isinstance(r, dict) and "interference" in r:
                 out[f"interference {len([k for k in out if k.startswith('interference')])}"] = r["interference"]
         res = []
@@ -86,6 +88,35 @@ def build(rcad, doc, no_asm):
         except OSError:
             pass
     return out
+
+
+def kept(rcad, doc, no_asm, keep):
+    """`build`, from the results an earlier run kept when there are any."""
+    if not keep:
+        return build(rcad, doc, no_asm)
+    st = os.stat(rcad)
+    key = hashlib.sha256(json.dumps([rcad, st.st_size, st.st_mtime, no_asm]).encode() + open(doc, "rb").read()).hexdigest()[:24]
+    f = os.path.join(keep, key + ".json.gz")
+    if not os.path.exists(f):
+        os.makedirs(keep, exist_ok=True)
+        r = build(rcad, doc, no_asm)
+        with gzip.open(f, "wt") as g:
+            json.dump(r, g)
+    return json.load(gzip.open(f, "rt"))
+
+
+def same_order(a, b):
+    """Puts each part's faces in an order of their own in both, where the builds list them differently:
+    returns how many parts that was."""
+    n = 0
+    key = lambda f: [round(x, 3) for x in f["center"]] + [round(f["area"], 2)]
+    for x, y in zip(a["studios"], b["studios"]):
+        for p, q in zip(x["bodies"], y["bodies"]):
+            if [key(f) for f in p["faces"]] != [key(f) for f in q["faces"]]:
+                p["faces"].sort(key=key)
+                q["faces"].sort(key=key)
+                n += 1
+    return n
 
 
 def diff(a, b, tol, path="", out=None):
@@ -119,15 +150,22 @@ def main():
     p.add_argument("--tol", type=float, default=1e-9)
     p.add_argument("--show", type=int, default=12)
     p.add_argument("--no-assemblies", action="store_true")
+    p.add_argument("--keep", metavar="DIR", help="keep the results here, for comparing them with another build later")
     p.add_argument("docs", nargs="+")
     o = p.parse_args()
     bad = 0
     for d in o.docs:
-        a, b = (build(os.path.abspath(x), d, o.no_assemblies) for x in (o.a, o.b))
-        ds = diff(a, b, o.tol)
+        a = kept(os.path.abspath(o.a), d, o.no_assemblies, o.keep)
+        b = json.loads(json.dumps(kept(os.path.abspath(o.b), d, o.no_assemblies, o.keep)))
+        moved = same_order(a, b)
+        ds = diff({k: v for k, v in a.items() if k != "unchecked"}, {k: v for k, v in b.items() if k != "unchecked"}, o.tol)
         n = sum(len(r["bodies"]) for r in a["studios"])
         f = sum(len(x["faces"]) for r in a["studios"] for x in r["bodies"])
         print(f"{'SAME' if not ds else 'DIFFERS'}  {d}: {len(a['studios'])} studios, {n} parts, {f} faces" + (f", {len(ds)} differences" if ds else ""), flush=True)
+        if moved:
+            print(f"    ({moved} parts list their faces in another order)")
+        if b.get("unchecked"):
+            print("    not checked for interference:", json.dumps(b["unchecked"])[:600])
         for x in ds[: o.show]:
             print("   ", x[0], "|", str(x[1])[:140], "|", str(x[2])[:140])
         bad += bool(ds)

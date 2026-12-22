@@ -21,7 +21,7 @@ pub enum Request {
     Ping,
     /// All Part Studios of the workspace, for Derived features.
     SetStudios { studios: Vec<Document> },
-    Interference { id: u64, items: Vec<(usize, crate::doc::BodyId, [f64; 12])> },
+    Interference { id: u64, items: Vec<kernel::ClashItem> },
     /// `full`: send every body's mesh, also those sent before (the editor's side lost them).
     /// `doc` None: Part Studio `tag` as the last SetStudios gave it (the same document, not sent twice).
     Rebuild {
@@ -45,6 +45,9 @@ pub enum Request {
     Project { id: u64, tag: usize, key: String, doc: Document, views: Vec<kernel::ProjReq> },
     /// Mass properties, point classification or ray casting on a Part Studio's solids (agent tools).
     Query { id: u64, doc: Document, query: serde_json::Value },
+    /// Stop the interference check or export with this id, running or still waiting (read as it arrives, not
+    /// after what was asked before it). It is answered as usual, with the error "cancelled".
+    Cancel { id: u64 },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -56,7 +59,9 @@ pub enum Reply {
     /// Ok(note about what didn't go as asked) or the error.
     AsmExported { id: u64, result: Result<Option<String>, String> },
     Projected { id: u64, tag: usize, key: String, views: Vec<kernel::ProjView> },
-    Interference { id: u64, pairs: Vec<(usize, usize, f64)> },
+    Interference { id: u64, result: Result<kernel::Clashes, String> },
+    /// How far an interference check or export is: `done` of `total` (0: not known) of what `stage` says.
+    JobProgress { id: u64, stage: String, done: i32, total: i32 },
     Queried { id: u64, result: Result<serde_json::Value, String> },
 }
 
@@ -74,6 +79,12 @@ pub fn worker_main() {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
+            if line.starts_with("{\"Cancel\"") {
+                if let Ok(Request::Cancel { id }) = serde_json::from_str::<Request>(&line) {
+                    kernel::job::cancel(id);
+                    continue;
+                }
+            }
             if tx.send(line).is_err() {
                 return;
             }
@@ -103,9 +114,10 @@ pub fn worker_main() {
         match req {
             Request::Ping => send(&Reply::Ready),
             Request::Interference { id, items } => {
-                let pairs = kernel::interference(&items);
-                send(&Reply::Interference { id, pairs });
+                let result = job(id, &send, || kernel::interference(&items));
+                send(&Reply::Interference { id, result });
             }
+            Request::Cancel { id } => kernel::job::cancel(id),
             Request::SetStudios { studios } => {
                 if let Ok(mut s) = kernel::STUDIOS.lock() {
                     *s = studios;
@@ -130,15 +142,15 @@ pub fn worker_main() {
                 send(&Reply::Rebuilt { id, tag, result });
             }
             Request::Export { id, doc, format, path } => {
-                let error = kernel::export(&doc, &format, &path).err();
+                let error = job(id, &send, || kernel::export(&doc, &format, &path)).err();
                 send(&Reply::Exported { id, error });
             }
             Request::ExportAssembly { id, items, name, path, single_body } => {
-                let result = kernel::export_assembly(&items, &name, &path, single_body);
+                let result = job(id, &send, || kernel::export_assembly(&items, &name, &path, single_body));
                 send(&Reply::AsmExported { id, result });
             }
             Request::ExportParts { id, items } => {
-                let result = kernel::export_parts(&items);
+                let result = job(id, &send, || kernel::export_parts(&items));
                 send(&Reply::AsmExported { id, result });
             }
             Request::Project { id, tag, key, doc, views } => {
@@ -151,6 +163,26 @@ pub fn worker_main() {
             }
         }
     }
+}
+
+/// Run a request that can be cancelled, telling how far it is every so often meanwhile.
+fn job<T>(id: u64, send: &(impl Fn(&Reply) + Sync), f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let (stop, stopped) = channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut last = ("", 0, 0);
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(std::time::Duration::from_millis(200)) {
+                let now = kernel::job::now();
+                if now != last {
+                    last = now;
+                    send(&Reply::JobProgress { id, stage: now.0.to_string(), done: now.1, total: now.2 });
+                }
+            }
+        });
+        let r = kernel::job::run(id, f);
+        drop(stop);
+        r
+    })
 }
 
 /// Exit at once, without running destructors (other threads may be deep inside OpenCascade).
@@ -216,8 +248,8 @@ pub enum Outcome {
     AsmExported(Result<Option<String>, String>, String),
     /// (part studio, request key, projections)
     Projected(usize, String, Vec<kernel::ProjView>),
-    /// Overlapping instance pairs (indices into the request) and volumes.
-    Interference(Vec<(usize, usize, f64)>),
+    /// What an interference check found (indices into the request), or the error ("cancelled" too).
+    Interference(Result<kernel::Clashes, String>),
     Queried(Result<serde_json::Value, String>),
 }
 
@@ -232,6 +264,46 @@ struct Proc {
     rx: Receiver<Ev>,
 }
 
+/// The interference check or export the worker is on, for showing how far it is and cancelling it.
+#[derive(Clone, Debug)]
+pub struct Job {
+    id: u64,
+    /// An interference check (else an export).
+    pub check: bool,
+    /// What it is doing, and `done` of `total` of that (0: not known).
+    pub stage: String,
+    pub done: i32,
+    pub total: i32,
+    pub started: std::time::Instant,
+    /// When it was cancelled.
+    cancelled: Option<std::time::Instant>,
+}
+
+impl Job {
+    /// "Checking pairs of parts, 23 of 59"
+    pub fn text(&self) -> String {
+        if self.cancelled.is_some() {
+            return "Cancelling".into();
+        }
+        let what = if !self.stage.is_empty() { self.stage.as_str() } else if self.check { "Checking" } else { "Exporting" };
+        if self.total > 0 { format!("{what}, {} of {}", self.done, self.total) } else { what.to_string() }
+    }
+    /// Whether it is a check or an export (a rebuild isn't cancelled).
+    pub fn can_cancel(&self) -> bool {
+        self.id != 0
+    }
+    pub fn cancelling(&self) -> bool {
+        self.cancelled.is_some()
+    }
+}
+
+/// Told about a job (or the rebuild under way) while a `_blocking` call waits for it; true cancels the job.
+pub type OnWait = Box<dyn FnMut(&Job) -> bool>;
+
+/// How long a cancelled job has to stop by itself; then the worker is stopped (a boolean can be somewhere it
+/// doesn't look).
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+
 pub struct KernelClient {
     proc: Option<Proc>,
     pub state: KernelState,
@@ -244,6 +316,10 @@ pub struct KernelClient {
     /// gone (another file opened, a studio deleted, …): their results are dropped.
     stale_before: u64,
     export: Option<(u64, String)>,
+    /// The checks and exports not answered yet, in the order the worker takes them.
+    jobs: Vec<Job>,
+    /// See `OnWait`.
+    pub on_wait: Option<OnWait>,
     /// The geometry query in flight.
     querying: Option<u64>,
     pub crashes: u32,
@@ -276,6 +352,8 @@ pub struct KernelClient {
     active_at: std::time::Instant,
     /// A rebuild given up on (see `on_exit`), for whoever waits for it.
     failure: Option<String>,
+    /// When the job last showed progress.
+    job_at: std::time::Instant,
 }
 
 impl KernelClient {
@@ -310,6 +388,8 @@ impl KernelClient {
             queued: vec![],
             stale_before: 0,
             export: None,
+            jobs: vec![],
+            on_wait: None,
             querying: None,
             crashes: 0,
             crashed: vec![],
@@ -328,6 +408,7 @@ impl KernelClient {
             limit: feature_limit(),
             active_at: std::time::Instant::now(),
             failure: None,
+            job_at: std::time::Instant::now(),
         }
     }
 
@@ -543,30 +624,83 @@ impl KernelClient {
         self.send(&Request::Project { id, tag, key, doc: doc.clone(), views });
     }
 
-    pub fn interference(&mut self, items: Vec<(usize, crate::doc::BodyId, [f64; 12])>) {
-        let id = self.next_id;
-        self.next_id += 1;
+    pub fn interference(&mut self, items: Vec<kernel::ClashItem>) {
+        let id = self.start_job(true);
         self.send(&Request::Interference { id, items });
     }
 
-    pub fn export(&mut self, doc: &Document, format: &str, path: String) {
+    /// A new check or export: its id.
+    fn start_job(&mut self, check: bool) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        self.jobs.push(Job { id, check, stage: String::new(), done: 0, total: 0, started: std::time::Instant::now(), cancelled: None });
+        self.job_at = std::time::Instant::now();
+        id
+    }
+
+    /// The interference check or export under way.
+    pub fn job(&self) -> Option<&Job> {
+        self.jobs.first()
+    }
+
+    /// Stop the check or export under way. It ends with the error "cancelled"; what was built for it is kept.
+    pub fn cancel_job(&mut self) {
+        if let Some(id) = self.jobs.first().map(|j| j.id) {
+            self.cancel(|j| j.id == id);
+        }
+    }
+
+    /// The rebuild in flight as a job, for `on_wait` (it can't be cancelled).
+    fn building(&self) -> Option<Job> {
+        let (_, _, doc, _, now) = self.inflight.as_ref()?;
+        let at = now.and_then(|id| doc.index_of(id));
+        let stage = match at {
+            Some(i) => format!("Building {}", doc.features[i].name),
+            None => "Building the parts".into(),
+        };
+        Some(Job { id: 0, check: false, stage, done: at.map_or(0, |i| i as i32 + 1), total: at.map_or(0, |_| doc.features.len() as i32), started: self.active_at, cancelled: None })
+    }
+
+    /// Whether an interference check is under way that hasn't been cancelled.
+    pub fn checking(&self) -> bool {
+        self.jobs.iter().any(|j| j.check && !j.cancelling())
+    }
+
+    /// Stop the interference checks asked for.
+    pub fn cancel_checks(&mut self) {
+        self.cancel(|j| j.check);
+    }
+
+    fn cancel(&mut self, which: impl Fn(&Job) -> bool) {
+        let mut ids = vec![];
+        for j in self.jobs.iter_mut().filter(|j| j.cancelled.is_none() && which(j)) {
+            j.cancelled = Some(std::time::Instant::now());
+            ids.push(j.id);
+        }
+        for id in ids {
+            self.send(&Request::Cancel { id });
+        }
+    }
+
+    fn job_done(&mut self, id: u64) {
+        self.jobs.retain(|j| j.id != id);
+    }
+
+    pub fn export(&mut self, doc: &Document, format: &str, path: String) {
+        let id = self.start_job(false);
         self.send(&Request::Export { id, doc: doc.clone(), format: format.into(), path: path.clone() });
         self.export = Some((id, path));
     }
 
     pub fn export_assembly(&mut self, items: Vec<kernel::AsmExportItem>, name: &str, path: String, single_body: bool) {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.start_job(false);
         self.send(&Request::ExportAssembly { id, items, name: name.into(), path: path.clone(), single_body });
         self.export = Some((id, path));
     }
 
     /// Write each part to its own STEP file; the outcome is AsmExported with `marker` as the path.
     pub fn export_parts(&mut self, items: Vec<(kernel::AsmExportItem, String)>, marker: String) {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.start_job(false);
         self.send(&Request::ExportParts { id, items });
         self.export = Some((id, marker));
     }
@@ -619,9 +753,19 @@ impl KernelClient {
                     }
                 }
                 Ev::Reply(Reply::Projected { tag, key, views, .. }) => out.push(Outcome::Projected(tag, key, views)),
-                Ev::Reply(Reply::Interference { pairs, .. }) => out.push(Outcome::Interference(pairs)),
+                Ev::Reply(Reply::Interference { id, result }) => {
+                    self.job_done(id);
+                    out.push(Outcome::Interference(result));
+                }
+                Ev::Reply(Reply::JobProgress { id, stage, done, total }) => {
+                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        (j.stage, j.done, j.total) = (stage, done, total);
+                        self.job_at = std::time::Instant::now();
+                    }
+                }
                 Ev::Reply(Reply::Queried { result, .. }) => out.push(Outcome::Queried(result)),
                 Ev::Reply(Reply::Exported { id, error }) => {
+                    self.job_done(id);
                     if let Some((eid, path)) = self.export.take() {
                         if eid == id {
                             out.push(Outcome::Exported(error, path));
@@ -629,6 +773,7 @@ impl KernelClient {
                     }
                 }
                 Ev::Reply(Reply::AsmExported { id, result }) => {
+                    self.job_done(id);
                     if let Some((eid, path)) = self.export.take() {
                         if eid == id {
                             out.push(Outcome::AsmExported(result, path));
@@ -640,6 +785,11 @@ impl KernelClient {
                     break;
                 }
             }
+        }
+        // a cancelled check or export that doesn't stop by itself
+        if self.jobs.first().and_then(|j| j.cancelled).is_some_and(|t| t.elapsed() > CANCEL_GRACE) {
+            log::info!("the cancelled job didn't stop: restarting the kernel");
+            self.on_exit(true, &mut out);
         }
         // a feature that has run longer than the limit: stop the worker and carry on without it
         if let (Some(limit), Some(f)) = (self.limit, &self.inflight) {
@@ -662,9 +812,15 @@ impl KernelClient {
             let _ = p.child.wait();
         }
         let secs = self.limit.map_or(0, |l| l.as_secs());
+        let jobs = std::mem::take(&mut self.jobs);
+        // stopped here for a cancelled job: nothing went wrong, and no feature is to blame
+        let cancelled = slow && jobs.first().is_some_and(|j| j.cancelled.is_some());
         let what = if slow { format!("the kernel was stopped after {secs} s without finishing") } else { "the kernel crashed".to_string() };
         if let Some((_, path)) = self.export.take() {
-            out.push(Outcome::Exported(Some(format!("{what} while exporting")), path));
+            out.push(Outcome::Exported(Some(if cancelled { kernel::job::CANCELLED.into() } else { format!("{what} while exporting") }), path));
+        }
+        for _ in jobs.iter().filter(|j| j.check) {
+            out.push(Outcome::Interference(Err(if cancelled { kernel::job::CANCELLED.into() } else { format!("{what} while checking for interference") })));
         }
         if self.querying.take().is_some() {
             out.push(Outcome::Queried(Err(format!("{what} during the query"))));
@@ -681,18 +837,18 @@ impl KernelClient {
         if let Some((_, tag, doc, mut skip, running)) = retry {
             // retry without the feature that crashed, unless a newer request is waiting
             match running {
-                Some(f) => {
+                Some(f) if !cancelled => {
                     skip.push(f);
                     if let Some(h) = fingerprint(&doc, f) {
                         self.crashed.push((tag, f, h, slow));
                     }
                 }
                 // stopped after the features, while meshing: trying again would only take as long
-                None if slow => {
+                None if slow && !cancelled => {
                     self.failure = Some(format!("{what} while meshing the parts of Part Studio {}", tag + 1));
                     return;
                 }
-                None => {}
+                _ => {}
             }
             let newer = self.queued.iter().position(|q| q.0 == tag).map(|i| self.queued.remove(i).1);
             match newer {
@@ -734,7 +890,17 @@ impl KernelClient {
             if self.state == KernelState::Error {
                 return Err("the modelling kernel keeps crashing".into());
             }
-            let since = if self.inflight.is_some() { start.max(self.active_at) } else { start };
+            // (an interference check or export, too, counts from when it last got somewhere)
+            let since = if self.inflight.is_some() { start.max(self.active_at) } else if !self.jobs.is_empty() { start.max(self.job_at) } else { start };
+            if self.on_wait.is_some() {
+                let now = self.jobs.first().cloned().or_else(|| self.building());
+                if let (Some(j), Some(f)) = (now, self.on_wait.as_mut()) {
+                    // (a build can't be cancelled: the document would no longer match what is built)
+                    if f(&j) {
+                        self.cancel_job();
+                    }
+                }
+            }
             if since.elapsed() > std::time::Duration::from_secs(limit) {
                 // stop it, so that the next request doesn't wait behind this one
                 let mut out = vec![];
@@ -773,12 +939,12 @@ impl KernelClient {
         })?
     }
 
-    pub fn interference_blocking(&mut self, items: Vec<(usize, crate::doc::BodyId, [f64; 12])>) -> Result<Vec<(usize, usize, f64)>, String> {
+    pub fn interference_blocking(&mut self, items: Vec<kernel::ClashItem>) -> Result<kernel::Clashes, String> {
         self.interference(items);
         self.wait_for(|o| match o {
-            Outcome::Interference(p) => Some(p),
+            Outcome::Interference(r) => Some(r),
             _ => None,
-        })
+        })?
     }
 
     /// A geometry query on `doc`'s solids (see `agent::query::run`), waited for.

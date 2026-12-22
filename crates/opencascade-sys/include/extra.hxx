@@ -151,6 +151,37 @@ inline rust::String ex_prof_take() {
   return rust::String(out);
 }
 
+// ---- the long job running (an interference check or an export): how far it is, and stopping it
+//
+// The worker starts one before such a request; another of its threads reads how far it is and passes on a
+// request to stop, which the job sees between its steps and inside OpenCascade's booleans.
+struct ExJob {
+  std::atomic<bool> on{false}, stop{false};
+  std::atomic<int> done{0}, total{0};
+};
+inline ExJob &ex_job() { static ExJob j; return j; }
+inline void ex_job_start(bool stopped) { ex_job().done = 0; ex_job().total = 0; ex_job().stop = stopped; ex_job().on = true; }
+inline void ex_job_end() { ex_job().on = false; ex_job().stop = false; }
+inline void ex_job_cancel() { ex_job().stop = true; }
+inline void ex_job_at(int done, int total) { ex_job().done = done; ex_job().total = total; }
+inline int ex_job_done() { return ex_job().done; }
+inline int ex_job_total() { return ex_job().total; }
+inline bool ex_job_cancelled() { return ex_job().stop; }
+class ExJobBreak : public Message_ProgressIndicator {
+public:
+  Standard_Boolean UserBreak() override { return ex_job_cancelled(); }
+  void Show(const Message_ProgressScope &, const Standard_Boolean) override {}
+};
+/// Build a boolean; during a job it stops when the job is cancelled.
+template <class T> inline void ex_build(T &op) {
+  if (ex_job().on) {
+    Handle(ExJobBreak) b = new ExJobBreak();
+    op.Build(Message_ProgressIndicator::Start(b));
+  } else {
+    op.Build();
+  }
+}
+
 inline std::string &ex_err_slot() {
   static thread_local std::string s;
   return s;
@@ -882,7 +913,7 @@ inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b,
   bop->SetTools(tools);
   bop->SetFuzzyValue(fuzzy);
   bop->SetRunParallel(true);
-  bop->Build();
+  ex_build(*bop);
   if (!bop->IsDone() || bop->HasErrors())
     return TopoDS_Shape();
   return bop->Shape();
@@ -1667,7 +1698,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &ar
     bop->SetFuzzyValue(fuzzy);
   bop->SetRunParallel(true);
   bop->SetNonDestructive(keep);
-  bop->Build();
+  ex_build(*bop);
   if (!bop->IsDone() || bop->HasErrors())
     return ex_null(op == 0 ? "fuse failed" : op == 1 ? "cut failed" : "common failed");
   return ex_wrap(unify ? ex_unify_raw(bop->Shape()) : bop->Shape());
@@ -2479,7 +2510,13 @@ inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Sli
     Interface_Static::SetCVal("write.step.unit", "MM");
     {
       ExScope t("step transfer");
-      if (!w.Transfer(doc, STEPControl_AsIs)) {
+      Handle(ExJobBreak) stop = new ExJobBreak();
+      bool ok = w.Transfer(doc, STEPControl_AsIs, nullptr, Message_ProgressIndicator::Start(stop));
+      if (ex_job_cancelled()) {
+        ex_err_slot() = "cancelled";
+        return false;
+      }
+      if (!ok) {
         ex_err_slot() = "STEP: transfer failed";
         return false;
       }
@@ -2497,6 +2534,202 @@ inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Sli
     ex_err_slot() = "STEP export failed";
     return false;
   }
+}
+
+/// Whether placed parts share material, for the interference check. `shapes`: each part where it was
+/// modelled; `pairs`: (a, b) indices; `poses`: b's place in a's coordinates (row-major 3x4) for each pair.
+/// Gives five numbers per pair: a state, the shared volume and a point. The states: 0 no shared material
+/// (apart, or only touching), 1 shared, 2 could not be worked out (the point is where they were found to
+/// overlap, when one was), 3 not looked at (the job was cancelled).
+///
+/// Every pair is decided by what its surfaces do. No two faces with boxes that meet: the surfaces can't
+/// cross, so one part is inside the other or they are apart, which one point of each solid tells. Otherwise
+/// the boolean is worked out, as for a feature. If it comes out empty the parts should only touch, and a
+/// point just under each face is looked at to make sure that a failed boolean isn't taken for that.
+struct ExPairPart {
+  std::vector<TopoDS_Face> faces;
+  std::vector<Bnd_Box> boxes;
+  Bnd_Box all;
+  bool solid = false;
+};
+inline ExPairPart ex_pair_part(const TopoDS_Shape &s) {
+  ExPairPart p;
+  TopTools_IndexedMapOfShape fm;
+  TopExp::MapShapes(s, TopAbs_FACE, fm);
+  for (int i = 1; i <= fm.Extent(); i++) {
+    Bnd_Box b;
+    // of the surfaces themselves (not of triangles, which cut corners)
+    BRepBndLib::Add(fm(i), b, Standard_False);
+    b.Enlarge(1e-6);
+    p.faces.push_back(TopoDS::Face(fm(i)));
+    p.boxes.push_back(b);
+    p.all.Add(b);
+  }
+  p.solid = TopExp_Explorer(s, TopAbs_SOLID).More();
+  return p;
+}
+
+/// Where `a` and `b` share material, by looking just under the faces of each (`fa`, `fb`: those near the
+/// other part).
+inline bool ex_pair_probe(const TopoDS_Shape &a, const TopoDS_Shape &b, const std::vector<TopoDS_Face> &fa, const std::vector<TopoDS_Face> &fb, gp_Pnt &at) {
+  Handle(IntTools_Context) ctx = new IntTools_Context();
+  BRepClass3d_SolidClassifier ca(a), cb(b);
+  for (int k = 0; k < 2; k++)
+    for (auto &f : k == 0 ? fa : fb) {
+      gp_Pnt p;
+      gp_Pnt2d uv;
+      gp_Dir n;
+      if (BOPTools_AlgoTools3D::PointInFace(f, p, uv, ctx) != 0 || !BOPTools_AlgoTools3D::GetNormalToSurface(BRep_Tool::Surface(f), uv.X(), uv.Y(), n))
+        continue;
+      for (double d : {-1e-3, 1e-3}) {
+        gp_Pnt q = p.Translated(gp_Vec(n) * d);
+        ca.Perform(q, 1e-5);
+        if (ca.State() != TopAbs_IN)
+          continue;
+        cb.Perform(q, 1e-5);
+        if (cb.State() == TopAbs_IN) {
+          at = q;
+          return true;
+        }
+      }
+    }
+  return false;
+}
+
+inline void ex_pair_check(const TopoDS_Shape &a, const ExPairPart &pa, const TopoDS_Shape &b0, const ExPairPart &pb, const double *m, double *out) {
+  out[0] = 0;
+  gp_Trsf t;
+  t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+  if (pa.all.IsOut(pb.all.Transformed(t)))
+    return;
+  // faces of each near a face of the other
+  std::vector<char> na(pa.faces.size(), 0), nb(pb.faces.size(), 0);
+  bool meet = false;
+  for (size_t j = 0; j < pb.faces.size(); j++) {
+    Bnd_Box bj = pb.boxes[j].Transformed(t);
+    if (pa.all.IsOut(bj))
+      continue;
+    for (size_t i = 0; i < pa.faces.size(); i++)
+      if (!pa.boxes[i].IsOut(bj)) {
+        meet = true;
+        na[i] = nb[j] = 1;
+      }
+  }
+  TopoDS_Shape b = BRepBuilderAPI_Transform(b0, t, Standard_True).Shape();
+  if (!meet) {
+    // one point of each solid tells for all of it: its surface doesn't come near the other's
+    auto apart = [](const TopoDS_Shape &x, const TopoDS_Shape &y) {
+      BRepClass3d_SolidClassifier c(y);
+      for (TopExp_Explorer s(x, TopAbs_SOLID); s.More(); s.Next()) {
+        TopExp_Explorer v(s.Current(), TopAbs_VERTEX);
+        if (!v.More())
+          return false;
+        c.Perform(BRep_Tool::Pnt(TopoDS::Vertex(v.Current())), 1e-7);
+        if (c.State() != TopAbs_OUT)
+          return false;
+      }
+      return true;
+    };
+    if (apart(a, b) && apart(b, a))
+      return;
+  }
+  auto volume = [](const TopoDS_Shape &r) {
+    GProp_GProps g;
+    BRepGProp::VolumeProperties(r, g, Standard_True);
+    return g.Mass();
+  };
+  Bnd_Box bx = pa.all;
+  bx.Add(pb.all.Transformed(t));
+  double diag = std::sqrt(bx.SquareExtent());
+  bool valid = false;
+  double v = 0;
+  for (double f : {1e-6, std::min(1e-5 * diag, 0.05), std::min(1e-4 * diag, 0.05)}) {
+    TopoDS_Shape r = ex_boolean_raw(a, b, 2, f);
+    if (ex_job_cancelled()) {
+      out[0] = 3;
+      return;
+    }
+    if (r.IsNull())
+      continue;
+    bool ok = pa.faces.size() + pb.faces.size() >= 1500 || BRepCheck_Analyzer(r).IsValid();
+    double w = volume(r);
+    if (ok || v <= 1e-6)
+      v = w;
+    if (ok) {
+      valid = true;
+      break;
+    }
+  }
+  if (v > 1e-6) {
+    out[0] = 1;
+    out[1] = v;
+    return;
+  }
+  // nothing shared: make sure of it
+  std::vector<TopoDS_Face> fa, fb;
+  for (size_t i = 0; i < na.size(); i++)
+    if (na[i])
+      fa.push_back(pa.faces[i]);
+  for (size_t j = 0; j < nb.size(); j++)
+    if (nb[j])
+      fb.push_back(TopoDS::Face(BRepBuilderAPI_Transform(pb.faces[j], t, Standard_True).Shape()));
+  gp_Pnt at;
+  bool hit = ex_pair_probe(a, b, fa, fb, at);
+  if (hit) {
+    out[0] = 2;
+    out[2] = at.X();
+    out[3] = at.Y();
+    out[4] = at.Z();
+  } else if (!valid) {
+    out[0] = 2;
+    out[1] = -1; // no point
+  }
+}
+
+inline rust::Vec<double> ex_interference(const TopTools_ListOfShape &shapes, rust::Slice<const int32_t> pairs, rust::Slice<const double> poses) {
+  size_t n = pairs.size() / 2;
+  std::vector<double> res(5 * n, 0.0);
+  std::vector<TopoDS_Shape> list(shapes.begin(), shapes.end());
+  std::vector<ExPairPart> parts(list.size());
+  std::atomic<bool> bad(false);
+  ex_parallel(list.size(), 1, [&](size_t i, size_t) {
+    try {
+      parts[i] = ex_pair_part(list[i]);
+    } catch (...) {
+      bad = true;
+    }
+  });
+  // the longest first, so that one of them doesn't start when the rest are done
+  std::vector<size_t> order(n);
+  for (size_t k = 0; k < n; k++)
+    order[k] = k;
+  auto cost = [&](size_t k) { return parts[pairs[2 * k]].faces.size() * parts[pairs[2 * k + 1]].faces.size(); };
+  std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return cost(x) > cost(y); });
+  std::atomic<int> done(0);
+  ex_job_at(0, (int)n);
+  ex_parallel(n, 1, [&](size_t o, size_t) {
+    size_t k = order[o];
+    double *out = &res[5 * k];
+    if (ex_job_cancelled()) {
+      out[0] = 3;
+      return;
+    }
+    int a = pairs[2 * k], b = pairs[2 * k + 1];
+    try {
+      OCC_CATCH_SIGNALS
+      if (bad)
+        throw 0;
+      ex_pair_check(list[a], parts[a], list[b], parts[b], &poses[12 * k], out);
+    } catch (...) {
+      out[0] = 2;
+      out[1] = -1;
+    }
+    ex_job_at(++done, (int)n);
+  });
+  rust::Vec<double> r;
+  for (double v : res)
+    r.push_back(v);
+  return r;
 }
 
 /// Volume shared by each pair (a[i], b[i]), the pairs spread over `threads` threads (0: all cores). For

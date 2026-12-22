@@ -17,6 +17,7 @@ use crate::script;
 use crate::regions::{Region, Seg, find_regions};
 use crate::sketch::Frame;
 
+pub mod job;
 mod naming;
 pub mod prof;
 
@@ -2252,6 +2253,11 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
         _ => Model::new(doc),
     };
     for (i, f) in doc.features.iter().enumerate().skip(start) {
+        // a cancelled export or check: what is built so far is kept, the rest is of no use to anyone
+        if job::cancelled() {
+            break;
+        }
+        job::at(i, end);
         // Sketch frames are needed for display even past the rollback bar.
         if i >= end || f.suppressed {
             if let Op::Sketch { plane, frame, .. } = &f.op {
@@ -2286,6 +2292,9 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
                 e
             };
             m.current.set(0);
+            if job::cancelled() {
+                break; // (whatever this one says, it was stopped)
+            }
             prof::report(&format!("feature {} {}", f.id, f.op.kind()), t.elapsed(), c);
             e
         };
@@ -4222,43 +4231,199 @@ mod freeform_tests {
 
 // ------------------------------------------------------------------ interference
 
-/// Overlap volumes between assembly instances: (instance index a, b, volume mm³).
-/// `items` are (studio, body, row-major 3x4 pose) per instance.
-pub fn interference(items: &[(usize, BodyId, [f64; 12])]) -> Vec<(usize, usize, f64)> {
+/// What an interference check found, by index into the parts asked about.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Clashes {
+    /// Parts that share material: (a, b, volume mm³). Parts that only touch are not here.
+    pub pairs: Vec<(usize, usize, f64)>,
+    /// What could not be told: a pair whose overlap OpenCascade could not work out, or a part (both the same
+    /// index) that could not be built or has no volume. These are not clear.
+    pub unchecked: Vec<(usize, usize, String)>,
+    /// Pairs of parts looked at (all of them, also those too far apart to matter).
+    pub checked: usize,
+}
+
+/// A part of an assembly to check: studio, body, row-major 3x4 pose, and the instance it belongs to (parts of
+/// one instance are not checked against each other: that is for the sub-assembly they are placed in).
+pub type ClashItem = (usize, BodyId, [f64; 12], u64);
+
+/// The result of a pair of parts by what they are and how they lie to each other.
+type PairKey = (u64, BodyId, u64, BodyId, [i64; 12]);
+
+thread_local! {
+    static PAIRS: std::cell::RefCell<HashMap<PairKey, Option<f64>>> = Default::default();
+    /// The box of a part where it was modelled (None: it has no solid).
+    static PART_BOXES: std::cell::RefCell<HashMap<(u64, BodyId), Option<(DVec3, DVec3)>>> = Default::default();
+}
+/// Entries in each of those before it starts again.
+const PAIRS_MAX: usize = 200_000;
+
+/// What a Part Studio's parts come out as depends on this.
+fn studio_key(doc: &Document) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::build_cache::FnvHasher::default();
+    for x in feature_hashes(doc, &[]) {
+        h.write(&x.to_le_bytes());
+    }
+    h.write(&(doc.rollback_index() as u64).to_le_bytes());
+    h.finish()
+}
+
+/// Which assembly parts share material. Pairs already checked (the same two parts lying the same way to each
+/// other, in this check or an earlier one) are not worked out again.
+pub fn interference(items: &[ClashItem]) -> Result<Clashes, String> {
     let (t, c) = (std::time::Instant::now(), prof::cpu());
     let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
-    let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
-    let mut shapes: Vec<Option<Shape>> = vec![];
-    for (studio, body, m) in items {
-        if !built.contains_key(studio) {
-            let b = studios.get(*studio).map(build_bodies).unwrap_or_default();
-            built.insert(*studio, b);
+    let mut keys: HashMap<usize, u64> = HashMap::new();
+    for i in items {
+        if let (Some(d), false) = (studios.get(i.0), keys.contains_key(&i.0)) {
+            keys.insert(i.0, studio_key(d));
         }
-        let s = built[studio].iter().find(|b| b.id == *body).and_then(|b| {
-            let rot = DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10]));
-            occ::transform(&b.shape, rot, DVec3::new(m[3], m[7], m[11])).ok()
-        });
-        shapes.push(s);
     }
-    prof::report("interference build", t.elapsed(), c);
-    let (t, c) = (std::time::Instant::now(), prof::cpu());
-    let mut out = vec![];
-    for i in 0..shapes.len() {
-        for j in i + 1..shapes.len() {
-            let (Some(a), Some(b)) = (&shapes[i], &shapes[j]) else { continue };
-            if bbox_apart(a, b) {
+    let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
+    let mut out = Clashes::default();
+    // each part's own box, and where that puts it
+    let mut boxes = vec![];
+    for (k, (studio, body, m, _)) in items.iter().enumerate() {
+        let id = (keys.get(studio).copied().unwrap_or(0), *body);
+        let own = match PART_BOXES.with_borrow(|b| b.get(&id).copied()) {
+            Some(b) => b,
+            None => {
+                let bodies = built_bodies(&mut built, &studios, *studio)?;
+                let Some(b) = bodies.iter().find(|b| b.id == *body) else {
+                    out.unchecked.push((k, k, "it could not be built".into()));
+                    boxes.push(None);
+                    continue;
+                };
+                let own = if solids_of(&b.shape).is_empty() { None } else { occ::bbox(&b.shape, false) };
+                PART_BOXES.with_borrow_mut(|b| {
+                    if b.len() >= PAIRS_MAX {
+                        b.clear();
+                    }
+                    b.insert(id, own)
+                });
+                own
+            }
+        };
+        if own.is_none() {
+            out.unchecked.push((k, k, "it is a surface, without a volume".into()));
+        }
+        boxes.push(own.map(|(lo, hi)| {
+            let (r, o) = pose_of(m);
+            let (mut a, mut b) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+            for c in 0..8 {
+                let p = r * DVec3::new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }) + o;
+                (a, b) = (a.min(p), b.max(p));
+            }
+            (a - 1e-6, b + 1e-6)
+        }));
+    }
+    // the pairs near each other that aren't known yet
+    let mut ask: Vec<(PairKey, usize, usize, [f64; 12])> = vec![];
+    let mut asked: HashMap<PairKey, usize> = HashMap::new();
+    let mut near: Vec<(usize, usize, PairKey)> = vec![];
+    for i in 0..items.len() {
+        for j in i + 1..items.len() {
+            let (Some(a), Some(b)) = (&boxes[i], &boxes[j]) else { continue };
+            if items[i].3 == items[j].3 {
                 continue;
             }
-            if let Ok(c) = occ::common(a, b) {
-                let v = volume(&c);
-                if v > 1e-6 {
-                    out.push((i, j, v));
+            out.checked += 1;
+            if a.0.cmpgt(b.1).any() || b.0.cmpgt(a.1).any() {
+                continue;
+            }
+            // j's place in i's coordinates
+            let ((ra, oa), (rb, ob)) = (pose_of(&items[i].2), pose_of(&items[j].2));
+            let (r, o) = (ra.transpose() * rb, ra.transpose() * (ob - oa));
+            let rel = [r.x_axis.x, r.y_axis.x, r.z_axis.x, o.x, r.x_axis.y, r.y_axis.y, r.z_axis.y, o.y, r.x_axis.z, r.y_axis.z, r.z_axis.z, o.z];
+            let key = (keys[&items[i].0], items[i].1, keys[&items[j].0], items[j].1, rel.map(|v| (v * 1e9).round() as i64));
+            if !PAIRS.with_borrow(|p| p.contains_key(&key)) && !asked.contains_key(&key) {
+                asked.insert(key, ask.len());
+                ask.push((key, i, j, rel));
+            }
+            near.push((i, j, key));
+        }
+    }
+    let mut failed: HashMap<PairKey, String> = HashMap::new();
+    let mut found: HashMap<PairKey, Option<f64>> = HashMap::new();
+    if !ask.is_empty() {
+        let mut shapes: Vec<(usize, BodyId)> = vec![];
+        let mut pairs: Vec<i32> = vec![];
+        let mut poses: Vec<f64> = vec![];
+        for (_, i, j, rel) in &ask {
+            for k in [*i, *j] {
+                let id = (items[k].0, items[k].1);
+                let at = shapes.iter().position(|s| *s == id).unwrap_or_else(|| {
+                    shapes.push(id);
+                    shapes.len() - 1
+                });
+                pairs.push(at as i32);
+            }
+            poses.extend(rel);
+        }
+        for (studio, _) in &shapes {
+            built_bodies(&mut built, &studios, *studio)?;
+        }
+        prof::report("interference build", t.elapsed(), c);
+        let (t, c) = (std::time::Instant::now(), prof::cpu());
+        job::stage("Checking pairs of parts");
+        let list = occ::list(shapes.iter().filter_map(|(s, b)| built[s].iter().find(|x| x.id == *b)).map(|b| &*b.shape.inner));
+        if list.Size() as usize != shapes.len() {
+            return Err("a part could not be built".into());
+        }
+        let r = ffi::extra::ex_interference(&list, &pairs, &poses);
+        job::check()?;
+        for ((key, i, ..), r) in ask.iter().zip(r.chunks(5)) {
+            match r[0] as i32 {
+                0 => {
+                    found.insert(*key, None);
+                }
+                1 => {
+                    found.insert(*key, Some(r[1]));
+                }
+                _ if r[1] < 0.0 => {
+                    failed.insert(*key, "OpenCascade could not work out their overlap".into());
+                }
+                _ => {
+                    let (m, o) = pose_of(&items[*i].2);
+                    let p = m * DVec3::new(r[2], r[3], r[4]) + o;
+                    failed.insert(*key, format!("they overlap near ({:.2}, {:.2}, {:.2}), but OpenCascade could not work out by how much", p.x, p.y, p.z));
                 }
             }
         }
+        prof::report("interference pairs", t.elapsed(), c);
     }
-    prof::report("interference pairs", t.elapsed(), c);
-    out
+    for (i, j, key) in near {
+        let known = found.get(&key).copied().or_else(|| PAIRS.with_borrow(|p| p.get(&key).copied()));
+        match known {
+            Some(Some(v)) => out.pairs.push((i, j, v)),
+            Some(None) => {}
+            None => out.unchecked.push((i, j, failed.get(&key).cloned().unwrap_or_else(|| "it was not looked at".into()))),
+        }
+    }
+    PAIRS.with_borrow_mut(|p| {
+        if p.len() + found.len() > PAIRS_MAX {
+            p.clear();
+        }
+        p.extend(found);
+    });
+    Ok(out)
+}
+
+/// A row-major 3x4 pose as rotation and place.
+fn pose_of(m: &[f64; 12]) -> (DMat3, DVec3) {
+    (DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10])), DVec3::new(m[3], m[7], m[11]))
+}
+
+/// A Part Studio's bodies, built once in `built`; an error when the job is cancelled meanwhile.
+fn built_bodies<'a>(built: &'a mut HashMap<usize, Vec<Body>>, studios: &[Document], studio: usize) -> Result<&'a Vec<Body>, String> {
+    if !built.contains_key(&studio) {
+        job::stage("Building the parts");
+        let b = studios.get(studio).map(build_bodies).unwrap_or_default();
+        job::check()?;
+        built.insert(studio, b);
+    }
+    Ok(&built[&studio])
 }
 
 // ------------------------------------------------------------------ assembly STEP
@@ -4266,12 +4431,11 @@ pub fn interference(items: &[(usize, BodyId, [f64; 12])]) -> Vec<(usize, usize, 
 /// One placed part of an assembly export: studio, body, row-major 3x4 pose, name.
 pub type AsmExportItem = (usize, BodyId, [f64; 12], String);
 
-/// The shape of a Part Studio body moved to an instance pose (row-major 3x4).
-fn placed(built: &mut HashMap<usize, Vec<Body>>, studios: &[Document], studio: usize, body: BodyId, m: &[f64; 12]) -> Option<Shape> {
-    let bodies = built.entry(studio).or_insert_with(|| studios.get(studio).map(build_bodies).unwrap_or_default());
-    let b = bodies.iter().find(|b| b.id == body)?;
-    let rot = DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10]));
-    occ::transform(&b.shape, rot, DVec3::new(m[3], m[7], m[11])).ok()
+/// The shape of a Part Studio body moved to an instance pose (row-major 3x4). None when it couldn't be built.
+fn placed(built: &mut HashMap<usize, Vec<Body>>, studios: &[Document], studio: usize, body: BodyId, m: &[f64; 12]) -> Result<Option<Shape>, String> {
+    let Some(b) = built_bodies(built, studios, studio)?.iter().find(|b| b.id == body) else { return Ok(None) };
+    let (rot, at) = pose_of(m);
+    Ok(occ::transform(&b.shape, rot, at).ok())
 }
 
 /// Write each placed part to a STEP file of its own (`items`: part, path). The first error stops it.
@@ -4279,9 +4443,12 @@ pub fn export_parts(items: &[(AsmExportItem, String)]) -> Result<Option<String>,
     let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
     // each Part Studio is built once for all its parts
     let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
-    for ((studio, body, m, name), path) in items {
-        let s = placed(&mut built, &studios, *studio, *body, m).ok_or_else(|| format!("{name} could not be built"))?;
+    for (k, ((studio, body, m, name), path)) in items.iter().enumerate() {
+        job::check()?;
+        let s = placed(&mut built, &studios, *studio, *body, m)?.ok_or_else(|| format!("{name} could not be built"))?;
         let color = studios.get(*studio).and_then(|d| d.parts.get(&crate::doc::body_key(*body))).and_then(|p| p.color);
+        job::stage("Writing the files");
+        job::at(k, items.len());
         occ::write_step_named(name, &[(&s, name.clone(), color)], path).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(None)
@@ -4297,7 +4464,7 @@ pub fn export_assembly(items: &[AsmExportItem], name: &str, path: &str, single_b
     let mut parts: Vec<(Shape, String, Option<[u8; 3]>)> = vec![];
     let mut missing = 0;
     for (studio, body, m, n) in items {
-        match placed(&mut built, &studios, *studio, *body, m) {
+        match placed(&mut built, &studios, *studio, *body, m)? {
             Some(s) => {
                 let color = studios.get(*studio).and_then(|d| d.parts.get(&crate::doc::body_key(*body))).and_then(|p| p.color);
                 parts.push((s, n.clone(), color));
@@ -4315,6 +4482,7 @@ pub fn export_assembly(items: &[AsmExportItem], name: &str, path: &str, single_b
         notes.push(format!("{missing} part{} could not be built and {} left out", if missing == 1 { "" } else { "s" }, if missing == 1 { "was" } else { "were" }));
     }
     if !single_body {
+        job::stage("Writing the file");
         let refs: Vec<(&Shape, String, Option<[u8; 3]>)> = parts.iter().map(|(s, n, c)| (s, n.clone(), *c)).collect();
         occ::write_step_named(name, &refs, path)?;
         prof::report("export write", t.elapsed(), c);
@@ -5304,10 +5472,52 @@ mod derived_tests {
         let eid = a.insert("E".into(), e);
         *STUDIOS.lock().unwrap() = vec![a];
         let at = |x: f64| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        let r = interference(&[(0, (eid, 0), at(0.0)), (0, (eid, 0), at(5.0)), (0, (eid, 0), at(30.0))]);
-        assert_eq!(r.len(), 1);
-        assert_eq!((r[0].0, r[0].1), (0, 1));
-        assert!((r[0].2 - 500.0).abs() < 1e-6, "{}", r[0].2);
+        let part = |x: f64, inst: u64| (0, (eid, 0), at(x), inst);
+        let r = interference(&[part(0.0, 1), part(5.0, 2), part(30.0, 3)]).unwrap();
+        assert_eq!((r.pairs.len(), r.unchecked.len(), r.checked), (1, 0, 3), "{r:?}");
+        assert_eq!((r.pairs[0].0, r.pairs[0].1), (0, 1));
+        assert!((r.pairs[0].2 - 500.0).abs() < 1e-6, "{}", r.pairs[0].2);
+        // the same again, from what was found then; and moved together, still so
+        assert_eq!(interference(&[part(0.0, 1), part(5.0, 2), part(30.0, 3)]).unwrap(), r);
+        assert_eq!(interference(&[part(100.0, 1), part(105.0, 2), part(130.0, 3)]).unwrap().pairs, r.pairs);
+        // parts of one instance (a sub-assembly's) are that assembly's business
+        let r = interference(&[part(0.0, 1), part(5.0, 1)]).unwrap();
+        assert_eq!((r.pairs.len(), r.checked), (0, 0));
+        // face to face is contact, not an overlap; a hundredth of a millimetre more is one
+        let r = interference(&[part(0.0, 1), part(10.0, 2)]).unwrap();
+        assert!(r.pairs.is_empty() && r.unchecked.is_empty(), "{r:?}");
+        let r = interference(&[part(0.0, 1), part(9.99, 2)]).unwrap();
+        assert!((r.pairs[0].2 - 1.0).abs() < 1e-6, "{r:?}");
+        // a part that can't be built is not clear
+        let r = interference(&[part(0.0, 1), (0, (99, 0), at(0.0), 2)]).unwrap();
+        assert!(r.pairs.is_empty());
+        assert_eq!(r.unchecked.iter().map(|u| (u.0, u.1)).collect::<Vec<_>>(), [(1, 1)]);
+    }
+
+    /// The pair check itself against shapes whose faces never come near each other's, and one where the
+    /// boolean is not to be trusted alone.
+    #[test]
+    fn a_part_inside_another_is_an_overlap_and_one_in_its_cavity_is_not() {
+        let cube = |a: f64, b: f64| Shape::box_from_corners(DVec3::splat(a), DVec3::splat(b));
+        let id = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let check = |a: &Shape, b: &Shape, pose: [f64; 12]| ffi::extra::ex_interference(&occ::list([&*a.inner, &*b.inner]), &[0, 1], &pose).to_vec();
+        let (big, small) = (cube(0.0, 10.0), cube(4.0, 6.0));
+        for (a, b) in [(&big, &small), (&small, &big)] {
+            let r = check(a, b, id);
+            assert_eq!(r[0], 1.0);
+            assert!((r[1] - 8.0).abs() < 1e-9, "{r:?}");
+        }
+        let hollow = occ::cut(&big, &cube(2.0, 8.0)).unwrap();
+        assert_eq!(check(&hollow, &small, id)[0], 0.0);
+        assert_eq!(check(&small, &hollow, id)[0], 0.0);
+        // the same turned an eighth of a turn about z, still inside the cavity, then pushed into its wall
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let turned = |x: f64| [c, -c, 0.0, x, c, c, 0.0, 5.0 - 10.0 * c, 0.0, 0.0, 1.0, 0.0];
+        assert_eq!(check(&hollow, &small, turned(5.0))[0], 0.0);
+        let r = check(&hollow, &small, turned(7.0));
+        assert_eq!(r[0], 1.0);
+        // its corner reaches 2 * sqrt(2) / 2 beyond its centre at x = 7: 0.414 past the wall at 8
+        assert!((r[1] - 2.0 * (2f64.sqrt() - 1.0).powi(2)).abs() < 1e-9, "{r:?}");
     }
 
     #[test]
