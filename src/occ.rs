@@ -340,7 +340,13 @@ pub struct FaceAt {
 }
 
 pub fn face_at(f: &Shape, p: DVec3) -> R<FaceAt> {
-    let v = ex::ex_face_at(&f.inner, p.x, p.y, p.z);
+    face_at_near(f, p, 0.0)
+}
+
+/// As `face_at`, for a point known to be about on the face: a nearest point found close by (within `near`) is
+/// taken without searching the whole of a free-form surface.
+pub fn face_at_near(f: &Shape, p: DVec3, near: f64) -> R<FaceAt> {
+    let v = ex::ex_face_at_near(&f.inner, p.x, p.y, p.z, near);
     if v.len() < 7 {
         return Err(last_err("face query"));
     }

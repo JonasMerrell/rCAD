@@ -1186,17 +1186,80 @@ inline rust::Vec<int32_t> ex_edge_faces(const TopoDS_Shape &s) {
   EX_QCATCH("edge faces", rust::Vec<int32_t>())
 }
 
+/// Where `p` projects onto a free-form face, by Newton steps from the display triangle nearest to it: a
+/// hundred times quicker than searching the whole surface (ShapeAnalysis_Surface, Extrema). Only when that
+/// ends within `within` of `p`; false for the other surface types (which project by formula), faces without
+/// triangles, and when it doesn't converge: then the whole surface has to be searched.
+inline bool ex_uv_near(const TopoDS_Face &face, const gp_Pnt &p, double within, gp_Pnt2d &uv) {
+  if (within <= 0.0)
+    return false;
+  BRepAdaptor_Surface ad(face, Standard_False);
+  switch (ad.GetType()) {
+  case GeomAbs_BezierSurface:
+  case GeomAbs_BSplineSurface:
+  case GeomAbs_SurfaceOfExtrusion:
+  case GeomAbs_SurfaceOfRevolution:
+  case GeomAbs_OffsetSurface: break;
+  default: return false;
+  }
+  TopLoc_Location loc;
+  Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
+  if (tri.IsNull() || !tri->HasUVNodes() || tri->NbTriangles() < 1)
+    return false;
+  gp_Pnt q = p.Transformed(loc.Transformation().Inverted());
+  double best = RealLast();
+  gp_XY at;
+  for (int i = 1; i <= tri->NbTriangles(); i++) {
+    int a, b, c;
+    tri->Triangle(i).Get(a, b, c);
+    gp_XYZ m = (tri->Node(a).XYZ() + tri->Node(b).XYZ() + tri->Node(c).XYZ()) / 3.0;
+    double d = (m - q.XYZ()).SquareModulus();
+    if (d < best) {
+      best = d;
+      at = (tri->UVNode(a).XY() + tri->UVNode(b).XY() + tri->UVNode(c).XY()) / 3.0;
+    }
+  }
+  // (the adaptor has the face's location in it)
+  double u = at.X(), v = at.Y();
+  for (int i = 0; i < 20; i++) {
+    gp_Pnt s;
+    gp_Vec su, sv, suu, svv, suv;
+    ad.D2(u, v, s, su, sv, suu, svv, suv);
+    gp_Vec r(p, s);
+    // zero of the gradient of |S(u,v) - p|^2 / 2
+    double gu = r * su, gv = r * sv;
+    double a = su * su + r * suu, b = su * sv + r * suv, c = sv * sv + r * svv;
+    double det = a * c - b * b;
+    if (a <= 0.0 || det <= 1e-12 * a * c)
+      return false; // not going down to a nearest point
+    double du = -(gu * c - gv * b) / det, dv = -(gv * a - gu * b) / det;
+    u += du;
+    v += dv;
+    if (u < ad.FirstUParameter() - 1e-9 || u > ad.LastUParameter() + 1e-9 || v < ad.FirstVParameter() - 1e-9 || v > ad.LastVParameter() + 1e-9)
+      return false;
+    if (std::fabs(du) * su.Magnitude() + std::fabs(dv) * sv.Magnitude() < 1e-9) {
+      uv.SetCoord(u, v);
+      return ad.Value(u, v).Distance(p) <= within;
+    }
+  }
+  return false;
+}
+
 /// A face at the point nearest (x, y, z): [surface type (GeomAbs_SurfaceType), normal xyz (outward,
 /// following the face's orientation), nearest point xyz, plus for planes/cylinders/cones/spheres the
 /// axis or plane: location xyz, direction xyz, radius].
-inline rust::Vec<double> ex_face_at(const TopoDS_Shape &f, double x, double y, double z) {
+inline rust::Vec<double> ex_face_at_near(const TopoDS_Shape &f, double x, double y, double z, double near) {
   rust::Vec<double> out;
   EX_QTRY
   const TopoDS_Face &face = TopoDS::Face(f);
   BRepAdaptor_Surface ad(face);
   Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
-  ShapeAnalysis_Surface sas(surf);
-  gp_Pnt2d uv = sas.ValueOfUV(gp_Pnt(x, y, z), 1e-7);
+  gp_Pnt2d uv;
+  if (!ex_uv_near(face, gp_Pnt(x, y, z), near, uv)) {
+    ExScope prof("projection");
+    ShapeAnalysis_Surface sas(surf);
+    uv = sas.ValueOfUV(gp_Pnt(x, y, z), 1e-7);
+  }
   GeomLProp_SLProps props(surf, uv.X(), uv.Y(), 1, 1e-9);
   gp_Dir n(0, 0, 1);
   if (props.IsNormalDefined())
@@ -1226,6 +1289,12 @@ inline rust::Vec<double> ex_face_at(const TopoDS_Shape &f, double x, double y, d
   return out;
   EX_QCATCH("face query", rust::Vec<double>())
 }
+inline rust::Vec<double> ex_face_at(const TopoDS_Shape &f, double x, double y, double z) { return ex_face_at_near(f, x, y, z, 0.0); }
+
+/// For keeping things by shape: equal shapes (`ex_is_equal`) have equal keys.
+inline uint64_t ex_shape_key(const TopoDS_Shape &s) { return (uint64_t)(uintptr_t)s.TShape().get(); }
+/// The same shape at the same place, the same way round.
+inline bool ex_is_equal(const TopoDS_Shape &a, const TopoDS_Shape &b) { return a.IsEqual(b); }
 
 /// An edge: [curve type (GeomAbs_CurveType), length, start xyz, middle xyz, end xyz, plus for circles
 /// centre xyz, axis xyz, radius].
@@ -1725,9 +1794,16 @@ inline rust::Vec<double> ex_discretize(const TopoDS_Shape &e, int mode, double v
 }
 
 /// (u, v) of the point on the face's surface nearest p.
-inline rust::Vec<double> ex_surface_uv(const TopoDS_Shape &f, double x, double y, double z) {
+inline rust::Vec<double> ex_surface_uv_near(const TopoDS_Shape &f, double x, double y, double z, double near) {
   rust::Vec<double> out;
   EX_QTRY
+  gp_Pnt2d uv;
+  if (ex_uv_near(TopoDS::Face(f), gp_Pnt(x, y, z), near, uv)) {
+    out.push_back(uv.X());
+    out.push_back(uv.Y());
+    return out;
+  }
+  ExScope prof("projection");
   Handle(Geom_Surface) surf = BRep_Tool::Surface(TopoDS::Face(f));
   GeomAPI_ProjectPointOnSurf pr(gp_Pnt(x, y, z), surf);
   if (pr.NbPoints() < 1) {
@@ -1741,9 +1817,11 @@ inline rust::Vec<double> ex_surface_uv(const TopoDS_Shape &f, double x, double y
   return out;
   EX_QCATCH("surface parameter", rust::Vec<double>())
 }
+inline rust::Vec<double> ex_surface_uv(const TopoDS_Shape &f, double x, double y, double z) { return ex_surface_uv_near(f, x, y, z, 0.0); }
 
 /// Whether (u, v) lies inside the face or on its boundary.
 inline bool ex_face_has_uv(const TopoDS_Shape &f, double u, double v, double tol) {
+  ExScope prof("point in face");
   try {
     BRepTopAdaptor_FClass2d cl(TopoDS::Face(f), tol);
     TopAbs_State st = cl.Perform(gp_Pnt2d(u, v));
