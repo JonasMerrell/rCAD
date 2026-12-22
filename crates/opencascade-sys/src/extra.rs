@@ -62,6 +62,7 @@ mod inner {
         pub fn ex_face_at(f: &TopoDS_Shape, x: f64, y: f64, z: f64) -> Vec<f64>;
         pub fn ex_edge_info(e: &TopoDS_Shape) -> Vec<f64>;
         pub fn ex_edge_points(e: &TopoDS_Shape, deflection: f64) -> Vec<f64>;
+        pub fn ex_tightest_curve(body: &TopoDS_Shape, edge: &TopoDS_Shape) -> Vec<f64>;
         pub fn ex_is_same(a: &TopoDS_Shape, b: &TopoDS_Shape) -> bool;
         pub fn ex_bbox(s: &TopoDS_Shape, optimal: bool) -> Vec<f64>;
         pub fn ex_boolean_n(args: &TopTools_ListOfShape, tools: &TopTools_ListOfShape, op: i32, fuzzy: f64, unify: bool) -> UniquePtr<TopoDS_Shape>;
