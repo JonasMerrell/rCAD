@@ -1461,15 +1461,21 @@ impl<'a> Model<'a> {
                 if tool_idx.is_empty() {
                     return Err("select tool bodies".into());
                 }
-                let mut shape = dup(&self.bodies[t].shape);
-                for &i in &tool_idx {
-                    let tool = &self.bodies[i].shape;
-                    shape = match kind {
-                        BooleanKind::Union => fuse_checked(&shape, tool)?,
-                        BooleanKind::Subtract => occ::cut(&shape, tool)?,
-                        BooleanKind::Intersect => occ::common(&shape, tool)?,
-                    };
-                }
+                let all: Vec<&Shape> = tool_idx.iter().map(|&i| &self.bodies[i].shape).collect();
+                let shape = match boolean_at_once(&self.bodies[t].shape, &all, *kind) {
+                    Some(s) => s,
+                    None => {
+                        let mut shape = dup(&self.bodies[t].shape);
+                        for tool in all {
+                            shape = match kind {
+                                BooleanKind::Union => fuse_checked(&shape, tool)?,
+                                BooleanKind::Subtract => occ::cut(&shape, tool)?,
+                                BooleanKind::Intersect => occ::common(&shape, tool)?,
+                            };
+                        }
+                        shape
+                    }
+                };
                 // a subtraction or intersection that leaves nothing of the part is an error, not an empty part
                 if *kind != BooleanKind::Union && solids_of(&shape).is_empty() && !solids_of(&self.bodies[t].shape).is_empty() {
                     return Err(match kind {
@@ -2309,23 +2315,40 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
         let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
         let mut checked = None;
         let was_kept = old.is_some();
-        let (mesh, valid, names) = match old {
+        // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
+        // only ever added to the names, so a face named before keeps its name and only the unnamed ones
+        // need looking for among those added since. (Before the part is meshed: the triangles the features
+        // made to name their faces are still there.)
+        let faces = unique_faces(&b.shape);
+        let names_now = (faces.len() <= 600).then(|| {
+            let _p = prof::scope("naming");
+            let kept = old.as_ref().and_then(|k| k.names.clone()).filter(|n| n.1 <= same_names);
+            let (mut names, from) = kept.unwrap_or_else(|| (vec![None; faces.len()], 0));
+            names.resize(faces.len(), None);
+            m.name_unnamed(&faces, &mut names, from);
+            (names, m.named_count())
+        });
+        let (mesh, valid) = match old {
             Some(k) => {
                 checked = Some(k.issues);
-                (Ok(k.mesh), k.valid, k.names)
+                (Ok(k.mesh), k.valid)
             }
             None => {
-                let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
+                let valid = faces.len() >= 1500 || occ::is_valid(&b.shape);
+                // the triangles stay with the faces, but these are finer: put back those the features read,
+                // so that what later features read off this shape is what they read off it in a rebuild from
+                // scratch (and needn't make again)
+                if resume && faces.len() < 1500 {
+                    ffi::extra::ex_tris_keep(&b.shape.inner);
+                }
                 let mesh = mesh_body(&b.shape).map(|mut m| {
                     m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     m
                 });
-                // the triangles stay with the faces: drop them (as ex_mesh would), so that what later features
-                // read off this shape is what they read off it in a rebuild from scratch
-                if resume && unique_faces(&b.shape).len() < 1500 {
-                    ffi::extra::ex_clean_mesh(&b.shape.inner);
+                if resume && faces.len() < 1500 {
+                    ffi::extra::ex_tris_restore(&b.shape.inner);
                 }
-                (mesh, valid, None)
+                (mesh, valid)
             }
         };
         if let Ok(mut mesh) = mesh {
@@ -2342,24 +2365,10 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             };
             out.issues.extend(issues.iter().cloned());
             mesh.name = if mesh.surface { format!("Surface {}", i + 1) } else { format!("Part {}", i + 1) };
-            // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
-            // only ever added to the names, so a face named before keeps its name and only the unnamed ones
-            // need looking for among those added since
-            let mut names_now = None;
-            if mesh.faces.len() <= 600 {
-                let _p = prof::scope("naming");
-                let faces = unique_faces(&b.shape);
-                let (mut names, from) = names.filter(|n| n.1 <= same_names).unwrap_or_else(|| (vec![None; faces.len()], 0));
-                names.resize(faces.len(), None);
-                for (f, n) in faces.iter().zip(names.iter_mut()) {
-                    if n.is_none() {
-                        *n = m.face_name_since(f, from);
-                    }
-                }
-                for (info, n) in mesh.faces.iter_mut().zip(&names) {
+            if let Some((names, _)) = &names_now {
+                for (info, n) in mesh.faces.iter_mut().zip(names) {
                     info.name = n.clone();
                 }
-                names_now = Some((names, m.named_count()));
             }
             if resume {
                 let sent = if was_kept && STUB_KEPT.get() { mesh.stub_copy() } else { mesh.clone() };
@@ -2829,6 +2838,45 @@ fn fuse_all(mut tools: Vec<Shape>) -> R<Shape> {
     Ok(acc)
 }
 
+/// A union or subtraction of several tools as one operation: one tool at a time takes time quadratic in
+/// their number, as each step works through everything made so far. None when it has to be done one at a
+/// time after all: an intersection, a single tool, or a result that isn't plainly right. That is, it must be
+/// valid, its volume within what the inputs allow, a union must not leave more pieces than the target had,
+/// and beside every face of the inputs there must be material just where the inputs say so.
+fn boolean_at_once(target: &Shape, tools: &[&Shape], kind: BooleanKind) -> Option<Shape> {
+    let op = match kind {
+        BooleanKind::Union => 0,
+        BooleanKind::Subtract => 1,
+        BooleanKind::Intersect => return None,
+    };
+    if tools.len() < 2 {
+        return None;
+    }
+    let r = occ::boolean_n(&[target], tools, op, 1e-6, false).ok()?;
+    if !occ::is_valid(&r) {
+        return None;
+    }
+    let r = occ::unify(&r).ok()?;
+    let (vt, vr) = (volume(target), volume(&r));
+    let vs: Vec<f64> = tools.iter().map(|t| volume(t)).collect();
+    let sum: f64 = vs.iter().sum();
+    let tol = 1e-6 * (vt.abs() + sum.abs()) + 1e-9;
+    let (lo, hi) = match kind {
+        BooleanKind::Union => (vs.iter().fold(vt, |a, b| a.max(*b)), vt + sum),
+        _ => (vt - sum, vt),
+    };
+    let pieces = solids_of(&r).len();
+    let whole = match kind {
+        BooleanKind::Union => pieces <= solids_of(target).len(),
+        _ => pieces > 0,
+    };
+    let good = vr >= lo - tol && vr <= hi + tol && whole && occ::boolean_agrees(&r, &[target], tools, op);
+    if !good {
+        log::info!("{} tools at once: the result is not plainly right (volume {vr:.6} of {lo:.6} to {hi:.6}, {pieces} pieces), so one at a time", tools.len());
+    }
+    good.then_some(r)
+}
+
 /// A union checked for what OpenCascade gets wrong where faces nearly coincide (an end cap lying
 /// a few microns off the other part's side, two cylinders crossing at a fraction of a degree):
 /// it can leave overlapping parts apart or drop one of them. The result's volume must lie between
@@ -3032,9 +3080,7 @@ pub fn volume(s: &Shape) -> f64 {
     if faces.len() >= 1500 {
         return faces.iter().flat_map(face_tris).map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum();
     }
-    let mut props = ffi::g_prop::GProps_new();
-    ffi::b_rep_g_prop::BRepGProp::VolumeProperties(&s.inner, props.pin_mut(), true, false, false);
-    props.Mass()
+    occ::volume(s)
 }
 
 pub fn centroid(s: &Shape) -> DVec3 {
@@ -3170,13 +3216,24 @@ fn face_distance(f: &Face, p: DVec3) -> f64 {
     face_tris(f).iter().map(|t| point_triangle_distance(p, t[0], t[1], t[2])).fold(f64::INFINITY, f64::min)
 }
 
+/// How finely `face_tris` meshes a face that has no triangles (mm).
+const FACE_TOL: f64 = 0.05;
+
+/// Triangles for those of `faces` that have none, as `face_tris` makes them one face at a time, but on all
+/// the cores: a gear's flanks (extruded splines) take the better part of a tenth of a second each.
+fn mesh_faces(faces: &[Face]) {
+    let _p = prof::scope("mesh faces");
+    ffi::extra::ex_mesh_faces(&occ::list(faces.iter().map(occ::face_shape)), FACE_TOL);
+}
+
 /// Triangles of a face (meshing it first if needed), wound so the normal points out of the material.
 pub fn face_tris(face: &Face) -> Vec<[DVec3; 3]> {
     let mut loc = ffi::top_loc::Location_new();
     let mut th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
     if th.IsNull() {
+        let _p = prof::scope("mesh one face");
         let shape = ffi::topo_ds::cast_face_to_shape(&face.inner);
-        let _m = ffi::b_rep_mesh::IncrementalMesh_new(shape, 0.05);
+        let _m = ffi::b_rep_mesh::IncrementalMesh_new(shape, FACE_TOL);
         loc = ffi::top_loc::Location_new();
         th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
     }

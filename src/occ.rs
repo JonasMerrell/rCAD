@@ -18,7 +18,7 @@ fn take(p: UniquePtr<ffi::topo_ds::TopoDS_Shape>, what: &str) -> R<Shape> {
     Ok(Shape::from_shape(&p))
 }
 
-fn list<'a>(shapes: impl IntoIterator<Item = &'a ffi::topo_ds::TopoDS_Shape>) -> UniquePtr<ffi::top_tools::TopTools_ListOfShape> {
+pub(crate) fn list<'a>(shapes: impl IntoIterator<Item = &'a ffi::topo_ds::TopoDS_Shape>) -> UniquePtr<ffi::top_tools::TopTools_ListOfShape> {
     let mut l = ffi::top_tools::new_list_of_shape();
     for s in shapes {
         l.pin_mut().Append(s);
@@ -275,6 +275,11 @@ pub fn copy(s: &Shape) -> R<Shape> {
     take(ex::ex_copy(&s.inner), "copy")
 }
 
+/// Volume of the shape's closed shells.
+pub fn volume(s: &Shape) -> f64 {
+    ex::ex_volume(&s.inner)
+}
+
 pub fn is_valid(s: &Shape) -> bool {
     ex::ex_is_valid(&s.inner)
 }
@@ -394,6 +399,12 @@ pub fn is_same(a: &Shape, b: &Shape) -> bool {
 pub fn bbox(s: &Shape, optimal: bool) -> Option<(DVec3, DVec3)> {
     let v = ex::ex_bbox(&s.inner, optimal);
     (v.len() == 6).then(|| (DVec3::new(v[0], v[1], v[2]), DVec3::new(v[3], v[4], v[5])))
+}
+
+/// Whether `r` has the material the fuse (op 0) or cut (1) of `args` with `tools` should have, looked at
+/// beside a point of every face of the inputs.
+pub fn boolean_agrees(r: &Shape, args: &[&Shape], tools: &[&Shape], op: i32) -> bool {
+    ex::ex_boolean_agrees(&r.inner, &list(args.iter().map(|s| &*s.inner)), &list(tools.iter().map(|s| &*s.inner)), op)
 }
 
 /// op 0 fuse, 1 cut, 2 common of all `args` with all `tools`.

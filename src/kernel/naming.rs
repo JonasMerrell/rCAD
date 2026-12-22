@@ -17,7 +17,7 @@
 use glam::{DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape};
 
-use super::{prof, face_distance, face_geom, face_tris, polyline_distance, unique_edges, unique_faces, v3, Model, R};
+use super::{prof, face_distance, face_geom, face_tris, mesh_faces, polyline_distance, unique_edges, unique_faces, v3, Model, R};
 use crate::doc::{FaceName, FeatId, Ref, RefUpdate, TopoName};
 use crate::occ;
 
@@ -146,6 +146,7 @@ fn same_surface(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
 
 /// Whether two faces lie on the same surface and overlap there.
 fn overlap(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
+    let _p = prof::scope("overlap");
     // the boxes first: a Part Studio of many parts has many faces on one plane (all the bottoms on the
     // top plane), and asking the kernel about each of them made naming a new part's faces slow
     let inside = |s: &Surf, p: DVec3| p.cmpge(s.lo).all() && p.cmple(s.hi).all();
@@ -231,11 +232,14 @@ impl Model<'_> {
         let sk = sketch.and_then(|id| self.sketch(id).ok().map(|(s, fr)| (s.clone(), fr)));
         let curves = sk.as_ref().map(|(sk, _)| Curves::new(sk));
         let mut caps = vec![];
-        for f in unique_faces(tool) {
+        let faces = unique_faces(tool);
+        mesh_faces(&faces);
+        for f in faces {
             let Some(s) = surf_of(&f) else { continue };
             if s.kind == PLANE && s.normal.dot(dir).abs() > 1.0 - 1e-6 {
                 caps.push((s.at.dot(dir), f));
             } else if let (Some((_, fr)), Some(curves)) = (&sk, &curves) {
+                let _p = prof::scope("nearest curve");
                 if let Some(c) = curves.nearest(fr.to_local(s.at)) {
                     self.add_named(fid, &f, "side", c);
                 }
@@ -292,7 +296,9 @@ impl Model<'_> {
             d.min(std::f64::consts::TAU - d)
         };
         let mut caps = vec![];
-        for f in unique_faces(tool) {
+        let faces = unique_faces(tool);
+        mesh_faces(&faces);
+        for f in faces {
             let Some(s) = surf_of(&f) else { continue };
             if s.kind == PLANE && s.normal.dot(dir).abs() < 1e-6 && (s.at - o).dot(s.normal).abs() < TOL {
                 let v = s.at - o;
@@ -334,8 +340,11 @@ impl Model<'_> {
     /// (`edges` holds each edge's index in the feature's list).
     pub(super) fn name_edge_faces(&mut self, fid: FeatId, role: &str, before: &Shape, after: &Shape, edges: &[(usize, u64, Edge)]) {
         let _p = prof::scope("naming");
-        let old: Vec<(Surf, Face)> = unique_faces(before).into_iter().filter_map(|f| surf_of(&f).map(|s| (s, f))).collect();
-        for f in unique_faces(after) {
+        let (faces, new) = (unique_faces(before), unique_faces(after));
+        mesh_faces(&faces);
+        mesh_faces(&new);
+        let old: Vec<(Surf, Face)> = faces.into_iter().filter_map(|f| surf_of(&f).map(|s| (s, f))).collect();
+        for f in new {
             let Some(s) = surf_of(&f) else { continue };
             if old.iter().any(|(o, of)| same_surface(&s, &f, o, of)) {
                 continue;
@@ -377,7 +386,9 @@ impl Model<'_> {
         }
         let mut out = vec![];
         for (bi, b) in self.bodies.iter().enumerate() {
-            for (fi, f) in unique_faces(&b.shape).into_iter().enumerate() {
+            let faces = unique_faces(&b.shape);
+            mesh_faces(&faces);
+            for (fi, f) in faces.into_iter().enumerate() {
                 let Some(s) = surf_of(&f) else { continue };
                 if made.iter().any(|m| overlap(&s, &f, &m.surf, &m.face)) {
                     out.push((bi, fi, f));
@@ -400,6 +411,18 @@ impl Model<'_> {
     pub(super) fn face_name_since(&self, f: &Face, from: usize) -> Option<FaceName> {
         let s = surf_of(f)?;
         self.named.iter().skip(from).find(|m| overlap(&s, f, &m.surf, &m.face)).map(|m| m.name.clone())
+    }
+
+    /// Look for names for those of a body's faces that have none yet, among the faces named from `from` on.
+    pub(super) fn name_unnamed(&self, faces: &[Face], names: &mut [Option<FaceName>], from: usize) {
+        if self.named.len() > from && names.iter().any(|n| n.is_none()) {
+            mesh_faces(faces);
+        }
+        for (f, n) in faces.iter().zip(names) {
+            if n.is_none() {
+                *n = self.face_name_since(f, from);
+            }
+        }
     }
 
     /// How many faces have names.

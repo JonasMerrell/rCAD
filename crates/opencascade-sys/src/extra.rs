@@ -58,6 +58,11 @@ mod inner {
         pub fn ex_fill(edges: &TopTools_ListOfShape) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_offset_shape(s: &TopoDS_Shape, d: f64) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_mass_props(s: &TopoDS_Shape, kind: i32) -> Vec<f64>;
+        pub fn ex_volume(s: &TopoDS_Shape) -> f64;
+        pub fn ex_mesh_faces(faces: &TopTools_ListOfShape, linear: f64);
+        pub fn ex_tris_keep(s: &TopoDS_Shape);
+        pub fn ex_tris_restore(s: &TopoDS_Shape);
+        pub fn ex_boolean_agrees(r: &TopoDS_Shape, args: &TopTools_ListOfShape, tools: &TopTools_ListOfShape, op: i32) -> bool;
         pub fn ex_classify(s: &TopoDS_Shape, pts: &[f64], tol: f64) -> Vec<i32>;
         pub fn ex_count(s: &TopoDS_Shape, kind: i32) -> i32;
         pub fn ex_sub(s: &TopoDS_Shape, kind: i32, i: i32) -> UniquePtr<TopoDS_Shape>;
