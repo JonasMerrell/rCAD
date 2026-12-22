@@ -81,16 +81,25 @@ pub fn worker_main() {
         exit_now();
     });
     let send = |r: &Reply| {
+        let t = std::time::Instant::now();
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{TAG}{}", serde_json::to_string(r).unwrap_or_default());
+        let json = serde_json::to_string(r).unwrap_or_default();
+        let _ = writeln!(out, "{TAG}{json}");
         let _ = out.flush();
+        if kernel::prof::on() {
+            eprintln!("[ipc] out {} bytes {:.4} s", json.len(), t.elapsed().as_secs_f64());
+        }
     };
     // serials of the meshes sent so far: a body that is the same as before goes as a stub (`BodyMesh::stub`),
     // which the editor's side fills from its copy; sending every part's triangles after every change made
     // each step of a script with hundreds of parts take a tenth of a second or more (VTOL report)
     let mut sent: std::collections::HashSet<u64> = Default::default();
     for line in rx {
+        let t = std::time::Instant::now();
         let Ok(req) = serde_json::from_str::<Request>(&line) else { continue };
+        if kernel::prof::on() {
+            eprintln!("[ipc] in {} bytes {:.4} s", line.len(), t.elapsed().as_secs_f64());
+        }
         match req {
             Request::Ping => send(&Reply::Ready),
             Request::Interference { id, items } => {

@@ -17,7 +17,7 @@
 use glam::{DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape};
 
-use super::{face_distance, face_geom, face_tris, polyline_distance, unique_edges, unique_faces, v3, Model, R};
+use super::{prof, face_distance, face_geom, face_tris, polyline_distance, unique_edges, unique_faces, v3, Model, R};
 use crate::doc::{FaceName, FeatId, Ref, RefUpdate, TopoName};
 use crate::occ;
 
@@ -153,6 +153,7 @@ impl Model<'_> {
     /// Name the faces of an extruded tool: the caps across `dir` are "start" and "end",
     /// the rest are "side" faces named after the sketch curve they were swept from.
     pub(super) fn name_prism(&mut self, fid: FeatId, tool: &Shape, dir: DVec3, sketch: Option<FeatId>) {
+        let _p = prof::scope("naming");
         let sk = sketch.and_then(|id| self.sketch(id).ok().map(|(s, fr)| (s.clone(), fr)));
         let mut caps = vec![];
         for f in unique_faces(tool) {
@@ -190,6 +191,7 @@ impl Model<'_> {
     /// was turned by before revolving (symmetric revolves).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn name_revolve(&mut self, fid: FeatId, tool: &Shape, o: DVec3, dir: DVec3, sketch: FeatId, at: DVec3, start: f64) {
+        let _p = prof::scope("naming");
         let Some((sk, fr)) = self.sketch(sketch).ok().map(|(s, fr)| (s.clone(), fr)) else { return };
         let dir = dir.normalize();
         let rh = |p: DVec3| {
@@ -256,6 +258,7 @@ impl Model<'_> {
     /// the surfaces the body had before, each after the nearest of the edges it was made from
     /// (`edges` holds each edge's index in the feature's list).
     pub(super) fn name_edge_faces(&mut self, fid: FeatId, role: &str, before: &Shape, after: &Shape, edges: &[(usize, u64, Edge)]) {
+        let _p = prof::scope("naming");
         let old: Vec<(Surf, Face)> = unique_faces(before).into_iter().filter_map(|f| surf_of(&f).map(|s| (s, f))).collect();
         for f in unique_faces(after) {
             let Some(s) = surf_of(&f) else { continue };
@@ -288,6 +291,7 @@ impl Model<'_> {
     /// The model faces a name refers to now, as (body, face index, face). `None` when the
     /// feature that made it is no longer in the document (the point is all there is to go on).
     fn named_faces(&self, name: &FaceName) -> R<Option<Vec<(usize, usize, Face)>>> {
+        let _p = prof::scope("naming");
         let made: Vec<&Named> = self.named.iter().filter(|x| x.name == *name).collect();
         if made.is_empty() {
             return match self.doc.feature(name.feature) {
@@ -330,6 +334,7 @@ impl Model<'_> {
 
     /// Names of the two faces edge `e` of body `bi` joins, when both have one.
     fn edge_name_of(&self, bi: usize, e: &Edge) -> Option<TopoName> {
+        let _p = prof::scope("naming");
         let shape = &self.bodies[bi].shape;
         let k = unique_edges(shape).iter().position(|x| opencascade_sys::extra::ex_is_same(occ::edge_shape(x), occ::edge_shape(e)))?;
         let faces = unique_faces(shape);
@@ -361,6 +366,7 @@ impl Model<'_> {
 
     /// The live face a face reference points at: by its name when it has one, else by its point.
     pub(super) fn find_face_ref(&self, r: &Ref) -> R<(Face, usize)> {
+        let _p = prof::scope("naming");
         let Ref::Face { point, normal, name } = r else { return Err("select a face".into()) };
         let p = v3(*point);
         let found = match name.0.first() {
@@ -381,6 +387,7 @@ impl Model<'_> {
     /// The live edge an edge reference points at: by the names of its two faces when it has
     /// them, else by its point.
     pub(super) fn find_edge_ref(&self, r: &Ref) -> R<(Edge, usize)> {
+        let _p = prof::scope("naming");
         let Ref::Edge { point, name } = r else { return Err("select an edge".into()) };
         let p = v3(*point);
         let mut found = None;

@@ -79,7 +79,10 @@
 #include <TopoDS_Shell.hxx>
 #include <TopoDS_Solid.hxx>
 #include <gp_Pln.hxx>
+#include <algorithm>
+#include <cstdlib>
 #include <map>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <gp_Ax2.hxx>
@@ -87,6 +90,55 @@
 #include <gp_Elips.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Trsf.hxx>
+
+// ---- where the time goes (CAD_TIME=1; otherwise a scope costs one check of a bool)
+//
+// Scopes nest and each is charged only the time not spent in a scope inside it, so the parts add up to
+// the whole. Only the thread that runs the kernel's requests is measured: work a scope hands to other
+// threads counts as that scope's own wall time.
+struct ExProf {
+  using Clock = std::chrono::steady_clock;
+  struct Sum { double secs = 0; long n = 0; };
+  bool on;
+  std::thread::id owner;
+  std::map<std::string, Sum> sums;
+  std::vector<std::string> stack;
+  Clock::time_point last;
+  ExProf() : on(std::getenv("CAD_TIME") != nullptr), owner(std::this_thread::get_id()), last(Clock::now()) {}
+  bool mine() const { return on && std::this_thread::get_id() == owner; }
+  // charge the time since the last push or pop to the innermost scope
+  void lap() {
+    Clock::time_point t = Clock::now();
+    if (!stack.empty())
+      sums[stack.back()].secs += std::chrono::duration<double>(t - last).count();
+    last = t;
+  }
+  void push(const char *what) { lap(); stack.push_back(what); sums[what].n++; }
+  void pop() { lap(); if (!stack.empty()) stack.pop_back(); }
+};
+inline ExProf &ex_prof() { static ExProf p; return p; }
+struct ExScope {
+  bool live;
+  explicit ExScope(const char *what) : live(ex_prof().mine()) { if (live) ex_prof().push(what); }
+  ~ExScope() { if (live) ex_prof().pop(); }
+  ExScope(const ExScope &) = delete;
+};
+inline void ex_prof_push(rust::Str what) { if (ex_prof().mine()) ex_prof().push(std::string(what).c_str()); }
+inline void ex_prof_pop() { if (ex_prof().mine()) ex_prof().pop(); }
+/// What was measured since the last call: "name seconds count" per line, longest first.
+inline rust::String ex_prof_take() {
+  std::string out;
+  if (ex_prof().mine()) {
+    ex_prof().lap();
+    typedef std::pair<std::string, ExProf::Sum> Entry;
+    std::vector<Entry> v(ex_prof().sums.begin(), ex_prof().sums.end());
+    std::sort(v.begin(), v.end(), [](const Entry &a, const Entry &b) { return a.second.secs > b.second.secs; });
+    for (const Entry &e : v)
+      out += e.first + " " + std::to_string(e.second.secs) + " " + std::to_string(e.second.n) + "\n";
+    ex_prof().sums.clear();
+  }
+  return rust::String(out);
+}
 
 inline std::string &ex_err_slot() {
   static thread_local std::string s;
@@ -113,6 +165,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_null(const char *why) {
   catch (...) { return ex_null(what " failed"); }
 
 inline std::unique_ptr<TopoDS_Shape> ex_fixed(const TopoDS_Shape &s) {
+  ExScope prof("shapefix");
   Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(s);
   fix->Perform();
   return ex_wrap(fix->Shape());
@@ -120,6 +173,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_fixed(const TopoDS_Shape &s) {
 
 /// Merge coplanar faces and collinear edges left over by modelling operations.
 inline TopoDS_Shape ex_unify_raw(const TopoDS_Shape &s) {
+  ExScope prof("unify");
   try {
     // faceted shapes (imported meshes) are already merged, and unifying thousands of faces is slow
     TopTools_IndexedMapOfShape fm;
@@ -444,6 +498,7 @@ public:
 };
 
 inline bool ex_mesh(const TopoDS_Shape &s, double linear, double angular) {
+  ExScope prof("mesh");
   try {
     // drop triangulations made earlier with other limits, or they would be kept;
     // faceted shapes (imported meshes) keep theirs, which are exact
@@ -505,6 +560,7 @@ inline void ex_clean_mesh(const TopoDS_Shape &s) {
 
 // Remesh from scratch with more careful settings, for when the normal mesh has gaps.
 inline bool ex_mesh_careful(const TopoDS_Shape &s, double linear, double angular, int level) {
+  ExScope prof("mesh");
   try {
     BRepTools::Clean(s);
     IMeshTools_Parameters p;
@@ -531,6 +587,7 @@ inline bool ex_mesh_careful(const TopoDS_Shape &s, double linear, double angular
 }
 
 inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b, int op, double fuzzy) {
+  ExScope prof("boolean");
   TopTools_ListOfShape args, tools;
   args.Append(a);
   tools.Append(b);
@@ -563,6 +620,7 @@ inline int ex_face_count(const TopoDS_Shape &s) {
 // A result that is still invalid is returned without unifying: UnifySameDomain can
 // segfault on invalid shapes (FindCoordBounds on an edge without a pcurve).
 inline std::unique_ptr<TopoDS_Shape> ex_boolean(const TopoDS_Shape &a, const TopoDS_Shape &b, int op) {
+  ExScope prof("valid");
   EX_TRY
   TopoDS_Shape r = ex_boolean_raw(a, b, op, 1e-6);
   bool check = ex_face_count(a) + ex_face_count(b) < 1500;
@@ -589,6 +647,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_boolean(const TopoDS_Shape &a, const Top
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_prism(const TopoDS_Shape &profile, double dx, double dy, double dz) {
+  ExScope prof("prism/revolve");
   EX_TRY
   BRepPrimAPI_MakePrism mk(profile, gp_Vec(dx, dy, dz));
   mk.Build();
@@ -600,6 +659,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_prism(const TopoDS_Shape &profile, doubl
 
 inline std::unique_ptr<TopoDS_Shape> ex_revol(const TopoDS_Shape &profile, double ox, double oy, double oz, double dx,
                                                double dy, double dz, double angle) {
+  ExScope prof("prism/revolve");
   EX_TRY
   BRepPrimAPI_MakeRevol mk(profile, gp_Ax1(gp_Pnt(ox, oy, oz), gp_Dir(dx, dy, dz)), angle);
   mk.Build();
@@ -611,6 +671,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_revol(const TopoDS_Shape &profile, doubl
 
 inline std::unique_ptr<TopoDS_Shape> ex_fillet(const TopoDS_Shape &s, const TopTools_ListOfShape &edges, double r1,
                                                 double r2) {
+  ExScope prof("fillet/chamfer");
   EX_TRY
   BRepFilletAPI_MakeFillet mk(s);
   for (auto it = edges.begin(); it != edges.end(); ++it)
@@ -623,6 +684,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_fillet(const TopoDS_Shape &s, const TopT
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_chamfer(const TopoDS_Shape &s, const TopTools_ListOfShape &edges, double d) {
+  ExScope prof("fillet/chamfer");
   EX_TRY
   BRepFilletAPI_MakeChamfer mk(s);
   for (auto it = edges.begin(); it != edges.end(); ++it)
@@ -707,6 +769,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_draft(const TopoDS_Shape &s, const TopTo
 // keeps the profile turning with the path also along straight pieces. Sharp corners of the
 // path get mitred (right-corner) transitions instead of the profile being dragged round them.
 inline std::unique_ptr<TopoDS_Shape> ex_sweep(const TopoDS_Shape &profile_wire, const TopoDS_Shape &spine, bool frenet) {
+  ExScope prof("sweep");
   EX_TRY
   BRepOffsetAPI_MakePipeShell mk(TopoDS::Wire(spine));
   mk.SetMode(frenet);
@@ -721,6 +784,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_sweep(const TopoDS_Shape &profile_wire, 
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_loft(const TopTools_ListOfShape &wires, bool solid, bool ruled) {
+  ExScope prof("loft");
   EX_TRY
   BRepOffsetAPI_ThruSections mk(solid, ruled);
   for (auto it = wires.begin(); it != wires.end(); ++it)
@@ -735,6 +799,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_loft(const TopTools_ListOfShape &wires, 
 
 /// Rigid transform from a row-major 3x4 matrix.
 inline std::unique_ptr<TopoDS_Shape> ex_transform(const TopoDS_Shape &s, rust::Slice<const double> m) {
+  ExScope prof("transform");
   EX_TRY
   gp_Trsf t;
   t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
@@ -860,6 +925,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_hlr(const TopoDS_Shape &s, double dx, do
 }
 
 inline bool ex_is_valid(const TopoDS_Shape &s) {
+  ExScope prof("valid");
   try {
     return !s.IsNull() && BRepCheck_Analyzer(s).IsValid();
   } catch (...) {
@@ -1005,6 +1071,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_offset_faces(const TopoDS_Shape &s, cons
 
 /// Mass properties: kind 0 volume, 1 area, 2 length. [mass, cx, cy, cz, I (3×3 row-major, about the centre)].
 inline rust::Vec<double> ex_mass_props(const TopoDS_Shape &s, int kind) {
+  ExScope prof("mass props");
   rust::Vec<double> out;
   EX_QTRY
   GProp_GProps g;
@@ -1226,6 +1293,7 @@ inline rust::Vec<double> ex_bbox(const TopoDS_Shape &s, bool optimal) {
 /// Boolean of several arguments with several tools: op 0 fuse, 1 cut, 2 common. `fuzzy` treats gaps
 /// smaller than it as touching; `unify` merges coplanar faces afterwards (remove splitter).
 inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &args, const TopTools_ListOfShape &tools, int op, double fuzzy, bool unify) {
+  ExScope prof("boolean");
   EX_TRY
   std::unique_ptr<BRepAlgoAPI_BooleanOperation> bop;
   if (op == 0)
@@ -1578,6 +1646,7 @@ inline rust::Vec<double> ex_vertex_point(const TopoDS_Shape &v) {
 
 /// Minimum distance between two shapes: [distance, then for each solution the point on a and on b (6 values)].
 inline rust::Vec<double> ex_distance(const TopoDS_Shape &a, const TopoDS_Shape &b) {
+  ExScope prof("distance");
   rust::Vec<double> out;
   EX_QTRY
   BRepExtrema_DistShapeShape d(a, b);
@@ -1921,6 +1990,7 @@ inline void ex_messages_to_stderr() {
 /// `names`, `colors` (r g b per node, 0–1; negative: none). Returns false with ex_last_error() on failure.
 inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Slice<const int32_t> parents,
                                    rust::Slice<const rust::String> names, rust::Slice<const double> colors, rust::Str path) {
+  ExScope prof("step");
   try {
     Handle(TDocStd_Document) doc = new TDocStd_Document("XmlXCAF");
     TDF_Label main = doc->Main();
@@ -1962,10 +2032,14 @@ inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Sli
     w.SetColorMode(Standard_True);
     w.SetNameMode(Standard_True);
     Interface_Static::SetCVal("write.step.unit", "MM");
-    if (!w.Transfer(doc, STEPControl_AsIs)) {
-      ex_err_slot() = "STEP: transfer failed";
-      return false;
+    {
+      ExScope t("step transfer");
+      if (!w.Transfer(doc, STEPControl_AsIs)) {
+        ex_err_slot() = "STEP: transfer failed";
+        return false;
+      }
     }
+    ExScope t("step write");
     if (w.Write(std::string(path).c_str()) != IFSelect_RetDone) {
       ex_err_slot() = "STEP: could not write the file";
       return false;
