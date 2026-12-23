@@ -73,6 +73,8 @@ pub struct AsmUi {
     pub relation: Option<(RelationKind, Option<u64>, Option<u64>, f64, bool, Option<u64>, bool)>,
     /// Last interference check: instance id pairs and overlap volume; None while running.
     pub clashes: Option<Vec<(u64, u64, f64)>>,
+    /// What that check could not tell: the instances (both the same for a part that couldn't be looked at) and why.
+    pub unchecked: Vec<(u64, u64, String)>,
     pub clash_ids: Vec<u64>,
     pub checking: bool,
     /// Something moved or changed since the last interference check.
@@ -765,8 +767,10 @@ pub fn leave(app: &mut App) {
     app.asm.relation = None;
     if app.asm.clashes.is_some() || app.asm.checking {
         app.asm.clashes = None;
+        app.asm.unchecked.clear();
         app.asm.clash_ids.clear();
         app.asm.checking = false;
+        app.kernel.cancel_checks();
     }
     app.asm.scene_dirty = true;
 }
@@ -2887,14 +2891,14 @@ fn viewport_menu(app: &mut App, ui: &mut Ui) {
 
 fn check_interference(app: &mut App) {
     let Some(a) = asm(app) else { return };
-    let mut items: Vec<(usize, crate::doc::BodyId, [f64; 12])> = vec![];
+    let mut items: Vec<crate::kernel::ClashItem> = vec![];
     let mut ids = vec![];
     for x in a.instances.iter().filter(|x| shown(app, x)) {
         for l in assembly::leaves(&app.ws.assemblies, x) {
             let p = x.pose.compose(&l.pose);
             let m = p.m();
             let t = p.t;
-            items.push((l.studio, l.body, [m.x_axis.x, m.y_axis.x, m.z_axis.x, t[0], m.x_axis.y, m.y_axis.y, m.z_axis.y, t[1], m.x_axis.z, m.y_axis.z, m.z_axis.z, t[2]]));
+            items.push((l.studio, l.body, [m.x_axis.x, m.y_axis.x, m.z_axis.x, t[0], m.x_axis.y, m.y_axis.y, m.z_axis.y, t[1], m.x_axis.z, m.y_axis.z, m.z_axis.z, t[2]], x.id));
             ids.push(x.id);
         }
     }
@@ -2905,19 +2909,39 @@ fn check_interference(app: &mut App) {
     app.kernel.interference(items);
     app.asm.checking = true;
     app.asm.clashes = None;
+    app.asm.unchecked.clear();
 }
 
-pub fn interference_result(app: &mut App, pairs: Vec<(usize, usize, f64)>) {
+pub fn interference_result(app: &mut App, result: Result<crate::kernel::Clashes, String>) {
+    // (a cancelled check answers after a new one may have been asked for)
+    app.asm.checking = app.kernel.checking();
+    let found = match result {
+        Ok(f) => f,
+        Err(e) => {
+            if e != crate::kernel::job::CANCELLED {
+                app.flash(format!("Could not check for interference: {e}"), ToastKind::Error);
+            }
+            return;
+        }
+    };
     let ids = app.asm.clash_ids.clone();
-    // clashes inside one sub-assembly belong to that assembly, not this one
-    app.asm.clashes = Some(pairs.into_iter().filter_map(|(i, j, v)| Some((*ids.get(i)?, *ids.get(j)?, v))).filter(|(p, q, _)| p != q).collect());
-    app.asm.checking = false;
+    let at = |i: usize| ids.get(i).copied();
+    app.asm.clashes = Some(found.pairs.into_iter().filter_map(|(i, j, v)| Some((at(i)?, at(j)?, v))).collect());
+    app.asm.unchecked = found.unchecked.into_iter().filter_map(|(i, j, why)| Some((at(i)?, at(j)?, why))).collect();
+    app.asm.unchecked.dedup();
     app.asm.scene_dirty = true;
 }
 
 fn clashes_ui(app: &mut App, ui: &mut Ui) {
     if app.asm.checking {
-        ui.label(RichText::new("Checking…").color(theme::muted()).size(12.0));
+        let text = app.kernel.job().filter(|j| j.check).map(|j| j.text()).unwrap_or_else(|| "Checking".into());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{text}…")).color(theme::muted()).size(12.0));
+            if ui.button("Cancel").clicked() {
+                app.kernel.cancel_checks();
+                app.asm.checking = false;
+            }
+        });
         return;
     }
     let Some(list) = app.asm.clashes.clone() else { return };
@@ -2926,14 +2950,24 @@ fn clashes_ui(app: &mut App, ui: &mut Ui) {
     if stale {
         ui.label(RichText::new("Out of date: parts changed since this check. Run Interference again.").color(theme::muted()).italics().size(12.0));
     }
+    let unchecked = app.asm.unchecked.clone();
     if list.is_empty() {
-        ui.label(RichText::new("No parts overlap").color(if stale { theme::muted() } else { theme::ok_green() }).size(12.5));
+        let text = if unchecked.is_empty() { "No parts overlap" } else { "No overlaps found, but not everything could be checked" };
+        ui.label(RichText::new(text).color(if stale || !unchecked.is_empty() { theme::muted() } else { theme::ok_green() }).size(12.5));
     }
     let name = |id: u64| a.instance(id).map(|x| x.name.clone()).unwrap_or_default();
     let rows: Vec<(u64, u64, String)> = list.iter().map(|(p, q, v)| (*p, *q, format!("{} overlaps {} · {} mm³", name(*p), name(*q), crate::expr::trim(*v, 2)))).collect();
+    let open: Vec<(u64, u64, String)> =
+        unchecked.into_iter().map(|(p, q, why)| (p, q, if p == q { format!("{} not checked: {why}", name(p)) } else { format!("{} and {} not checked: {why}", name(p), name(q)) })).collect();
     for (p, q, text) in rows {
         if ui.add(egui::Button::new(RichText::new(text).size(12.0).color(if stale { theme::muted() } else { theme::error_soft() })).min_size(egui::vec2(ui.available_width(), 20.0))).clicked() {
             app.asm.sel = vec![p, q];
+            app.asm.scene_dirty = true;
+        }
+    }
+    for (p, q, text) in open {
+        if ui.add(egui::Button::new(RichText::new(text).size(12.0).color(theme::muted())).wrap().min_size(egui::vec2(ui.available_width(), 20.0))).clicked() {
+            app.asm.sel = if p == q { vec![p] } else { vec![p, q] };
             app.asm.scene_dirty = true;
         }
     }

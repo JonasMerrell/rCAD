@@ -59,6 +59,14 @@ mod inner {
         pub fn ex_offset_shape(s: &TopoDS_Shape, d: f64) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_mass_props(s: &TopoDS_Shape, kind: i32) -> Vec<f64>;
         pub fn ex_volume(s: &TopoDS_Shape) -> f64;
+        pub fn ex_job_start(stopped: bool);
+        pub fn ex_job_end();
+        pub fn ex_job_cancel();
+        pub fn ex_job_at(done: i32, total: i32);
+        pub fn ex_job_done() -> i32;
+        pub fn ex_job_total() -> i32;
+        pub fn ex_job_cancelled() -> bool;
+        pub fn ex_interference(shapes: &TopTools_ListOfShape, pairs: &[i32], poses: &[f64]) -> Vec<f64>;
         pub fn ex_mesh_faces(faces: &TopTools_ListOfShape, linear: f64);
         pub fn ex_tris_keep(s: &TopoDS_Shape);
         pub fn ex_tris_restore(s: &TopoDS_Shape);
