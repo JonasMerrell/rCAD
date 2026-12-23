@@ -3,6 +3,7 @@
 //! process and must not take the editor down with it.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use glam::{DMat3, DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape, Wire};
@@ -353,7 +354,6 @@ impl<'a> Model<'a> {
             flats: self.flats.clone(),
             sheet: self.sheet.clone(),
             named: self.named.iter().map(|n| n.dup()).collect(),
-            updates: self.updates.borrow().clone(),
             file_props: self.file_props.clone(),
         }
     }
@@ -368,7 +368,6 @@ impl<'a> Model<'a> {
         m.flats = s.flats.clone();
         m.sheet = s.sheet.clone();
         m.named = s.named.iter().map(|n| n.dup()).collect();
-        *m.updates.borrow_mut() = s.updates.clone();
         m.file_props = s.file_props.clone();
         m
     }
@@ -2011,25 +2010,7 @@ struct Saved {
     flats: Vec<FlatPattern>,
     sheet: HashMap<BodyId, SheetInfo>,
     named: Vec<naming::Named>,
-    updates: Vec<crate::doc::RefUpdate>,
     file_props: HashMap<BodyId, FileProps>,
-}
-
-impl Saved {
-    /// Another handle on the same state (the shapes are shared).
-    fn dup(&self) -> Saved {
-        Saved {
-            bodies: self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect(),
-            frames: self.frames.clone(),
-            curves: self.curves.iter().map(|(f, s)| (*f, dup(s))).collect(),
-            tools: self.tools.iter().map(|(f, (v, op))| (*f, (v.iter().map(dup).collect(), *op))).collect(),
-            flats: self.flats.clone(),
-            sheet: self.sheet.clone(),
-            named: self.named.iter().map(|n| n.dup()).collect(),
-            updates: self.updates.clone(),
-            file_props: self.file_props.clone(),
-        }
-    }
 }
 
 /// One document's last rebuild, feature by feature, so the next rebuild of it carries on after the features
@@ -2042,9 +2023,18 @@ struct Resume {
     steps: Vec<Step>,
 }
 
-/// (hash, the model's state, feature statuses, frames). The state is None where it was let go to save
-/// memory (`keep_steps`).
-type Step = (u64, Option<Saved>, Vec<FeatureStatus>, HashMap<FeatId, Frame>);
+/// (hash, the model's state, what was reported). The state is None where it was let go to save
+/// memory (`keep_steps`). Shared, not copied, between builds that start the same: every state holds all that
+/// came before it, so copying them took longer the more features there were.
+type Step = (u64, Option<Rc<Saved>>, Rc<SoFar>);
+
+/// What a rebuild reported up to a step.
+#[derive(Clone, Default)]
+struct SoFar {
+    features: Vec<FeatureStatus>,
+    frames: HashMap<FeatId, Frame>,
+    updates: Vec<crate::doc::RefUpdate>,
+}
 
 thread_local! {
     /// The documents rebuilt last on this thread (a few, for the editor's Part Studios), most recent last.
@@ -2196,7 +2186,7 @@ fn take_steps(hashes: &[u64], end: usize) -> Vec<Step> {
         // the most recent of the equally good ones
         match all.iter().enumerate().map(|(k, r)| (k, same(r))).filter(|x| x.1 > 0).max_by_key(|x| x.1) {
             Some((k, n)) if n == all[k].steps.len() => all.remove(k).steps,
-            Some((k, n)) => all[k].steps[..n].iter().map(|(h, s, f, fr)| (*h, s.as_ref().map(Saved::dup), f.clone(), fr.clone())).collect(),
+            Some((k, n)) => all[k].steps[..n].to_vec(),
             None => vec![],
         }
     })
@@ -2221,6 +2211,10 @@ fn keep_steps(steps: Vec<Step>) {
     });
 }
 
+fn so_far(out: &RebuildResult, m: &Model) -> SoFar {
+    SoFar { features: out.features.clone(), frames: out.frames.clone(), updates: m.updates.borrow().clone() }
+}
+
 /// Run `doc`'s features up to its rollback bar, into `out.features` and `out.frames`. With `hashes` (its
 /// `feature_hashes`) it carries on after the last feature that is as it was in an earlier build, and returns
 /// the steps for the next one to do so (`keep_steps`).
@@ -2231,10 +2225,12 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
     let mut chain = take_steps(hashes, end);
     let start = chain.len();
     let mut m = match chain.last() {
-        Some((_, Some(saved), statuses, frames)) => {
-            out.features = statuses.clone();
-            out.frames = frames.clone();
-            Model::restore(doc, saved)
+        Some((_, Some(saved), so_far)) => {
+            out.features = so_far.features.clone();
+            out.frames = so_far.frames.clone();
+            let m = Model::restore(doc, saved);
+            *m.updates.borrow_mut() = so_far.updates.clone();
+            m
         }
         _ => Model::new(doc),
     };
@@ -2245,7 +2241,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
                 out.frames.insert(f.id, m.frame_of(plane).unwrap_or(*frame));
             }
             if resume && i < end && chain.len() == i {
-                chain.push((hashes[i], Some(m.save()), out.features.clone(), out.frames.clone()));
+                chain.push((hashes[i], Some(Rc::new(m.save())), Rc::new(so_far(&out, &m))));
             }
             continue;
         }
@@ -2275,7 +2271,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
         };
         out.features.push(FeatureStatus { id: f.id, error });
         if resume && chain.len() == i {
-            chain.push((hashes[i], Some(m.save()), out.features.clone(), out.frames.clone()));
+            chain.push((hashes[i], Some(Rc::new(m.save())), Rc::new(so_far(&out, &m))));
         }
     }
     (m, chain)
@@ -2383,8 +2379,9 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
         let hashes = if news { feature_hashes(&stored_back(doc, &out), skip) } else { hashes };
         for (step, h) in chain.iter_mut().zip(&hashes) {
             step.0 = *h;
-            if let Some(s) = &mut step.1 {
-                s.updates.clear(); // done: applying them again could move a reference twice
+            // done: applying them again could move a reference twice
+            if !step.2.updates.is_empty() {
+                Rc::make_mut(&mut step.2).updates.clear();
             }
         }
         keep_steps(chain);
