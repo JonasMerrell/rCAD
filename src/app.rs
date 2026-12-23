@@ -396,6 +396,14 @@ impl App {
         self.toast = Some(Toast { text: text.into(), kind, until: Some(Instant::now() + Duration::from_secs(4)) });
     }
 
+    fn export_failed(&mut self, e: String) {
+        if e.contains(crate::kernel::job::CANCELLED) {
+            self.flash_info("Export cancelled", Some(Duration::from_secs(3)));
+        } else {
+            self.flash(format!("Export failed: {e}"), ToastKind::Error);
+        }
+    }
+
     pub fn flash_info(&mut self, text: impl Into<String>, dur: Option<Duration>) {
         self.toast = Some(Toast { text: text.into(), kind: ToastKind::Info, until: dur.map(|d| Instant::now() + d) });
     }
@@ -1464,11 +1472,11 @@ impl App {
                 Outcome::AsmExported(r, path) => match r {
                     Ok(None) => self.flash_info(format!("Exported {path}"), Some(Duration::from_secs(3))),
                     Ok(Some(note)) => self.flash(format!("Exported {path}, but {note}"), ToastKind::Info),
-                    Err(e) => self.flash(format!("Export failed: {e}"), ToastKind::Error),
+                    Err(e) => self.export_failed(e),
                 },
                 Outcome::Exported(err, path) => match err {
                     None => self.flash_info(format!("Exported {path}"), Some(Duration::from_secs(3))),
-                    Some(e) => self.flash(format!("Export failed: {e}"), ToastKind::Error),
+                    Some(e) => self.export_failed(e),
                 },
                 // geometry queries are the agent tools'
                 Outcome::Queried(_) => {}
@@ -3687,20 +3695,34 @@ impl App {
             ToastKind::Info => (theme::toast(), theme::border()),
             ToastKind::Error => (theme::toast_err(), theme::toast_err_border()),
         };
-        let text = t.text.clone();
+        // an export under way says how far it is, and can be stopped
+        let job = self.kernel.job().filter(|j| !j.check && t.until.is_none() && j.started.elapsed() > Duration::from_millis(700)).cloned();
+        let text = match &job {
+            Some(j) => format!("{}\n{}…", t.text, j.text()),
+            None => t.text.clone(),
+        };
+        let mut cancel = false;
         // above the hint line drawn at the bottom left
         let bottom = if self.phone { 70.0 } else { 48.0 };
         egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(egui::pos2(r.center().x, r.bottom() - bottom))
-            .interactable(false)
+            .interactable(job.is_some())
             .show(ctx, |ui| {
                 Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(Margin::symmetric(14, 8)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                     ui.set_max_width(r.width() * 0.8);
-                    ui.label(RichText::new(text).color(theme::text()));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(text).color(theme::text()));
+                        if let Some(j) = &job {
+                            cancel = ui.add_enabled(!j.cancelling(), egui::Button::new("Cancel")).clicked();
+                        }
+                    });
                 });
             });
+        if cancel {
+            self.kernel.cancel_job();
+        }
     }
 
     fn tabs_ui(&mut self, ui: &mut Ui) {

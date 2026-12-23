@@ -117,6 +117,40 @@ impl Input {
     }
 }
 
+/// What came in on stdin while a call was running (`peek`): read after the rest of `Input`'s own.
+static EARLY: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(vec![]);
+
+/// Read what is waiting on stdin, without waiting for more, and keep it for `Input`; `f` sees all that is
+/// kept. False when there is nothing to come any more.
+pub fn peek<T>(f: impl FnOnce(&[u8]) -> T) -> (T, bool) {
+    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut more = true;
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let mut raw = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+        let mut buf = [0u8; 4096];
+        while more && readable(Duration::ZERO) {
+            match raw.read(&mut buf) {
+                Ok(n) if n > 0 => early.extend_from_slice(&buf[..n]),
+                _ => more = false,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        more = false;
+    }
+    (f(&early), more)
+}
+
+/// Whether `text` (what a client sent) has a `notifications/cancelled` for request `id`.
+pub fn cancels(text: &[u8], id: &serde_json::Value) -> bool {
+    text.split(|b| *b == b'\n').filter(|l| l.windows(23).any(|w| w == b"notifications/cancelled")).any(|l| {
+        serde_json::from_slice::<serde_json::Value>(l).is_ok_and(|m| m["method"] == "notifications/cancelled" && !m["params"]["requestId"].is_null() && m["params"]["requestId"] == *id)
+    })
+}
+
 impl Read for Input {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pos < self.pending.len() {
@@ -124,6 +158,12 @@ impl Read for Input {
             buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
             self.pos += n;
             return Ok(n);
+        }
+        // what was read while the last call ran
+        let early = std::mem::take(&mut *EARLY.lock().unwrap_or_else(|e| e.into_inner()));
+        if !early.is_empty() {
+            (self.pending, self.pos) = (early, 0);
+            return self.read(buf);
         }
         self.raw.read(buf)
     }
@@ -133,14 +173,20 @@ impl Read for Input {
 pub fn unread(r: &std::io::BufReader<Input>) -> Vec<u8> {
     let mut v = r.buffer().to_vec();
     v.extend_from_slice(r.get_ref().rest());
+    v.extend_from_slice(&EARLY.lock().unwrap_or_else(|e| e.into_inner()));
     v
 }
 
 /// Whether a request is waiting (buffered, or on stdin within `wait`). Without a way to wait, true.
 pub fn input_waiting(r: &std::io::BufReader<Input>, wait: Duration) -> bool {
-    if !r.buffer().is_empty() || !r.get_ref().rest().is_empty() {
+    if !r.buffer().is_empty() || !r.get_ref().rest().is_empty() || !EARLY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return true;
     }
+    readable(wait)
+}
+
+/// Whether there is something to read on stdin (or it has ended) within `wait`.
+fn readable(wait: Duration) -> bool {
     #[cfg(unix)]
     {
         #[repr(C)]

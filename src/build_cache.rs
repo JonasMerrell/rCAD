@@ -23,7 +23,7 @@ use crate::doc::{Document, Op};
 use crate::kernel::RebuildResult;
 
 /// Bump when the kernel's output changes in a way the app version doesn't capture.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 /// The cache folder inside a project folder.
 pub const DIR: &str = ".rcad-cache";
 pub const EXT: &str = "part.gz";
@@ -112,7 +112,7 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
 /// bit off in its last digit; the kernel works it out from the sketch's plane and only shows the stored
 /// one for a sketch whose plane is gone. Unrounded, saving a document gave it new keys and the next
 /// computer (and the next session here) built it again.
-fn keyed(doc: &Document) -> std::borrow::Cow<'_, Document> {
+pub(crate) fn keyed(doc: &Document) -> std::borrow::Cow<'_, Document> {
     let round = |v: &mut [f64; 3]| v.iter_mut().for_each(|x| *x = (*x * 1e9).round() / 1e9 + 0.0);
     let frames = doc.features.iter().any(|f| matches!(f.op, Op::Sketch { .. }));
     if doc.notes.is_empty() && doc.view.is_default() && !frames {

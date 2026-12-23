@@ -94,6 +94,65 @@ impl Drop for Mcp {
     }
 }
 
+/// An interference check and an export say how far they are and stop when the client cancels them, also when
+/// the kernel doesn't notice; what was asked meanwhile is answered, and the next check works.
+#[test]
+fn a_long_check_or_export_can_be_cancelled() {
+    for how in ["slow", "stuck"] {
+        let dir = scratch(&format!("cancel-{how}"));
+        let mut child = Command::new(exe()).arg("mcp").current_dir(&dir).env("RCAD_TEST_SLOW_JOB", how).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut m = Mcp { child, out, id: 0 };
+        for (name, args) in [
+            ("create_sketch", json!({"plane": "top"})),
+            ("sketch_add", json!({"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [40, 20]}]})),
+            ("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}})),
+            ("create_assembly", json!({})),
+            ("assembly_insert", json!({"assembly": 0, "studio": 0, "body": [2, 0]})),
+            ("assembly_insert", json!({"assembly": 0, "studio": 0, "body": [2, 0]})),
+        ] {
+            let (err, text) = m.call(name, args);
+            assert!(!err, "{name}: {text}");
+        }
+        let calls = [("assembly_info", json!({"assembly": 0, "interference": true})), ("export", json!({"format": "step", "assembly": 0, "path": "a.step"}))];
+        for (name, args) in calls {
+            m.id += 1;
+            let id = m.id;
+            let t = std::time::Instant::now();
+            let send = |m: &mut Mcp, v: Value| {
+                let stdin = m.child.stdin.as_mut().unwrap();
+                writeln!(stdin, "{v}").unwrap();
+                stdin.flush().unwrap();
+            };
+            send(&mut m, json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args, "_meta": {"progressToken": "p1"}}}));
+            // it says what it is at
+            let mut l = String::new();
+            m.out.read_line(&mut l).unwrap();
+            let p: Value = serde_json::from_str(&l).unwrap();
+            assert_eq!((&p["method"], &p["params"]["progressToken"]), (&json!("notifications/progress"), &json!("p1")), "{p}");
+            assert!(!p["params"]["message"].as_str().unwrap().is_empty());
+            // another request, a cancel for some other call and the one for this: only the first is answered
+            send(&mut m, json!({"jsonrpc": "2.0", "id": "other", "method": "ping"}));
+            send(&mut m, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9999}}));
+            send(&mut m, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id, "reason": "enough"}}));
+            let answer = loop {
+                let mut l = String::new();
+                m.out.read_line(&mut l).unwrap();
+                let v: Value = serde_json::from_str(&l).unwrap();
+                if v.get("method").is_none() {
+                    break v;
+                }
+            };
+            assert_eq!(answer["id"], json!("other"), "{how} {name}: {answer}");
+            assert!(t.elapsed().as_secs() < 30, "{how} {name}: {:?}", t.elapsed());
+        }
+        assert!(!dir.join("a.step").exists());
+        // the document is as it was
+        let (err, text) = m.call("describe", json!({}));
+        assert!(!err && text.contains("Extrude 1"), "{text}");
+    }
+}
+
 #[test]
 fn mcp_protocol_and_errors() {
     let dir = scratch("mcp");
@@ -751,6 +810,9 @@ fn part_studios_are_not_built_again_for_the_assembly() {
     for k in 0..n {
         steps.push(json!({"tool": "assembly_insert", "args": {"assembly": 0, "studio": k, "body": [2, 0]}}));
     }
+    // neither the interference check nor the export builds them again
+    steps.push(json!({"tool": "assembly_info", "args": {"assembly": 0, "interference": true}}));
+    steps.push(json!({"tool": "export", "args": {"format": "step", "assembly": 0, "path": "asm.step"}}));
     steps.push(json!({"tool": "assembly_info", "args": {"assembly": 0}}));
     // the second Part Studio changes after it was built: that one is built again, and the assembly has
     // the longer part
@@ -766,15 +828,14 @@ fn part_studios_are_not_built_again_for_the_assembly() {
         let o = Command::new(exe()).arg("run").args(flags).arg(script).env("CAD_TIME", "1").current_dir(&dir).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         let last: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
-        (String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("(extrude)")).count(), last["result"]["bom"][1]["mass_g"].as_f64().unwrap())
+        (String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.starts_with("[time] feature") && l.contains(" extrude ")).count(), last["result"]["bom"][1]["mass_g"].as_f64().unwrap())
     };
     for flags in [vec![], vec!["--defer", "--no-parts"]] {
         let (runs, mass) = extrudes("asm.json", &flags);
         assert_eq!(runs, n, "{flags:?}: each Part Studio's extrude runs once");
-        // switching back to the Part Studio builds it (the kernel no longer has it) and the edit once
-        // more; deferred, that is one build
+        // the kernel still has the Part Studio switched back to: only the edit is built
         let (runs, longer) = extrudes("changed.json", &flags);
-        assert_eq!(runs, n + if flags.is_empty() { 2 } else { 1 }, "{flags:?}");
+        assert_eq!(runs, n + 1, "{flags:?}");
         assert!((longer / mass - 2.5).abs() < 1e-3, "{flags:?}: {mass} g, then {longer} g");
     }
 }

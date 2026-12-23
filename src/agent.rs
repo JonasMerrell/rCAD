@@ -2434,7 +2434,7 @@ pub(crate) fn tools() -> Value {
         {"name": "assembly_relation", "description": "Couple mates: gear (two revolute mates, ratio), rack (revolute mate_a drives slider mate_b, ratio = pitch radius mm), screw (cylindrical mate_a, ratio = pitch mm/turn) or belt (pulley revolute mate_a and slider mate_b, plus slider mate_c when given: ratio·θa = travel b ± travel c; for CoreXY make one belt per motor on the same X and Y sliders, the second with reverse_c).", "inputSchema": obj(json!({"assembly": {"type": "integer"}, "kind": {"type": "string"}, "mate_a": {"type": "integer"}, "mate_b": {"type": "integer"}, "mate_c": {"type": "integer"}, "ratio": {"type": "number"}, "reverse": {"type": "boolean"}, "reverse_c": {"type": "boolean"}}), &["assembly", "kind", "mate_a"])},
         {"name": "assembly_group", "description": "Group instances so they move as one rigid body (as if fastened where they are): instances [ids] makes a group (optional name), returns its id. ungroup: group id dissolves a group; remove: [ids] takes instances out of their groups. Mates on any member move the whole group; a fixed member holds it.", "inputSchema": obj(json!({"assembly": {"type": "integer"}, "instances": {"type": "array"}, "name": {"type": "string"}, "ungroup": {"type": "integer"}, "remove": {"type": "array"}}), &["assembly"])},
         {"name": "assembly_explode", "description": "Set the exploded view steps: [{instances:[ids], direction:[x,y,z], distance: mm}], applied in order.", "inputSchema": obj(json!({"assembly": {"type": "integer"}, "steps": {"type": "array"}}), &["assembly", "steps"])},
-        {"name": "assembly_info", "description": "Instances (poses, world bounding boxes), mates, bill of materials and explode steps. interference:true also lists overlapping instances with their overlap volume.", "inputSchema": obj(json!({"assembly": {"type": "integer"}, "interference": {"type": "boolean"}}), &["assembly"])},
+        {"name": "assembly_info", "description": "Instances (poses, world bounding boxes), mates, bill of materials and explode steps. interference:true also lists overlapping instances with their overlap volume (parts that only touch are not listed; interference_unchecked lists what could not be told, which is not clear).", "inputSchema": obj(json!({"assembly": {"type": "integer"}, "interference": {"type": "boolean"}}), &["assembly"])},
         {"name": "export_web", "description": "Save an interactive 3D page (.html, opens in a browser): with assembly, its slider, cylindrical and revolute mates move within their limits (sliders, dragging parts, arrow keys), gear and rack relations follow, explode steps drive an explode slider; without, the parts of a Part Studio (studio, default the active one). Also section planes, ghosting by material and part details. inline:false writes a .json and .bin beside the page (serve them over http).", "inputSchema": obj(json!({"path": {"type": "string"}, "assembly": {"type": "integer"}, "studio": {"type": "integer"}, "inline": {"type": "boolean"}, "max_triangles": {"type": "integer"}}), &["path"])},
         {"name": "render_assembly", "description": "Shaded PNG of an assembly (view/direction/width/height/path as in render; fit_box for a close-up). explode: 0..1 runs through the explode steps (or spreads parts out by that factor when there are none).", "inputSchema": obj(json!({"assembly": {"type": "integer"}, "view": {"type": "string"}, "direction": {"type": "array"}, "explode": {"type": "number"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "path": {"type": "string"}, "fit_box": {"type": "array", "description": "[[x, y, z], [x, y, z]] mm: frame this box instead of the whole assembly (a close-up)"}}), &["assembly"])},
         {"name": "create_drawing", "description": "Add a Drawing tab (sheet A4/A3/A2/A1/Letter/Tabloid, default A3) with front, top, right and iso views of a Part Studio (standard_views:false for an empty sheet). Returns its index and drawing_info.", "inputSchema": obj(json!({"name": {"type": "string"}, "sheet": {"type": "string"}, "studio": {"type": "integer"}, "standard_views": {"type": "boolean"}}), &[])},
@@ -2480,6 +2480,55 @@ pub fn failed(v: &Value) -> bool {
 pub const BRIDGE_TOKEN_ENV: &str = "RCAD_BRIDGE_TOKEN";
 /// The environment variable that carries the bridge's address to `rcad mcp --bridge-from-env`.
 pub const BRIDGE_ADDR_ENV: &str = "RCAD_BRIDGE_ADDR";
+
+/// While a call waits for the kernel: tell the client how far it is (when it asked to be told, with a
+/// `progressToken`), and stop an interference check or an export the client cancels. `read` is what had
+/// come in after the call when it started.
+fn watch_call(id: Value, token: Option<Value>, read: Vec<u8>, stopped: std::rc::Rc<std::cell::Cell<bool>>) -> crate::worker::OnWait {
+    let start = std::time::Instant::now();
+    let (mut looked, mut told) = (start, start);
+    let (mut n, mut last) = (0, String::new());
+    let mut more = true;
+    let already = restart::cancels(&read, &id);
+    Box::new(move |job| {
+        let now = std::time::Instant::now();
+        let mut cancel = already;
+        if more && now - looked > std::time::Duration::from_millis(100) {
+            looked = now;
+            (cancel, more) = restart::peek(|text| restart::cancels(text, &id));
+            cancel |= already;
+        }
+        if let Some(t) = token.as_ref().filter(|_| now - told > std::time::Duration::from_secs(1)) {
+            let text = job.text();
+            if text != last {
+                n += 1;
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": t, "progress": n, "message": text}}));
+                let _ = out.flush();
+                (told, last) = (now, text);
+            }
+        }
+        // only what can be stopped counts as cancelled: a build goes on, and its call is answered
+        if cancel && job.can_cancel() {
+            stopped.set(true);
+        }
+        cancel
+    })
+}
+
+/// `rcad run`: say on stderr what a call that takes long is at.
+fn say_progress() -> crate::worker::OnWait {
+    let mut told = std::time::Instant::now();
+    let mut last = String::new();
+    Box::new(move |job| {
+        let text = job.text();
+        if told.elapsed().as_secs() >= 5 && job.started.elapsed().as_secs() >= 5 && text != last {
+            eprintln!("{text} ({} s)", job.started.elapsed().as_secs());
+            (told, last) = (std::time::Instant::now(), text);
+        }
+        false
+    })
+}
 
 pub fn mcp_main() {
     // `--bridge ADDR --token T`: the rCAD chat panel started this server through Claude Code,
@@ -2619,7 +2668,15 @@ pub fn mcp_main() {
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
                 let session = s.as_mut().unwrap();
-                let mut r = match session.call(name, &args) {
+                let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
+                session.kernel.on_wait = Some(watch_call(id.clone().unwrap_or(Value::Null), msg["params"]["_meta"].get("progressToken").cloned(), restart::unread(&input), stopped.clone()));
+                let called = session.call(name, &args);
+                session.kernel.on_wait = None;
+                if stopped.get() {
+                    // (a cancelled request gets no answer)
+                    continue;
+                }
+                let mut r = match called {
                     Ok((mut v, img)) => {
                         if name == "describe" && v.is_object() {
                             v["rcad_version"] = json!(label);
@@ -2731,6 +2788,7 @@ pub fn run_script(path: &str, stop_on_error: bool, defer: bool, no_parts: bool) 
         }
     };
     let mut s = Session::new();
+    s.kernel.on_wait = Some(say_progress());
     s.base_dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
     s.defer = defer;
     s.brief = no_parts;

@@ -313,12 +313,24 @@ impl Session {
                 for l in assembly::leaves(&self.ws.assemblies, x) {
                     let p = x.pose.compose(&l.pose);
                     let (m, t) = (p.m(), p.t);
-                    items.push((l.studio, l.body, [m.x_axis.x, m.y_axis.x, m.z_axis.x, t[0], m.x_axis.y, m.y_axis.y, m.z_axis.y, t[1], m.x_axis.z, m.y_axis.z, m.z_axis.z, t[2]]));
+                    items.push((l.studio, l.body, [m.x_axis.x, m.y_axis.x, m.z_axis.x, t[0], m.x_axis.y, m.y_axis.y, m.z_axis.y, t[1], m.x_axis.z, m.y_axis.z, m.z_axis.z, t[2]], x.id));
                     ids.push(x.id);
                 }
             }
-            let pairs = self.kernel.interference_blocking(items)?;
-            v["interference"] = json!(pairs.into_iter().filter(|(i, j, _)| ids[*i] != ids[*j]).map(|(i, j, vol)| json!({"a": ids[i], "b": ids[j], "volume_mm3": round(vol)})).collect::<Vec<_>>());
+            let found = self.kernel.interference_blocking(items)?;
+            v["interference"] = json!(found.pairs.iter().map(|&(i, j, vol)| json!({"a": ids[i], "b": ids[j], "volume_mm3": round(vol)})).collect::<Vec<_>>());
+            v["interference_pairs_checked"] = json!(found.checked);
+            // never let what couldn't be told pass for clear
+            if !found.unchecked.is_empty() {
+                let mut list: Vec<Value> = vec![];
+                for (i, j, why) in &found.unchecked {
+                    let e = if i == j { json!({"instance": ids[*i], "why": why}) } else { json!({"a": ids[*i], "b": ids[*j], "why": why}) };
+                    if !list.contains(&e) {
+                        list.push(e);
+                    }
+                }
+                v["interference_unchecked"] = json!(list);
+            }
         }
         Ok(v)
     }

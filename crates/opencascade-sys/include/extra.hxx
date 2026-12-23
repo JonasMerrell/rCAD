@@ -4,6 +4,9 @@
 // the last failure is available from ex_last_error().
 #pragma once
 #include "rust/cxx.h"
+#ifdef RCAD_ERROR_HANDLER
+#include "error_handler.hxx"
+#endif
 #include <memory>
 #include <string>
 
@@ -33,11 +36,19 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepLib.hxx>
 #include <BRepGProp.hxx>
 #include <GProp_GProps.hxx>
+#include <BRepGProp_Domain.hxx>
+#include <BRepGProp_Face.hxx>
+#include <BRepGProp_Vinert.hxx>
+#include <BOPTools_AlgoTools3D.hxx>
+#include <IntTools_Context.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepOffsetAPI_MakePipeShell.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
@@ -81,7 +92,10 @@
 #include <TopoDS_Shell.hxx>
 #include <TopoDS_Solid.hxx>
 #include <gp_Pln.hxx>
+#include <algorithm>
+#include <cstdlib>
 #include <map>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <gp_Ax2.hxx>
@@ -89,6 +103,86 @@
 #include <gp_Elips.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Trsf.hxx>
+
+// ---- where the time goes (CAD_TIME=1; otherwise a scope costs one check of a bool)
+//
+// Scopes nest and each is charged only the time not spent in a scope inside it, so the parts add up to
+// the whole. Only the thread that runs the kernel's requests is measured: work a scope hands to other
+// threads counts as that scope's own wall time.
+struct ExProf {
+  using Clock = std::chrono::steady_clock;
+  struct Sum { double secs = 0; long n = 0; };
+  bool on;
+  std::thread::id owner;
+  std::map<std::string, Sum> sums;
+  std::vector<std::string> stack;
+  Clock::time_point last;
+  ExProf() : on(std::getenv("CAD_TIME") != nullptr), owner(std::this_thread::get_id()), last(Clock::now()) {}
+  bool mine() const { return on && std::this_thread::get_id() == owner; }
+  // charge the time since the last push or pop to the innermost scope
+  void lap() {
+    Clock::time_point t = Clock::now();
+    if (!stack.empty())
+      sums[stack.back()].secs += std::chrono::duration<double>(t - last).count();
+    last = t;
+  }
+  void push(const char *what) { lap(); stack.push_back(what); sums[what].n++; }
+  void pop() { lap(); if (!stack.empty()) stack.pop_back(); }
+};
+inline ExProf &ex_prof() { static ExProf p; return p; }
+struct ExScope {
+  bool live;
+  explicit ExScope(const char *what) : live(ex_prof().mine()) { if (live) ex_prof().push(what); }
+  ~ExScope() { if (live) ex_prof().pop(); }
+  ExScope(const ExScope &) = delete;
+};
+inline void ex_prof_push(rust::Str what) { if (ex_prof().mine()) ex_prof().push(std::string(what).c_str()); }
+inline void ex_prof_pop() { if (ex_prof().mine()) ex_prof().pop(); }
+/// What was measured since the last call: "name seconds count" per line, longest first.
+inline rust::String ex_prof_take() {
+  std::string out;
+  if (ex_prof().mine()) {
+    ex_prof().lap();
+    typedef std::pair<std::string, ExProf::Sum> Entry;
+    std::vector<Entry> v(ex_prof().sums.begin(), ex_prof().sums.end());
+    std::sort(v.begin(), v.end(), [](const Entry &a, const Entry &b) { return a.second.secs > b.second.secs; });
+    for (const Entry &e : v)
+      out += e.first + " " + std::to_string(e.second.secs) + " " + std::to_string(e.second.n) + "\n";
+    ex_prof().sums.clear();
+  }
+  return rust::String(out);
+}
+
+// ---- the long job running (an interference check or an export): how far it is, and stopping it
+//
+// The worker starts one before such a request; another of its threads reads how far it is and passes on a
+// request to stop, which the job sees between its steps and inside OpenCascade's booleans.
+struct ExJob {
+  std::atomic<bool> on{false}, stop{false};
+  std::atomic<int> done{0}, total{0};
+};
+inline ExJob &ex_job() { static ExJob j; return j; }
+inline void ex_job_start(bool stopped) { ex_job().done = 0; ex_job().total = 0; ex_job().stop = stopped; ex_job().on = true; }
+inline void ex_job_end() { ex_job().on = false; ex_job().stop = false; }
+inline void ex_job_cancel() { ex_job().stop = true; }
+inline void ex_job_at(int done, int total) { ex_job().done = done; ex_job().total = total; }
+inline int ex_job_done() { return ex_job().done; }
+inline int ex_job_total() { return ex_job().total; }
+inline bool ex_job_cancelled() { return ex_job().stop; }
+class ExJobBreak : public Message_ProgressIndicator {
+public:
+  Standard_Boolean UserBreak() override { return ex_job_cancelled(); }
+  void Show(const Message_ProgressScope &, const Standard_Boolean) override {}
+};
+/// Build a boolean; during a job it stops when the job is cancelled.
+template <class T> inline void ex_build(T &op) {
+  if (ex_job().on) {
+    Handle(ExJobBreak) b = new ExJobBreak();
+    op.Build(Message_ProgressIndicator::Start(b));
+  } else {
+    op.Build();
+  }
+}
 
 inline std::string &ex_err_slot() {
   static thread_local std::string s;
@@ -115,23 +209,148 @@ inline std::unique_ptr<TopoDS_Shape> ex_null(const char *why) {
   catch (...) { return ex_null(what " failed"); }
 
 inline std::unique_ptr<TopoDS_Shape> ex_fixed(const TopoDS_Shape &s) {
+  ExScope prof("shapefix");
   Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(s);
   fix->Perform();
   return ex_wrap(fix->Shape());
 }
 
 /// Merge coplanar faces and collinear edges left over by modelling operations.
+/// Whether two faces lie on the same plane, cylinder, cone, sphere or torus.
+inline bool ex_same_surface(const TopoDS_Shape &a, const TopoDS_Shape &b) {
+  BRepAdaptor_Surface p(TopoDS::Face(a), Standard_False), q(TopoDS::Face(b), Standard_False);
+  const double lin = 1e-6, ang = 1e-7;
+  if (p.GetType() != q.GetType())
+    return false;
+  switch (p.GetType()) {
+  case GeomAbs_Plane:
+    return p.Plane().Axis().IsParallel(q.Plane().Axis(), ang) && p.Plane().Distance(q.Plane().Location()) < lin;
+  case GeomAbs_Cylinder:
+    return std::abs(p.Cylinder().Radius() - q.Cylinder().Radius()) < lin &&
+           p.Cylinder().Axis().IsCoaxial(q.Cylinder().Axis(), ang, lin);
+  case GeomAbs_Cone:
+    return std::abs(p.Cone().SemiAngle() - q.Cone().SemiAngle()) < ang && p.Cone().Apex().Distance(q.Cone().Apex()) < lin &&
+           p.Cone().Axis().Direction().IsEqual(q.Cone().Axis().Direction(), ang);
+  case GeomAbs_Sphere:
+    return std::abs(p.Sphere().Radius() - q.Sphere().Radius()) < lin &&
+           p.Sphere().Location().Distance(q.Sphere().Location()) < lin;
+  case GeomAbs_Torus:
+    return std::abs(p.Torus().MajorRadius() - q.Torus().MajorRadius()) < lin &&
+           std::abs(p.Torus().MinorRadius() - q.Torus().MinorRadius()) < lin &&
+           p.Torus().Location().Distance(q.Torus().Location()) < lin &&
+           p.Torus().Axis().Direction().IsParallel(q.Torus().Axis().Direction(), ang);
+  default:
+    return false;
+  }
+}
+
+/// Whether merging left faces apart that belong together: two on the same surface, side by side.
+inline bool ex_left_apart(const TopoDS_Shape &s) {
+  TopTools_IndexedDataMapOfShapeListOfShape map;
+  TopExp::MapShapesAndUniqueAncestors(s, TopAbs_EDGE, TopAbs_FACE, map);
+  for (int i = 1; i <= map.Extent(); i++) {
+    const TopTools_ListOfShape &f = map.FindFromIndex(i);
+    if (f.Extent() == 2 && ex_same_surface(f.First(), f.Last()))
+      return true;
+  }
+  return false;
+}
+
+/// Whether an ellipse (or parabola, hyperbola) between two faces is left in two pieces: merging edges joins
+/// lines, circles and splines but not these.
+inline bool ex_conic_split(const TopoDS_Shape &s) {
+  TopTools_IndexedDataMapOfShapeListOfShape edges, faces;
+  TopExp::MapShapesAndUniqueAncestors(s, TopAbs_VERTEX, TopAbs_EDGE, edges);
+  TopExp::MapShapesAndUniqueAncestors(s, TopAbs_EDGE, TopAbs_FACE, faces);
+  for (int i = 1; i <= edges.Extent(); i++) {
+    const TopTools_ListOfShape &e = edges.FindFromIndex(i);
+    if (e.Extent() != 2 || BRep_Tool::Degenerated(TopoDS::Edge(e.First())) || BRep_Tool::Degenerated(TopoDS::Edge(e.Last())))
+      continue;
+    GeomAbs_CurveType t = BRepAdaptor_Curve(TopoDS::Edge(e.First())).GetType();
+    if ((t != GeomAbs_Ellipse && t != GeomAbs_Parabola && t != GeomAbs_Hyperbola) ||
+        BRepAdaptor_Curve(TopoDS::Edge(e.Last())).GetType() != t)
+      continue;
+    int same = 0;
+    for (const TopoDS_Shape &a : faces.FindFromKey(e.First()))
+      for (const TopoDS_Shape &b : faces.FindFromKey(e.Last()))
+        same += a.IsSame(b);
+    if (same >= 2)
+      return true;
+  }
+  return false;
+}
+
+/// The same shape with each shell's faces listed in another order (the same one every time for a `seed`).
+inline TopoDS_Shape ex_shuffled(const TopoDS_Shape &s, uint32_t seed) {
+  if (s.ShapeType() > TopAbs_SHELL)
+    return s;
+  std::vector<TopoDS_Shape> parts;
+  for (TopoDS_Iterator it(s, Standard_False, Standard_False); it.More(); it.Next())
+    parts.push_back(s.ShapeType() == TopAbs_SHELL ? it.Value() : ex_shuffled(it.Value(), seed));
+  if (s.ShapeType() == TopAbs_SHELL) {
+    uint32_t r = seed * 2654435769u + 1;
+    for (size_t i = parts.size(); i > 1; i--) {
+      r = r * 1664525u + 1013904223u;
+      std::swap(parts[i - 1], parts[(r >> 8) % i]);
+    }
+  }
+  TopoDS_Shape out = s.EmptyCopied();
+  BRep_Builder b;
+  for (const TopoDS_Shape &p : parts)
+    b.Add(out, p);
+  out.Closed(s.Closed());
+  return out;
+}
+
+/// Whether `ex_unify_raw` tries other orders when it leaves faces apart (see there), on this thread.
+inline bool &ex_merge_harder_flag() {
+  static thread_local bool on = false;
+  return on;
+}
+inline void ex_merge_harder(bool on) { ex_merge_harder_flag() = on; }
+
 inline TopoDS_Shape ex_unify_raw(const TopoDS_Shape &s) {
+  ExScope prof("unify");
   try {
     // faceted shapes (imported meshes) are already merged, and unifying thousands of faces is slow
     TopTools_IndexedMapOfShape fm;
     TopExp::MapShapes(s, TopAbs_FACE, fm);
     if (fm.Extent() >= 1500)
       return s;
-    ShapeUpgrade_UnifySameDomain u(s, Standard_True, Standard_True, Standard_False);
-    u.Build();
-    TopoDS_Shape r = u.Shape();
-    return r.IsNull() ? s : r;
+    auto run = [](const TopoDS_Shape &x) {
+      ShapeUpgrade_UnifySameDomain u(x, Standard_True, Standard_True, Standard_False);
+      u.Build();
+      return u.Shape();
+    };
+    TopoDS_Shape r = run(s);
+    if (r.IsNull())
+      return s;
+    // which faces it manages to merge depends on the order they come in (the same wall can stay in patches in
+    // one and not in another): when some are left, try a few others and keep the one with the fewest faces
+    // (only when asked: a part that has been built without this keeps the faces it has)
+    if (ex_merge_harder_flag() && ex_left_apart(r)) {
+      TopTools_IndexedMapOfShape rm;
+      TopExp::MapShapes(r, TopAbs_FACE, rm);
+      int best = rm.Extent();
+      for (uint32_t seed = 1; seed <= 4; seed++) {
+        TopoDS_Shape t;
+        try {
+          t = run(ex_shuffled(s, seed));
+        } catch (Standard_Failure const &) {
+        }
+        if (t.IsNull())
+          continue;
+        TopTools_IndexedMapOfShape tm;
+        TopExp::MapShapes(t, TopAbs_FACE, tm);
+        if (tm.Extent() < best && BRepCheck_Analyzer(t).IsValid()) {
+          r = t;
+          best = tm.Extent();
+          if (!ex_left_apart(r))
+            break;
+        }
+      }
+    }
+    return r;
   } catch (...) {
     return s;
   }
@@ -446,6 +665,7 @@ public:
 };
 
 inline bool ex_mesh(const TopoDS_Shape &s, double linear, double angular) {
+  ExScope prof("mesh");
   try {
     // drop triangulations made earlier with other limits, or they would be kept;
     // faceted shapes (imported meshes) keep theirs, which are exact
@@ -505,8 +725,57 @@ inline void ex_clean_mesh(const TopoDS_Shape &s) {
   }
 }
 
+/// Triangulate those of `faces` that have no triangles, several at once, with the settings one of them
+/// alone would get.
+inline void ex_mesh_faces(const TopTools_ListOfShape &faces, double linear) {
+  try {
+    BRep_Builder bb;
+    TopoDS_Compound todo;
+    bb.MakeCompound(todo);
+    int n = 0;
+    for (auto it = faces.begin(); it != faces.end(); ++it) {
+      TopLoc_Location loc;
+      if (BRep_Tool::Triangulation(TopoDS::Face(*it), loc).IsNull()) {
+        bb.Add(todo, *it);
+        n++;
+      }
+    }
+    if (n > 1)
+      BRepMesh_IncrementalMesh m(todo, linear, Standard_False, 0.5, Standard_True);
+  } catch (...) {
+  }
+}
+
+inline std::vector<std::pair<TopoDS_Face, Handle(Poly_Triangulation)>> &ex_kept_tris() {
+  static thread_local std::vector<std::pair<TopoDS_Face, Handle(Poly_Triangulation)>> v;
+  return v;
+}
+/// Set the shape's triangles aside, for ex_tris_restore after meshing it otherwise.
+inline void ex_tris_keep(const TopoDS_Shape &s) {
+  auto &kept = ex_kept_tris();
+  kept.clear();
+  TopTools_IndexedMapOfShape faces;
+  TopExp::MapShapes(s, TopAbs_FACE, faces);
+  for (int i = 1; i <= faces.Extent(); i++) {
+    TopLoc_Location loc;
+    const TopoDS_Face &f = TopoDS::Face(faces(i));
+    Handle(Poly_Triangulation) t = BRep_Tool::Triangulation(f, loc);
+    if (!t.IsNull())
+      kept.push_back(std::make_pair(f, t));
+  }
+}
+/// Drop the shape's triangles and put back those set aside.
+inline void ex_tris_restore(const TopoDS_Shape &s) {
+  ex_clean_mesh(s);
+  BRep_Builder bb;
+  for (auto &k : ex_kept_tris())
+    bb.UpdateFace(k.first, k.second);
+  ex_kept_tris().clear();
+}
+
 // Remesh from scratch with more careful settings, for when the normal mesh has gaps.
 inline bool ex_mesh_careful(const TopoDS_Shape &s, double linear, double angular, int level) {
+  ExScope prof("mesh");
   try {
     BRepTools::Clean(s);
     IMeshTools_Parameters p;
@@ -532,7 +801,106 @@ inline bool ex_mesh_careful(const TopoDS_Shape &s, double linear, double angular
   }
 }
 
-inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b, int op, double fuzzy) {
+/// Whether BRepCheck finds the shape valid. The same check as the plain one, its faces and edges spread
+/// over the threads when there are enough of them to be worth it.
+inline bool ex_valid(const TopoDS_Shape &s) {
+  int n = 0;
+  for (TopExp_Explorer ex(s, TopAbs_FACE); ex.More() && n < 16; ex.Next())
+    n++;
+  return BRepCheck_Analyzer(s, Standard_True, n >= 16).IsValid();
+}
+
+/// Run work(i) for i in 0..n on up to 16 threads. `work` must not throw.
+template <class F> inline void ex_parallel(size_t n, size_t min_per_thread, const F &work) {
+  size_t hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  size_t nt = std::min(hw, n / std::max<size_t>(1, min_per_thread));
+  if (nt <= 1) {
+    for (size_t i = 0; i < n; i++)
+      work(i, 0);
+    return;
+  }
+  std::atomic<size_t> next(0);
+  auto run = [&](size_t t) {
+    for (size_t i = next++; i < n; i = next++)
+      work(i, t);
+  };
+  std::vector<std::thread> th;
+  for (size_t t = 1; t < nt; t++)
+    th.emplace_back(run, t);
+  run(0);
+  for (auto &t : th)
+    t.join();
+}
+
+/// BRepGProp::VolumeProperties, each face integrated on its own thread. The faces are the same, about the
+/// same origin, and are added up in the same order, so the result is the same to the last bit.
+inline void ex_volume_props(const TopoDS_Shape &s, GProp_GProps &g, bool only_closed) {
+  std::vector<TopoDS_Shape> parts;
+  if (only_closed) {
+    for (TopExp_Explorer ex(s, TopAbs_SHELL); ex.More(); ex.Next())
+      if (BRep_Tool::IsClosed(ex.Current()))
+        parts.push_back(ex.Current());
+  } else {
+    parts.push_back(s);
+  }
+  struct Job {
+    TopoDS_Face f;
+    gp_Pnt o;
+  };
+  std::vector<Job> jobs;
+  bool plain = true;
+  for (auto &p : parts) {
+    gp_XYZ c(0, 0, 0);
+    int n = 0;
+    for (TopExp_Explorer ex(p, TopAbs_VERTEX); ex.More(); ex.Next(), n++)
+      c += BRep_Tool::Pnt(TopoDS::Vertex(ex.Current())).XYZ();
+    if (n == 0)
+      plain = false; // OpenCascade takes the origin from the triangles then
+    else
+      c /= n;
+    for (TopExp_Explorer ex(p, TopAbs_FACE); ex.More(); ex.Next()) {
+      const TopoDS_Face &f = TopoDS::Face(ex.Current());
+      if (f.Orientation() != TopAbs_FORWARD && f.Orientation() != TopAbs_REVERSED)
+        continue;
+      TopLoc_Location l;
+      if (BRep_Tool::Surface(f, l).IsNull())
+        plain = false; // a face of triangles only
+      jobs.push_back({f, gp_Pnt(c)});
+    }
+  }
+  std::atomic<bool> failed(false);
+  if (plain && jobs.size() >= 8) {
+    std::vector<BRepGProp_Vinert> res(jobs.size());
+    ex_parallel(jobs.size(), 4, [&](size_t i, size_t) {
+      try {
+        BRepGProp_Face bf;
+        BRepGProp_Domain bd;
+        res[i].SetLocation(jobs[i].o);
+        bf.Load(jobs[i].f);
+        if (jobs[i].f.NbChildren() == 0) {
+          res[i].Perform(bf);
+        } else {
+          bd.Init(jobs[i].f);
+          res[i].Perform(bf, bd);
+        }
+      } catch (...) {
+        failed = true;
+      }
+    });
+    if (!failed) {
+      gp_Pnt o(0, 0, 0);
+      o.Transform(s.Location().Transformation());
+      g = GProp_GProps(o);
+      for (auto &r : res)
+        g.Add(r);
+      return;
+    }
+  }
+  BRepGProp::VolumeProperties(s, g, only_closed);
+}
+
+inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b, int op, double fuzzy, bool obb = false) { // obb: oriented boxes too
+  ExScope prof("boolean");
   TopTools_ListOfShape args, tools;
   args.Append(a);
   tools.Append(b);
@@ -547,7 +915,9 @@ inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b,
   bop->SetTools(tools);
   bop->SetFuzzyValue(fuzzy);
   bop->SetRunParallel(true);
-  bop->Build();
+  if (obb)
+    bop->SetUseOBB(true);
+  ex_build(*bop);
   if (!bop->IsDone() || bop->HasErrors())
     return TopoDS_Shape();
   return bop->Shape();
@@ -565,11 +935,12 @@ inline int ex_face_count(const TopoDS_Shape &s) {
 // A result that is still invalid is returned without unifying: UnifySameDomain can
 // segfault on invalid shapes (FindCoordBounds on an edge without a pcurve).
 inline std::unique_ptr<TopoDS_Shape> ex_boolean(const TopoDS_Shape &a, const TopoDS_Shape &b, int op) {
+  ExScope prof("valid");
   EX_TRY
   TopoDS_Shape r = ex_boolean_raw(a, b, op, 1e-6);
   bool check = ex_face_count(a) + ex_face_count(b) < 1500;
   bool valid = true;
-  if (check && (r.IsNull() || !BRepCheck_Analyzer(r).IsValid())) {
+  if (check && (r.IsNull() || !ex_valid(r))) {
     valid = false;
     Bnd_Box bx;
     BRepBndLib::Add(a, bx);
@@ -577,7 +948,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_boolean(const TopoDS_Shape &a, const Top
     double diag = bx.IsVoid() ? 1.0 : std::sqrt(bx.SquareExtent());
     for (double f : {1e-5 * diag, 1e-4 * diag}) {
       TopoDS_Shape r2 = ex_boolean_raw(a, b, op, std::min(f, 0.05));
-      if (!r2.IsNull() && BRepCheck_Analyzer(r2).IsValid()) {
+      if (!r2.IsNull() && ex_valid(r2)) {
         r = r2;
         valid = true;
         break;
@@ -591,6 +962,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_boolean(const TopoDS_Shape &a, const Top
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_prism(const TopoDS_Shape &profile, double dx, double dy, double dz) {
+  ExScope prof("prism/revolve");
   EX_TRY
   BRepPrimAPI_MakePrism mk(profile, gp_Vec(dx, dy, dz));
   mk.Build();
@@ -602,6 +974,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_prism(const TopoDS_Shape &profile, doubl
 
 inline std::unique_ptr<TopoDS_Shape> ex_revol(const TopoDS_Shape &profile, double ox, double oy, double oz, double dx,
                                                double dy, double dz, double angle) {
+  ExScope prof("prism/revolve");
   EX_TRY
   BRepPrimAPI_MakeRevol mk(profile, gp_Ax1(gp_Pnt(ox, oy, oz), gp_Dir(dx, dy, dz)), angle);
   mk.Build();
@@ -613,6 +986,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_revol(const TopoDS_Shape &profile, doubl
 
 inline std::unique_ptr<TopoDS_Shape> ex_fillet(const TopoDS_Shape &s, const TopTools_ListOfShape &edges, double r1,
                                                 double r2) {
+  ExScope prof("fillet/chamfer");
   EX_TRY
   BRepFilletAPI_MakeFillet mk(s);
   for (auto it = edges.begin(); it != edges.end(); ++it)
@@ -676,6 +1050,7 @@ inline rust::Vec<double> ex_tightest_curve(const TopoDS_Shape &body, const TopoD
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_chamfer(const TopoDS_Shape &s, const TopTools_ListOfShape &edges, double d) {
+  ExScope prof("fillet/chamfer");
   EX_TRY
   BRepFilletAPI_MakeChamfer mk(s);
   for (auto it = edges.begin(); it != edges.end(); ++it)
@@ -760,6 +1135,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_draft(const TopoDS_Shape &s, const TopTo
 // keeps the profile turning with the path also along straight pieces. Sharp corners of the
 // path get mitred (right-corner) transitions instead of the profile being dragged round them.
 inline std::unique_ptr<TopoDS_Shape> ex_sweep(const TopoDS_Shape &profile_wire, const TopoDS_Shape &spine, bool frenet) {
+  ExScope prof("sweep");
   EX_TRY
   BRepOffsetAPI_MakePipeShell mk(TopoDS::Wire(spine));
   mk.SetMode(frenet);
@@ -774,6 +1150,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_sweep(const TopoDS_Shape &profile_wire, 
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_loft(const TopTools_ListOfShape &wires, bool solid, bool ruled) {
+  ExScope prof("loft");
   EX_TRY
   BRepOffsetAPI_ThruSections mk(solid, ruled);
   for (auto it = wires.begin(); it != wires.end(); ++it)
@@ -788,6 +1165,7 @@ inline std::unique_ptr<TopoDS_Shape> ex_loft(const TopTools_ListOfShape &wires, 
 
 /// Rigid transform from a row-major 3x4 matrix.
 inline std::unique_ptr<TopoDS_Shape> ex_transform(const TopoDS_Shape &s, rust::Slice<const double> m) {
+  ExScope prof("transform");
   EX_TRY
   gp_Trsf t;
   t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
@@ -913,8 +1291,9 @@ inline std::unique_ptr<TopoDS_Shape> ex_hlr(const TopoDS_Shape &s, double dx, do
 }
 
 inline bool ex_is_valid(const TopoDS_Shape &s) {
+  ExScope prof("valid");
   try {
-    return !s.IsNull() && BRepCheck_Analyzer(s).IsValid();
+    return !s.IsNull() && ex_valid(s);
   } catch (...) {
     return false;
   }
@@ -1056,13 +1435,23 @@ inline std::unique_ptr<TopoDS_Shape> ex_offset_faces(const TopoDS_Shape &s, cons
     return empty;                                                                                                      \
   }
 
+/// Volume of the closed shells of a shape.
+inline double ex_volume(const TopoDS_Shape &s) {
+  EX_QTRY
+  GProp_GProps g;
+  ex_volume_props(s, g, true);
+  return g.Mass();
+  EX_QCATCH("volume", 0.0)
+}
+
 /// Mass properties: kind 0 volume, 1 area, 2 length. [mass, cx, cy, cz, I (3×3 row-major, about the centre)].
 inline rust::Vec<double> ex_mass_props(const TopoDS_Shape &s, int kind) {
+  ExScope prof("mass props");
   rust::Vec<double> out;
   EX_QTRY
   GProp_GProps g;
   if (kind == 0)
-    BRepGProp::VolumeProperties(s, g);
+    ex_volume_props(s, g, false);
   else if (kind == 1)
     BRepGProp::SurfaceProperties(s, g);
   else
@@ -1172,17 +1561,80 @@ inline rust::Vec<int32_t> ex_edge_faces(const TopoDS_Shape &s) {
   EX_QCATCH("edge faces", rust::Vec<int32_t>())
 }
 
+/// Where `p` projects onto a free-form face, by Newton steps from the display triangle nearest to it: a
+/// hundred times quicker than searching the whole surface (ShapeAnalysis_Surface, Extrema). Only when that
+/// ends within `within` of `p`; false for the other surface types (which project by formula), faces without
+/// triangles, and when it doesn't converge: then the whole surface has to be searched.
+inline bool ex_uv_near(const TopoDS_Face &face, const gp_Pnt &p, double within, gp_Pnt2d &uv) {
+  if (within <= 0.0)
+    return false;
+  BRepAdaptor_Surface ad(face, Standard_False);
+  switch (ad.GetType()) {
+  case GeomAbs_BezierSurface:
+  case GeomAbs_BSplineSurface:
+  case GeomAbs_SurfaceOfExtrusion:
+  case GeomAbs_SurfaceOfRevolution:
+  case GeomAbs_OffsetSurface: break;
+  default: return false;
+  }
+  TopLoc_Location loc;
+  Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
+  if (tri.IsNull() || !tri->HasUVNodes() || tri->NbTriangles() < 1)
+    return false;
+  gp_Pnt q = p.Transformed(loc.Transformation().Inverted());
+  double best = RealLast();
+  gp_XY at;
+  for (int i = 1; i <= tri->NbTriangles(); i++) {
+    int a, b, c;
+    tri->Triangle(i).Get(a, b, c);
+    gp_XYZ m = (tri->Node(a).XYZ() + tri->Node(b).XYZ() + tri->Node(c).XYZ()) / 3.0;
+    double d = (m - q.XYZ()).SquareModulus();
+    if (d < best) {
+      best = d;
+      at = (tri->UVNode(a).XY() + tri->UVNode(b).XY() + tri->UVNode(c).XY()) / 3.0;
+    }
+  }
+  // (the adaptor has the face's location in it)
+  double u = at.X(), v = at.Y();
+  for (int i = 0; i < 20; i++) {
+    gp_Pnt s;
+    gp_Vec su, sv, suu, svv, suv;
+    ad.D2(u, v, s, su, sv, suu, svv, suv);
+    gp_Vec r(p, s);
+    // zero of the gradient of |S(u,v) - p|^2 / 2
+    double gu = r * su, gv = r * sv;
+    double a = su * su + r * suu, b = su * sv + r * suv, c = sv * sv + r * svv;
+    double det = a * c - b * b;
+    if (a <= 0.0 || det <= 1e-12 * a * c)
+      return false; // not going down to a nearest point
+    double du = -(gu * c - gv * b) / det, dv = -(gv * a - gu * b) / det;
+    u += du;
+    v += dv;
+    if (u < ad.FirstUParameter() - 1e-9 || u > ad.LastUParameter() + 1e-9 || v < ad.FirstVParameter() - 1e-9 || v > ad.LastVParameter() + 1e-9)
+      return false;
+    if (std::fabs(du) * su.Magnitude() + std::fabs(dv) * sv.Magnitude() < 1e-9) {
+      uv.SetCoord(u, v);
+      return ad.Value(u, v).Distance(p) <= within;
+    }
+  }
+  return false;
+}
+
 /// A face at the point nearest (x, y, z): [surface type (GeomAbs_SurfaceType), normal xyz (outward,
 /// following the face's orientation), nearest point xyz, plus for planes/cylinders/cones/spheres the
 /// axis or plane: location xyz, direction xyz, radius].
-inline rust::Vec<double> ex_face_at(const TopoDS_Shape &f, double x, double y, double z) {
+inline rust::Vec<double> ex_face_at_near(const TopoDS_Shape &f, double x, double y, double z, double near) {
   rust::Vec<double> out;
   EX_QTRY
   const TopoDS_Face &face = TopoDS::Face(f);
   BRepAdaptor_Surface ad(face);
   Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
-  ShapeAnalysis_Surface sas(surf);
-  gp_Pnt2d uv = sas.ValueOfUV(gp_Pnt(x, y, z), 1e-7);
+  gp_Pnt2d uv;
+  if (!ex_uv_near(face, gp_Pnt(x, y, z), near, uv)) {
+    ExScope prof("projection");
+    ShapeAnalysis_Surface sas(surf);
+    uv = sas.ValueOfUV(gp_Pnt(x, y, z), 1e-7);
+  }
   GeomLProp_SLProps props(surf, uv.X(), uv.Y(), 1, 1e-9);
   gp_Dir n(0, 0, 1);
   if (props.IsNormalDefined())
@@ -1212,6 +1664,12 @@ inline rust::Vec<double> ex_face_at(const TopoDS_Shape &f, double x, double y, d
   return out;
   EX_QCATCH("face query", rust::Vec<double>())
 }
+inline rust::Vec<double> ex_face_at(const TopoDS_Shape &f, double x, double y, double z) { return ex_face_at_near(f, x, y, z, 0.0); }
+
+/// For keeping things by shape: equal shapes (`ex_is_equal`) have equal keys.
+inline uint64_t ex_shape_key(const TopoDS_Shape &s) { return (uint64_t)(uintptr_t)s.TShape().get(); }
+/// The same shape at the same place, the same way round.
+inline bool ex_is_equal(const TopoDS_Shape &a, const TopoDS_Shape &b) { return a.IsEqual(b); }
 
 /// An edge: [curve type (GeomAbs_CurveType), length, start xyz, middle xyz, end xyz, plus for circles
 /// centre xyz, axis xyz, radius].
@@ -1278,7 +1736,9 @@ inline rust::Vec<double> ex_bbox(const TopoDS_Shape &s, bool optimal) {
 
 /// Boolean of several arguments with several tools: op 0 fuse, 1 cut, 2 common. `fuzzy` treats gaps
 /// smaller than it as touching; `unify` merges coplanar faces afterwards (remove splitter).
-inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &args, const TopTools_ListOfShape &tools, int op, double fuzzy, bool unify) {
+/// `keep`: leave the inputs exactly as they are (a boolean may otherwise widen their edges' tolerances).
+inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &args, const TopTools_ListOfShape &tools, int op, double fuzzy, bool unify, bool keep) {
+  ExScope prof("boolean");
   EX_TRY
   std::unique_ptr<BRepAlgoAPI_BooleanOperation> bop;
   if (op == 0)
@@ -1292,11 +1752,88 @@ inline std::unique_ptr<TopoDS_Shape> ex_boolean_n(const TopTools_ListOfShape &ar
   if (fuzzy > 0.0)
     bop->SetFuzzyValue(fuzzy);
   bop->SetRunParallel(true);
-  bop->Build();
+  bop->SetNonDestructive(keep);
+  ex_build(*bop);
   if (!bop->IsDone() || bop->HasErrors())
     return ex_null(op == 0 ? "fuse failed" : op == 1 ? "cut failed" : "common failed");
   return ex_wrap(unify ? ex_unify_raw(bop->Shape()) : bop->Shape());
   EX_CATCH("boolean")
+}
+
+/// Whether `r` holds the material that fusing (op 0) `args` and `tools`, or cutting (op 1) `tools` out of
+/// `args`, should leave: looked at just inside and just outside a point of every face of every input, where
+/// each input is asked for itself. Points on (or within a hair of) a surface tell nothing and are skipped.
+inline bool ex_boolean_agrees(const TopoDS_Shape &r, const TopTools_ListOfShape &args, const TopTools_ListOfShape &tools, int op) {
+  ExScope prof("check boolean");
+  try {
+    std::vector<TopoDS_Shape> in(args.begin(), args.end());
+    size_t na = in.size();
+    in.insert(in.end(), tools.begin(), tools.end());
+    std::vector<Bnd_Box> box(in.size());
+    std::vector<TopoDS_Face> faces;
+    for (size_t i = 0; i < in.size(); i++) {
+      BRepBndLib::Add(in[i], box[i], Standard_False);
+      for (TopExp_Explorer ex(in[i], TopAbs_FACE); ex.More(); ex.Next())
+        faces.push_back(TopoDS::Face(ex.Current()));
+    }
+    const double off = 1e-3, tol = 1e-5;
+    typedef std::unique_ptr<BRepClass3d_SolidClassifier> Cl;
+    std::vector<std::vector<Cl>> cls(16);
+    std::vector<Handle(IntTools_Context)> ctx(16);
+    for (size_t t = 0; t < 16; t++) {
+      cls[t].resize(in.size() + 1);
+      ctx[t] = new IntTools_Context();
+    }
+    std::atomic<bool> ok(true);
+    ex_parallel(faces.size(), 4, [&](size_t i, size_t t) {
+      if (!ok)
+        return;
+      try {
+        // the state of a point in input k (or the result, k = in.size())
+        auto state = [&](size_t k, const gp_Pnt &p) {
+          Cl &c = cls[t][k];
+          if (!c)
+            c.reset(new BRepClass3d_SolidClassifier(k < in.size() ? in[k] : r));
+          c->Perform(p, tol);
+          return c->State();
+        };
+        gp_Pnt p;
+        gp_Pnt2d uv;
+        if (BOPTools_AlgoTools3D::PointInFace(faces[i], p, uv, ctx[t]) != 0)
+          return;
+        gp_Dir n;
+        if (!BOPTools_AlgoTools3D::GetNormalToSurface(BRep_Tool::Surface(faces[i]), uv.X(), uv.Y(), n))
+          return;
+        for (double side : {-off, off}) {
+          gp_Pnt q = p.Translated(gp_Vec(n) * side);
+          bool in_args = false, in_tools = false;
+          for (size_t k = 0; k < in.size(); k++) {
+            if ((k < na ? in_args : in_tools) || box[k].IsOut(q))
+              continue;
+            TopAbs_State st = state(k, q);
+            if (st != TopAbs_IN && st != TopAbs_OUT) {
+              in_args = in_tools = false;
+              goto next;
+            }
+            if (st == TopAbs_IN)
+              (k < na ? in_args : in_tools) = true;
+          }
+          {
+            bool want = op == 0 ? in_args || in_tools : in_args && !in_tools;
+            TopAbs_State st = state(in.size(), q);
+            if ((st == TopAbs_IN && !want) || (st == TopAbs_OUT && want))
+              ok = false;
+          }
+        next:;
+        }
+      } catch (...) {
+        ok = false;
+      }
+    });
+    return ok;
+  } catch (...) {
+    return false;
+  }
 }
 
 /// Planar faces, each with its holes, from closed wires lying in one plane: a wire inside an odd
@@ -1631,6 +2168,7 @@ inline rust::Vec<double> ex_vertex_point(const TopoDS_Shape &v) {
 
 /// Minimum distance between two shapes: [distance, then for each solution the point on a and on b (6 values)].
 inline rust::Vec<double> ex_distance(const TopoDS_Shape &a, const TopoDS_Shape &b) {
+  ExScope prof("distance");
   rust::Vec<double> out;
   EX_QTRY
   BRepExtrema_DistShapeShape d(a, b);
@@ -1709,9 +2247,16 @@ inline rust::Vec<double> ex_discretize(const TopoDS_Shape &e, int mode, double v
 }
 
 /// (u, v) of the point on the face's surface nearest p.
-inline rust::Vec<double> ex_surface_uv(const TopoDS_Shape &f, double x, double y, double z) {
+inline rust::Vec<double> ex_surface_uv_near(const TopoDS_Shape &f, double x, double y, double z, double near) {
   rust::Vec<double> out;
   EX_QTRY
+  gp_Pnt2d uv;
+  if (ex_uv_near(TopoDS::Face(f), gp_Pnt(x, y, z), near, uv)) {
+    out.push_back(uv.X());
+    out.push_back(uv.Y());
+    return out;
+  }
+  ExScope prof("projection");
   Handle(Geom_Surface) surf = BRep_Tool::Surface(TopoDS::Face(f));
   GeomAPI_ProjectPointOnSurf pr(gp_Pnt(x, y, z), surf);
   if (pr.NbPoints() < 1) {
@@ -1725,9 +2270,11 @@ inline rust::Vec<double> ex_surface_uv(const TopoDS_Shape &f, double x, double y
   return out;
   EX_QCATCH("surface parameter", rust::Vec<double>())
 }
+inline rust::Vec<double> ex_surface_uv(const TopoDS_Shape &f, double x, double y, double z) { return ex_surface_uv_near(f, x, y, z, 0.0); }
 
 /// Whether (u, v) lies inside the face or on its boundary.
 inline bool ex_face_has_uv(const TopoDS_Shape &f, double u, double v, double tol) {
+  ExScope prof("point in face");
   try {
     BRepTopAdaptor_FClass2d cl(TopoDS::Face(f), tol);
     TopAbs_State st = cl.Perform(gp_Pnt2d(u, v));
@@ -1974,6 +2521,7 @@ inline void ex_messages_to_stderr() {
 /// `names`, `colors` (r g b per node, 0–1; negative: none). Returns false with ex_last_error() on failure.
 inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Slice<const int32_t> parents,
                                    rust::Slice<const rust::String> names, rust::Slice<const double> colors, rust::Str path) {
+  ExScope prof("step");
   try {
     Handle(TDocStd_Document) doc = new TDocStd_Document("XmlXCAF");
     TDF_Label main = doc->Main();
@@ -2015,10 +2563,20 @@ inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Sli
     w.SetColorMode(Standard_True);
     w.SetNameMode(Standard_True);
     Interface_Static::SetCVal("write.step.unit", "MM");
-    if (!w.Transfer(doc, STEPControl_AsIs)) {
-      ex_err_slot() = "STEP: transfer failed";
-      return false;
+    {
+      ExScope t("step transfer");
+      Handle(ExJobBreak) stop = new ExJobBreak();
+      bool ok = w.Transfer(doc, STEPControl_AsIs, nullptr, Message_ProgressIndicator::Start(stop));
+      if (ex_job_cancelled()) {
+        ex_err_slot() = "cancelled";
+        return false;
+      }
+      if (!ok) {
+        ex_err_slot() = "STEP: transfer failed";
+        return false;
+      }
     }
+    ExScope t("step write");
     if (w.Write(std::string(path).c_str()) != IFSelect_RetDone) {
       ex_err_slot() = "STEP: could not write the file";
       return false;
@@ -2031,6 +2589,262 @@ inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Sli
     ex_err_slot() = "STEP export failed";
     return false;
   }
+}
+
+/// Whether placed parts share material, for the interference check. `shapes`: each part where it was
+/// modelled; `pairs`: (a, b) indices; `poses`: b's place in a's coordinates (row-major 3x4) for each pair.
+/// Gives five numbers per pair: a state, the shared volume and a point. The states: 0 no shared material
+/// (apart, or only touching), 1 shared, 2 could not be worked out (the point is where they were found to
+/// overlap, when one was), 3 not looked at (the job was cancelled).
+///
+/// Every pair is decided by what its surfaces do. No two faces with boxes that meet: the surfaces can't
+/// cross, so one part is inside the other or they are apart, which one point of each solid tells. Otherwise
+/// the boolean is worked out, as for a feature. If it comes out empty the parts should only touch, and a
+/// point just under each face is looked at to make sure that a failed boolean isn't taken for that.
+struct ExPairPart {
+  std::vector<TopoDS_Face> faces;
+  std::vector<Bnd_Box> boxes;
+  std::vector<char> free_form;
+  Bnd_Box all;
+  bool solid = false;
+};
+inline ExPairPart ex_pair_part(const TopoDS_Shape &s) {
+  ExPairPart p;
+  TopTools_IndexedMapOfShape fm;
+  TopExp::MapShapes(s, TopAbs_FACE, fm);
+  for (int i = 1; i <= fm.Extent(); i++) {
+    Bnd_Box b;
+    // of the surfaces themselves (not of triangles, which cut corners)
+    BRepBndLib::Add(fm(i), b, Standard_False);
+    b.Enlarge(1e-6);
+    p.faces.push_back(TopoDS::Face(fm(i)));
+    p.boxes.push_back(b);
+    p.all.Add(b);
+    p.free_form.push_back(BRepAdaptor_Surface(TopoDS::Face(fm(i)), Standard_False).GetType() > GeomAbs_Torus);
+  }
+  p.solid = TopExp_Explorer(s, TopAbs_SOLID).More();
+  return p;
+}
+
+/// Where `a` and `b` share material, by looking just under the faces of each (`fa`, `fb`: those near the
+/// other part).
+inline bool ex_pair_probe(const TopoDS_Shape &a, const TopoDS_Shape &b, const std::vector<TopoDS_Face> &fa, const std::vector<TopoDS_Face> &fb, gp_Pnt &at) {
+  struct Tools {
+    Handle(IntTools_Context) ctx;
+    std::unique_ptr<BRepClass3d_SolidClassifier> a, b;
+  };
+  std::vector<Tools> tools(64);
+  size_t n = fa.size() + fb.size();
+  std::vector<char> hit(n, 0);
+  std::vector<gp_Pnt> where(n);
+  std::atomic<bool> bad(false);
+  ex_parallel(n, 1, [&](size_t i, size_t thread) {
+    if (ex_job_cancelled())
+      return;
+    try {
+      OCC_CATCH_SIGNALS
+      Tools &t = tools[thread];
+      if (!t.a) {
+        t.ctx = new IntTools_Context();
+        t.a.reset(new BRepClass3d_SolidClassifier(a));
+        t.b.reset(new BRepClass3d_SolidClassifier(b));
+      }
+      const TopoDS_Face &f = i < fa.size() ? fa[i] : fb[i - fa.size()];
+      gp_Pnt p;
+      gp_Pnt2d uv;
+      gp_Dir nrm;
+      if (BOPTools_AlgoTools3D::PointInFace(f, p, uv, t.ctx) != 0 || !BOPTools_AlgoTools3D::GetNormalToSurface(BRep_Tool::Surface(f), uv.X(), uv.Y(), nrm))
+        return;
+      for (double d : {-1e-3, 1e-3}) {
+        gp_Pnt q = p.Translated(gp_Vec(nrm) * d);
+        t.a->Perform(q, 1e-5);
+        if (t.a->State() != TopAbs_IN)
+          continue;
+        t.b->Perform(q, 1e-5);
+        if (t.b->State() == TopAbs_IN) {
+          hit[i] = 1;
+          where[i] = q;
+          return;
+        }
+      }
+    } catch (...) {
+      bad = true;
+    }
+  });
+  for (size_t i = 0; i < n; i++)
+    if (hit[i]) {
+      at = where[i];
+      return true;
+    }
+  if (bad)
+    throw Standard_Failure("a face could not be looked at");
+  return false;
+}
+
+inline void ex_pair_check(const TopoDS_Shape &a0, const ExPairPart &pa, const TopoDS_Shape &b0, const ExPairPart &pb, const double *m, double *out) {
+  out[0] = 0;
+  gp_Trsf t;
+  t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+  if (pa.all.IsOut(pb.all.Transformed(t)))
+    return;
+  // faces of each near a face of the other
+  std::vector<char> na(pa.faces.size(), 0), nb(pb.faces.size(), 0);
+  bool meet = false;
+  for (size_t j = 0; j < pb.faces.size(); j++) {
+    Bnd_Box bj = pb.boxes[j].Transformed(t);
+    if (pa.all.IsOut(bj))
+      continue;
+    for (size_t i = 0; i < pa.faces.size(); i++)
+      if (!pa.boxes[i].IsOut(bj)) {
+        meet = true;
+        na[i] = nb[j] = 1;
+      }
+  }
+  // both without their triangles: the oriented boxes the boolean sorts faces out by would be made round those,
+  // and they cut corners
+  TopoDS_Shape a = BRepBuilderAPI_Copy(a0, Standard_True, Standard_False).Shape();
+  TopoDS_Shape b = BRepBuilderAPI_Transform(b0, t, Standard_True, Standard_False).Shape();
+  if (!meet) {
+    // one point of each solid tells for all of it: its surface doesn't come near the other's
+    auto apart = [](const TopoDS_Shape &x, const TopoDS_Shape &y) {
+      BRepClass3d_SolidClassifier c(y);
+      for (TopExp_Explorer s(x, TopAbs_SOLID); s.More(); s.Next()) {
+        TopExp_Explorer v(s.Current(), TopAbs_VERTEX);
+        if (!v.More())
+          return false;
+        c.Perform(BRep_Tool::Pnt(TopoDS::Vertex(v.Current())), 1e-7);
+        if (c.State() != TopAbs_OUT)
+          return false;
+      }
+      return true;
+    };
+    if (apart(a, b) && apart(b, a))
+      return;
+  }
+  auto volume = [](const TopoDS_Shape &r) {
+    GProp_GProps g;
+    BRepGProp::VolumeProperties(r, g, Standard_True);
+    return g.Mass();
+  };
+  Bnd_Box bx = pa.all;
+  bx.Add(pb.all.Transformed(t));
+  double diag = std::sqrt(bx.SquareExtent());
+  bool valid = false;
+  double v = 0;
+  for (double f : {1e-6, std::min(1e-5 * diag, 0.05), std::min(1e-4 * diag, 0.05)}) {
+    TopoDS_Shape r = ex_boolean_raw(a, b, 2, f, true);
+    if (ex_job_cancelled()) {
+      out[0] = 3;
+      return;
+    }
+    if (r.IsNull())
+      continue;
+    bool ok = pa.faces.size() + pb.faces.size() >= 1500 || BRepCheck_Analyzer(r).IsValid();
+    double w = volume(r);
+    if (ok || v <= 1e-6)
+      v = w;
+    if (ok) {
+      valid = true;
+      break;
+    }
+  }
+  if (v > 1e-6) {
+    out[0] = 1;
+    out[1] = v;
+    return;
+  }
+  // nothing shared: make sure of it
+  std::vector<TopoDS_Face> fa, fb;
+  for (size_t i = 0; i < na.size(); i++)
+    if (na[i])
+      fa.push_back(pa.faces[i]);
+  for (size_t j = 0; j < nb.size(); j++)
+    if (nb[j])
+      fb.push_back(TopoDS::Face(BRepBuilderAPI_Transform(pb.faces[j], t, Standard_True).Shape()));
+  gp_Pnt at;
+  bool hit = ex_pair_probe(a, b, fa, fb, at);
+  if (ex_job_cancelled()) {
+    out[0] = 3;
+    return;
+  }
+  if (hit) {
+    out[0] = 2;
+    out[2] = at.X();
+    out[3] = at.Y();
+    out[4] = at.Z();
+  } else if (!valid) {
+    out[0] = 2;
+    out[1] = -1; // no point
+  }
+}
+
+inline rust::Vec<double> ex_interference(const TopTools_ListOfShape &shapes, rust::Slice<const int32_t> pairs, rust::Slice<const double> poses) {
+  size_t n = pairs.size() / 2;
+  std::vector<double> res(5 * n, 0.0);
+  std::vector<TopoDS_Shape> list(shapes.begin(), shapes.end());
+  std::vector<ExPairPart> parts(list.size());
+  std::atomic<bool> bad(false);
+  ex_parallel(list.size(), 1, [&](size_t i, size_t) {
+    try {
+      parts[i] = ex_pair_part(list[i]);
+    } catch (...) {
+      bad = true;
+    }
+  });
+  // How much work a pair is: the faces that come near each other, mostly the free-form ones among them. OCCT
+  // has one pool of threads, and a boolean that finds it taken runs on a single one: so the heavy pairs go one
+  // at a time with every core each, and the rest side by side after them.
+  std::vector<std::pair<long long, size_t>> order(n);
+  std::vector<size_t> heavy, light;
+  ex_parallel(n, 4, [&](size_t k, size_t) {
+    const ExPairPart &a = parts[pairs[2 * k]], &b = parts[pairs[2 * k + 1]];
+    const double *m = &poses[12 * k];
+    gp_Trsf t;
+    long long cost = 0;
+    try {
+      t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+      for (size_t j = 0; j < b.faces.size(); j++) {
+        Bnd_Box bj = b.boxes[j].Transformed(t);
+        if (a.all.IsOut(bj))
+          continue;
+        for (size_t i = 0; i < a.faces.size(); i++)
+          if (!a.boxes[i].IsOut(bj))
+            cost += a.free_form[i] || b.free_form[j] ? 1000 : 1;
+      }
+    } catch (...) {
+    }
+    order[k] = std::make_pair(-cost, k);
+  });
+  std::sort(order.begin(), order.end());
+  for (auto &o : order)
+    (-o.first >= 100000 ? heavy : light).push_back(o.second);
+  std::atomic<int> done(0);
+  ex_job_at(0, (int)n);
+  auto check = [&](size_t k) {
+    double *out = &res[5 * k];
+    if (ex_job_cancelled()) {
+      out[0] = 3;
+      return;
+    }
+    int a = pairs[2 * k], b = pairs[2 * k + 1];
+    try {
+      OCC_CATCH_SIGNALS
+      if (bad)
+        throw 0;
+      ex_pair_check(list[a], parts[a], list[b], parts[b], &poses[12 * k], out);
+    } catch (...) {
+      out[0] = 2;
+      out[1] = -1;
+    }
+    ex_job_at(++done, (int)n);
+  };
+  for (size_t k : heavy)
+    check(k);
+  ex_parallel(light.size(), 1, [&](size_t i, size_t) { check(light[i]); });
+  rust::Vec<double> r;
+  for (double v : res)
+    r.push_back(v);
+  return r;
 }
 
 /// Volume shared by each pair (a[i], b[i]), the pairs spread over `threads` threads (0: all cores). For

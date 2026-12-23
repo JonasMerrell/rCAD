@@ -3,6 +3,7 @@
 //! process and must not take the editor down with it.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use glam::{DMat3, DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape, Wire};
@@ -16,7 +17,9 @@ use crate::script;
 use crate::regions::{Region, Seg, find_regions};
 use crate::sketch::Frame;
 
+pub mod job;
 mod naming;
+pub mod prof;
 
 // ------------------------------------------------------------------ results
 
@@ -287,6 +290,10 @@ pub struct Model<'a> {
     updates: std::cell::RefCell<Vec<crate::doc::RefUpdate>>,
     /// Names and colours of imported parts, from their files.
     file_props: HashMap<BodyId, FileProps>,
+    /// A part was made with several tools at once (`boolean_at_once`), which lists its faces in another order
+    /// than one tool at a time: from there on faces are merged whatever their order. Without one, everything
+    /// is built just as it always was.
+    at_once: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -338,6 +345,7 @@ impl<'a> Model<'a> {
             current: Default::default(),
             updates: Default::default(),
             file_props: HashMap::new(),
+            at_once: false,
         }
     }
 
@@ -352,8 +360,8 @@ impl<'a> Model<'a> {
             flats: self.flats.clone(),
             sheet: self.sheet.clone(),
             named: self.named.iter().map(|n| n.dup()).collect(),
-            updates: self.updates.borrow().clone(),
             file_props: self.file_props.clone(),
+            at_once: self.at_once,
         }
     }
 
@@ -367,8 +375,8 @@ impl<'a> Model<'a> {
         m.flats = s.flats.clone();
         m.sheet = s.sheet.clone();
         m.named = s.named.iter().map(|n| n.dup()).collect();
-        *m.updates.borrow_mut() = s.updates.clone();
         m.file_props = s.file_props.clone();
+        m.at_once = s.at_once;
         m
     }
 
@@ -1485,15 +1493,24 @@ impl<'a> Model<'a> {
                 if tool_idx.is_empty() {
                     return Err("select tool bodies".into());
                 }
-                let mut shape = dup(&self.bodies[t].shape);
-                for &i in &tool_idx {
-                    let tool = &self.bodies[i].shape;
-                    shape = match kind {
-                        BooleanKind::Union => fuse_checked(&shape, tool)?,
-                        BooleanKind::Subtract => occ::cut(&shape, tool)?,
-                        BooleanKind::Intersect => occ::common(&shape, tool)?,
-                    };
-                }
+                let all: Vec<&Shape> = tool_idx.iter().map(|&i| &self.bodies[i].shape).collect();
+                let shape = match boolean_at_once(&self.bodies[t].shape, &all, *kind) {
+                    Some(s) => {
+                        self.at_once = true;
+                        s
+                    }
+                    None => {
+                        let mut shape = dup(&self.bodies[t].shape);
+                        for tool in all {
+                            shape = match kind {
+                                BooleanKind::Union => fuse_checked(&shape, tool)?,
+                                BooleanKind::Subtract => occ::cut(&shape, tool)?,
+                                BooleanKind::Intersect => occ::common(&shape, tool)?,
+                            };
+                        }
+                        shape
+                    }
+                };
                 // a subtraction or intersection that leaves nothing of the part is an error, not an empty part
                 if *kind != BooleanKind::Union && solids_of(&shape).is_empty() && !solids_of(&self.bodies[t].shape).is_empty() {
                     return Err(match kind {
@@ -2046,8 +2063,8 @@ struct Saved {
     flats: Vec<FlatPattern>,
     sheet: HashMap<BodyId, SheetInfo>,
     named: Vec<naming::Named>,
-    updates: Vec<crate::doc::RefUpdate>,
     file_props: HashMap<BodyId, FileProps>,
+    at_once: bool,
 }
 
 /// One document's last rebuild, feature by feature, so the next rebuild of it carries on after the features
@@ -2057,7 +2074,20 @@ struct Saved {
 /// `steps[i]` is the hash of everything feature i's result depends on (the document's settings and features
 /// 0..=i, chained) with the model's state after it and what the rebuild reported up to there.
 struct Resume {
-    steps: Vec<(u64, Saved, Vec<FeatureStatus>, HashMap<FeatId, Frame>)>,
+    steps: Vec<Step>,
+}
+
+/// (hash, the model's state, what was reported). The state is None where it was let go to save
+/// memory (`keep_steps`). Shared, not copied, between builds that start the same: every state holds all that
+/// came before it, so copying them took longer the more features there were.
+type Step = (u64, Option<Rc<Saved>>, Rc<SoFar>);
+
+/// What a rebuild reported up to a step.
+#[derive(Clone, Default)]
+struct SoFar {
+    features: Vec<FeatureStatus>,
+    frames: HashMap<FeatId, Frame>,
+    updates: Vec<crate::doc::RefUpdate>,
 }
 
 thread_local! {
@@ -2067,7 +2097,13 @@ thread_local! {
     /// The meshes of those documents' last rebuilds, most recent last (see `take_meshes`).
     static MESHES: std::cell::RefCell<Vec<Meshes>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+/// Documents kept with the state after every feature, so an edit anywhere in one carries on from there.
 const RESUME_DOCS: usize = 4;
+/// Documents kept with their finished parts (only their last state beyond `RESUME_DOCS`): an assembly's Part
+/// Studios, for exports, interference checks and queries.
+const BUILT_DOCS: usize = 64;
+/// Most mesh data (vertices) kept for documents beyond the last `RESUME_DOCS`.
+const KEPT_VERTICES: usize = 5_000_000;
 
 /// `RCAD_NO_RESUME=1` rebuilds every feature every time (to compare).
 fn resume_enabled() -> bool {
@@ -2077,6 +2113,20 @@ fn resume_enabled() -> bool {
 /// The Part Studios `doc`'s derived features bring parts in from.
 fn derived_from(doc: &Document) -> Vec<usize> {
     doc.features.iter().filter_map(|f| if let Op::Derived { studio, .. } = &f.op { Some(*studio) } else { None }).collect()
+}
+
+/// `doc` with the frames and references its build `out` found stored back in it, as the editor and the
+/// agent interface do after every rebuild: the same geometry, so what was built is kept under this
+/// document's hashes too (the next step, export or check is asked for with it).
+fn stored_back(doc: &Document, out: &RebuildResult) -> Document {
+    let mut d = doc.clone();
+    for f in &mut d.features {
+        if let (Op::Sketch { frame, .. }, Some(fr)) = (&mut f.op, out.frames.get(&f.id)) {
+            *frame = *fr;
+        }
+    }
+    d.apply_ref_updates(&out.refs);
+    d
 }
 
 /// The chained hashes of `doc`'s features (see `Resume`): what each one's result depends on.
@@ -2113,7 +2163,11 @@ fn feature_hashes(doc: &Document, skip: &[FeatId]) -> Vec<u64> {
             }
         }
     }
-    doc.features
+    // sketch frames to 1e-9, as the build cache's keys have them: one written back from a build can come out
+    // of the next a bit off in its last digit
+    let keyed = crate::build_cache::keyed(doc);
+    keyed
+        .features
         .iter()
         .map(|f| {
             h.write(serde_json::to_string(f).unwrap_or_default().as_bytes());
@@ -2158,50 +2212,95 @@ fn take_meshes(hashes: &[u64]) -> Meshes {
 fn keep_meshes(m: Meshes) {
     MESHES.with_borrow_mut(|all| {
         all.push(m);
+        // the newest first, until the older ones hold too much
+        let mut vertices = 0;
+        let mut n = 0;
+        for m in all.iter().rev() {
+            vertices += m.kept.iter().map(|k| k.mesh.positions.len() / 3).sum::<usize>();
+            if n >= BUILT_DOCS || (n >= RESUME_DOCS && vertices > KEPT_VERTICES) {
+                break;
+            }
+            n += 1;
+        }
+        let drop = all.len() - n;
+        all.drain(..drop);
+    });
+}
+
+/// The longest part of an earlier build's steps (up to feature `end`) that is also the start of the build
+/// with these hashes. An earlier build that goes on differently stays as it is: Part Studios often start
+/// with the same features (a plane, a sketch), and each would otherwise lose what it had to the other.
+fn take_steps(hashes: &[u64], end: usize) -> Vec<Step> {
+    RESUME.with_borrow_mut(|all| {
+        // how many steps can be carried on from: up to the last one that still has its state
+        let same = |r: &Resume| {
+            let n = r.steps.iter().zip(hashes).take(end).take_while(|(s, h)| s.0 == **h).count();
+            r.steps[..n].iter().rposition(|s| s.1.is_some()).map_or(0, |i| i + 1)
+        };
+        // the most recent of the equally good ones
+        match all.iter().enumerate().map(|(k, r)| (k, same(r))).filter(|x| x.1 > 0).max_by_key(|x| x.1) {
+            Some((k, n)) if n == all[k].steps.len() => all.remove(k).steps,
+            Some((k, n)) => all[k].steps[..n].to_vec(),
+            None => vec![],
+        }
+    })
+}
+
+fn keep_steps(steps: Vec<Step>) {
+    if steps.is_empty() {
+        return;
+    }
+    RESUME.with_borrow_mut(|all| {
+        all.push(Resume { steps });
         let n = all.len();
-        if n > RESUME_DOCS {
-            all.drain(..n - RESUME_DOCS);
+        all.drain(..n.saturating_sub(BUILT_DOCS));
+        // documents not worked on lately keep only what they ended up as
+        let n = all.len();
+        for r in &mut all[..n.saturating_sub(RESUME_DOCS)] {
+            let last = r.steps.len() - 1;
+            for s in &mut r.steps[..last] {
+                s.1 = None;
+            }
         }
     });
 }
 
-/// Rebuild the document up to its rollback bar. `skip` lists features to treat
-/// as failed without running (they crashed the kernel on an earlier attempt);
-/// `progress` is told which feature is about to run.
-pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)) -> RebuildResult {
-    let mut out = RebuildResult::default();
+fn so_far(out: &RebuildResult, m: &Model) -> SoFar {
+    SoFar { features: out.features.clone(), frames: out.frames.clone(), updates: m.updates.borrow().clone() }
+}
+
+/// Run `doc`'s features up to its rollback bar, into `out.features` and `out.frames`. With `hashes` (its
+/// `feature_hashes`) it carries on after the last feature that is as it was in an earlier build, and returns
+/// the steps for the next one to do so (`keep_steps`).
+fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, out: &mut RebuildResult, progress: &mut dyn FnMut(FeatId)) -> (Model<'a>, Vec<Step>) {
     let end = doc.rollback_index();
-    let resume = resume_enabled();
-    let hashes = if resume { feature_hashes(doc, skip) } else { vec![] };
-    // carry on from the last feature that is as it was in an earlier rebuild of this document
-    let mut chain: Vec<(u64, Saved, Vec<FeatureStatus>, HashMap<FeatId, Frame>)> = vec![];
-    if resume {
-        RESUME.with_borrow_mut(|all| {
-            let same = |r: &Resume| r.steps.iter().zip(&hashes).take_while(|(s, h)| s.0 == **h).count();
-            if let Some((k, _)) = all.iter().enumerate().map(|(k, r)| (k, same(r))).filter(|x| x.1 > 0).max_by_key(|x| x.1) {
-                let n = same(&all[k]).min(end);
-                chain = all.remove(k).steps;
-                chain.truncate(n);
-            }
-        });
-    }
+    let resume = hashes.is_some();
+    let hashes = hashes.unwrap_or_default();
+    let mut chain = take_steps(hashes, end);
     let start = chain.len();
     let mut m = match chain.last() {
-        Some((_, saved, statuses, frames)) => {
-            out.features = statuses.clone();
-            out.frames = frames.clone();
-            Model::restore(doc, saved)
+        Some((_, Some(saved), so_far)) => {
+            out.features = so_far.features.clone();
+            out.frames = so_far.frames.clone();
+            let m = Model::restore(doc, saved);
+            *m.updates.borrow_mut() = so_far.updates.clone();
+            m
         }
-        None => Model::new(doc),
+        _ => Model::new(doc),
     };
     for (i, f) in doc.features.iter().enumerate().skip(start) {
+        // a cancelled export or check: what is built so far is kept, the rest is of no use to anyone
+        if job::cancelled() {
+            break;
+        }
+        job::at(i, end);
         // Sketch frames are needed for display even past the rollback bar.
         if i >= end || f.suppressed {
             if let Op::Sketch { plane, frame, .. } = &f.op {
                 out.frames.insert(f.id, m.frame_of(plane).unwrap_or(*frame));
             }
             if resume && i < end && chain.len() == i {
-                chain.push((hashes[i], m.save(), out.features.clone(), out.frames.clone()));
+                chain.push((hashes[i], Some(Rc::new(m.save())), Rc::new(so_far(&out, &m))));
             }
             continue;
         }
@@ -2219,30 +2318,39 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
             }
-            let t = std::time::Instant::now();
+            let (t, c) = (std::time::Instant::now(), prof::cpu());
             m.current.set(f.id);
-            let e = m.run(f.id).err();
+            let e = {
+                let _p = prof::scope("other");
+                ffi::extra::ex_merge_harder(m.at_once);
+                let e = m.run(f.id).err();
+                ffi::extra::ex_merge_harder(false);
+                e
+            };
             m.current.set(0);
-            if std::env::var("CAD_TIME").is_ok() {
-                eprintln!("feature {} ({}) {:?}", f.id, f.op.kind(), t.elapsed());
+            if job::cancelled() {
+                break; // (whatever this one says, it was stopped)
             }
+            prof::report(&format!("feature {} {}", f.id, f.op.kind()), t.elapsed(), c);
             e
         };
         out.features.push(FeatureStatus { id: f.id, error });
         if resume && chain.len() == i {
-            chain.push((hashes[i], m.save(), out.features.clone(), out.frames.clone()));
+            chain.push((hashes[i], Some(Rc::new(m.save())), Rc::new(so_far(&out, &m))));
         }
     }
-    let named_after: Vec<usize> = chain.iter().map(|c| c.1.named.len()).collect();
-    if resume {
-        RESUME.with_borrow_mut(|all| {
-            all.push(Resume { steps: chain });
-            let n = all.len();
-            if n > RESUME_DOCS {
-                all.drain(..n - RESUME_DOCS);
-            }
-        });
-    }
+    (m, chain)
+}
+
+/// Rebuild the document up to its rollback bar. `skip` lists features to treat
+/// as failed without running (they crashed the kernel on an earlier attempt);
+/// `progress` is told which feature is about to run.
+pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)) -> RebuildResult {
+    let mut out = RebuildResult::default();
+    let resume = resume_enabled();
+    let hashes = if resume { feature_hashes(doc, skip) } else { vec![] };
+    let (mut m, mut chain) = run_features(doc, skip, resume.then_some(&hashes[..]), &mut out, &mut progress);
+    let named_after: Vec<usize> = chain.iter().map(|c| c.1.as_ref().map_or(0, |s| s.named.len())).collect();
     out.frames.extend(m.frames.iter().map(|(k, v)| (*k, *v)));
     // sketches whose plane is gone still show where they were (they carry the error)
     for f in &doc.features {
@@ -2251,36 +2359,57 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
         }
     }
     out.refs = m.updates.take();
+    let (t_mesh, c_mesh) = (std::time::Instant::now(), prof::cpu());
+    let p_mesh = prof::scope("mesh data");
     // bodies that are the same shapes as in the last rebuild (a resumed rebuild keeps them) keep their meshes
     // the features are done: what follows (meshing, checking) is not any one feature's
     progress(0);
-    let last = if resume { take_meshes(&hashes) } else { Meshes::default() };
+    let mut last = if resume { take_meshes(&hashes) } else { Meshes::default() };
     // the faces named the same in both rebuilds: those of the features they have in common
     let common = last.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count().min(last.named_after.len()).min(named_after.len());
     let same_names = common.checked_sub(1).map(|j| last.named_after[j]).unwrap_or(0);
-    let mut kept = last.kept;
+    let mut kept = std::mem::take(&mut last.kept);
     let mut keep = vec![];
     for (i, b) in m.bodies.iter().enumerate() {
         let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
         let mut checked = None;
         let was_kept = old.is_some();
-        let (mesh, valid, names) = match old {
+        // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
+        // only ever added to the names, so a face named before keeps its name and only the unnamed ones
+        // need looking for among those added since. (Before the part is meshed: the triangles the features
+        // made to name their faces are still there.)
+        let faces = unique_faces(&b.shape);
+        // (the triangles count towards the part's box, and that sets how finely it is meshed: as it is before)
+        let bb = old.is_none().then(|| opencascade::bounding_box::aabb(&b.shape)).map(|b| (b.min(), b.max()));
+        let names_now = (faces.len() <= 600).then(|| {
+            let _p = prof::scope("naming");
+            let kept = old.as_ref().and_then(|k| k.names.clone()).filter(|n| n.1 <= same_names);
+            let (mut names, from) = kept.unwrap_or_else(|| (vec![None; faces.len()], 0));
+            names.resize(faces.len(), None);
+            m.name_unnamed(&faces, &mut names, from);
+            (names, m.named_count())
+        });
+        let (mesh, valid) = match old {
             Some(k) => {
                 checked = Some(k.issues);
-                (Ok(k.mesh), k.valid, k.names)
+                (Ok(k.mesh), k.valid)
             }
             None => {
-                let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
-                let mesh = mesh_body(&b.shape).map(|mut m| {
+                let valid = faces.len() >= 1500 || occ::is_valid(&b.shape);
+                // the triangles stay with the faces, but these are finer: put back those the features read,
+                // so that what later features read off this shape is what they read off it in a rebuild from
+                // scratch (and needn't make again)
+                if resume && faces.len() < 1500 {
+                    ffi::extra::ex_tris_keep(&b.shape.inner);
+                }
+                let mesh = mesh_body_in(&b.shape, bb).map(|mut m| {
                     m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     m
                 });
-                // the triangles stay with the faces: drop them (as ex_mesh would), so that what later features
-                // read off this shape is what they read off it in a rebuild from scratch
-                if resume && unique_faces(&b.shape).len() < 1500 {
-                    ffi::extra::ex_clean_mesh(&b.shape.inner);
+                if resume && faces.len() < 1500 {
+                    ffi::extra::ex_tris_restore(&b.shape.inner);
                 }
-                (mesh, valid, None)
+                (mesh, valid)
             }
         };
         if let Ok(mut mesh) = mesh {
@@ -2290,27 +2419,17 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             // a kept body was checked when it was meshed; its issues carry the id it has now
             let issues: Vec<Issue> = match checked {
                 Some(found) => found.into_iter().map(|i| Issue { body: b.id, ..i }).collect(),
-                None => check_body(&b.shape, &mesh, valid),
+                None => {
+                    let _p = prof::scope("check_body");
+                    check_body(&b.shape, &mesh, valid)
+                }
             };
             out.issues.extend(issues.iter().cloned());
             mesh.name = if mesh.surface { format!("Surface {}", i + 1) } else { format!("Part {}", i + 1) };
-            // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
-            // only ever added to the names, so a face named before keeps its name and only the unnamed ones
-            // need looking for among those added since
-            let mut names_now = None;
-            if mesh.faces.len() <= 600 {
-                let faces = unique_faces(&b.shape);
-                let (mut names, from) = names.filter(|n| n.1 <= same_names).unwrap_or_else(|| (vec![None; faces.len()], 0));
-                names.resize(faces.len(), None);
-                for (f, n) in faces.iter().zip(names.iter_mut()) {
-                    if n.is_none() {
-                        *n = m.face_name_since(f, from);
-                    }
-                }
-                for (info, n) in mesh.faces.iter_mut().zip(&names) {
+            if let Some((names, _)) = &names_now {
+                for (info, n) in mesh.faces.iter_mut().zip(names) {
                     info.name = n.clone();
                 }
-                names_now = Some((names, m.named_count()));
             }
             if resume {
                 let sent = if was_kept && STUB_KEPT.get() { mesh.stub_copy() } else { mesh.clone() };
@@ -2321,7 +2440,25 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             }
         }
     }
+    drop(p_mesh);
+    prof::report("parts 0", t_mesh.elapsed(), c_mesh);
     if resume {
+        // under the hashes of the document as it is from now on: with these frames and references in it
+        let moved = |a: &Frame, b: &Frame| [(a.origin, b.origin), (a.x, b.x), (a.y, b.y), (a.normal, b.normal)].iter().any(|(p, q)| p != q);
+        let news = !out.refs.is_empty() || doc.features.iter().any(|f| matches!(&f.op, Op::Sketch { frame, .. } if out.frames.get(&f.id).is_some_and(|b| moved(frame, b))));
+        let hashes = if news { feature_hashes(&stored_back(doc, &out), skip) } else { hashes };
+        for (step, h) in chain.iter_mut().zip(&hashes) {
+            step.0 = *h;
+            // done: applying them again could move a reference twice
+            if !step.2.updates.is_empty() {
+                Rc::make_mut(&mut step.2).updates.clear();
+            }
+        }
+        keep_steps(chain);
+        // parts of the other build this one doesn't have (it may be another Part Studio that starts the same)
+        if !kept.is_empty() {
+            keep_meshes(Meshes { kept, ..last });
+        }
         keep_meshes(Meshes { hashes, named_after, kept: keep });
     }
     out.flats = std::mem::take(&mut m.flats);
@@ -2332,16 +2469,31 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     out
 }
 
-/// Build the model and return its bodies.
+/// Build the model and return its bodies (carrying on from an earlier build of it when there is one: right
+/// after a rebuild nothing is left to do). They are the caller's own: copies, so meshing them or giving them
+/// to a boolean leaves the kept ones as they are.
 pub fn build_bodies(doc: &Document) -> Vec<Body> {
-    let mut m = Model::new(doc);
-    let end = doc.rollback_index();
-    for (i, f) in doc.features.iter().enumerate() {
-        if i < end && !f.suppressed {
-            let _ = m.run(f.id);
-        }
+    build_model(doc).0
+}
+
+/// The bodies (see `build_bodies`), each feature's status and the frames of planes and sketches.
+fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId, Frame>) {
+    let mut out = RebuildResult::default();
+    // a studio derived from another that itself derives from others can come out differently by how deep
+    // that goes (see Op::Derived), so what is built for it there isn't kept
+    let nested = DERIVE_DEPTH.with(|d| d.get()) > 0 && crate::build_cache::derives(doc);
+    if !resume_enabled() || nested {
+        let (m, _) = run_features(doc, &[], None, &mut out, &mut |_| ());
+        return (m.bodies, out.features, m.frames);
     }
-    m.bodies
+    let hashes = feature_hashes(doc, &[]);
+    let (m, steps) = run_features(doc, &[], Some(&hashes), &mut out, &mut |_| ());
+    keep_steps(steps);
+    let own = |s: &Shape| {
+        // (faceted imports are shared between builds as it is, with their exact triangles)
+        if unique_faces(s).len() >= 1500 { dup(s) } else { occ::copy(s).unwrap_or_else(|_| dup(s)) }
+    };
+    (m.bodies.iter().map(|b| Body { id: b.id, shape: own(&b.shape) }).collect(), out.features, m.frames)
 }
 
 /// Rebuild and write every body to a STEP or STL file.
@@ -2747,6 +2899,48 @@ fn fuse_all(mut tools: Vec<Shape>) -> R<Shape> {
     Ok(acc)
 }
 
+/// A union or subtraction of several tools as one operation: one tool at a time takes time quadratic in
+/// their number, as each step works through everything made so far. None when it has to be done one at a
+/// time after all: an intersection, a single tool, or a result that isn't plainly right. That is, it must be
+/// valid, its edges in one piece, its volume within what the inputs allow, a union must not leave more pieces than the target had,
+/// and beside every face of the inputs there must be material just where the inputs say so.
+fn boolean_at_once(target: &Shape, tools: &[&Shape], kind: BooleanKind) -> Option<Shape> {
+    let op = match kind {
+        BooleanKind::Union => 0,
+        BooleanKind::Subtract => 1,
+        BooleanKind::Intersect => return None,
+    };
+    if tools.len() < 2 {
+        return None;
+    }
+    let r = occ::try_boolean_n(&[target], tools, op, 1e-6).ok()?;
+    if !occ::is_valid(&r) {
+        return None;
+    }
+    let r = occ::unify(&r).ok()?;
+    if occ::conic_split(&r) {
+        return None;
+    }
+    let (vt, vr) = (volume(target), volume(&r));
+    let vs: Vec<f64> = tools.iter().map(|t| volume(t)).collect();
+    let sum: f64 = vs.iter().sum();
+    let tol = 1e-6 * (vt.abs() + sum.abs()) + 1e-9;
+    let (lo, hi) = match kind {
+        BooleanKind::Union => (vs.iter().fold(vt, |a, b| a.max(*b)), vt + sum),
+        _ => (vt - sum, vt),
+    };
+    let pieces = solids_of(&r).len();
+    let whole = match kind {
+        BooleanKind::Union => pieces <= solids_of(target).len(),
+        _ => pieces > 0,
+    };
+    let good = vr >= lo - tol && vr <= hi + tol && whole && occ::boolean_agrees(&r, &[target], tools, op);
+    if !good {
+        log::info!("{} tools at once: the result is not plainly right (volume {vr:.6} of {lo:.6} to {hi:.6}, {pieces} pieces), so one at a time", tools.len());
+    }
+    good.then_some(r)
+}
+
 /// A union checked for what OpenCascade gets wrong where faces nearly coincide (an end cap lying
 /// a few microns off the other part's side, two cylinders crossing at a fraction of a degree):
 /// it can leave overlapping parts apart or drop one of them. The result's volume must lie between
@@ -2944,14 +3138,13 @@ fn rotation_between(a: DVec3, b: DVec3) -> DMat3 {
 }
 
 pub fn volume(s: &Shape) -> f64 {
+    let _p = prof::scope("mass props");
     // faceted shapes (imported meshes): add up the triangles, far faster than exact integration
     let faces = unique_faces(s);
     if faces.len() >= 1500 {
         return faces.iter().flat_map(face_tris).map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum();
     }
-    let mut props = ffi::g_prop::GProps_new();
-    ffi::b_rep_g_prop::BRepGProp::VolumeProperties(&s.inner, props.pin_mut(), true, false, false);
-    props.Mass()
+    occ::volume(s)
 }
 
 pub fn centroid(s: &Shape) -> DVec3 {
@@ -3094,13 +3287,24 @@ fn face_distance(f: &Face, p: DVec3) -> f64 {
     face_tris(f).iter().map(|t| point_triangle_distance(p, t[0], t[1], t[2])).fold(f64::INFINITY, f64::min)
 }
 
+/// How finely `face_tris` meshes a face that has no triangles (mm).
+const FACE_TOL: f64 = 0.05;
+
+/// Triangles for those of `faces` that have none, as `face_tris` makes them one face at a time, but on all
+/// the cores: a gear's flanks (extruded splines) take the better part of a tenth of a second each.
+fn mesh_faces(faces: &[Face]) {
+    let _p = prof::scope("mesh faces");
+    ffi::extra::ex_mesh_faces(&occ::list(faces.iter().map(occ::face_shape)), FACE_TOL);
+}
+
 /// Triangles of a face (meshing it first if needed), wound so the normal points out of the material.
 pub fn face_tris(face: &Face) -> Vec<[DVec3; 3]> {
     let mut loc = ffi::top_loc::Location_new();
     let mut th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
     if th.IsNull() {
+        let _p = prof::scope("mesh one face");
         let shape = ffi::topo_ds::cast_face_to_shape(&face.inner);
-        let _m = ffi::b_rep_mesh::IncrementalMesh_new(shape, 0.05);
+        let _m = ffi::b_rep_mesh::IncrementalMesh_new(shape, FACE_TOL);
         loc = ffi::top_loc::Location_new();
         th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
     }
@@ -3243,14 +3447,19 @@ fn circle_from_points(pts: &[DVec3]) -> Option<(DVec3, DVec3)> {
 /// Triangulate a body face by face, keeping the face index of each triangle,
 /// and collect its edges as polylines.
 pub fn mesh_body(shape: &Shape) -> R<BodyMesh> {
-    let m = mesh_body_level(shape, 0)?;
+    mesh_body_in(shape, None)
+}
+
+/// `mesh_body`, with the shape's box when it is known (it sets how finely it is meshed).
+fn mesh_body_in(shape: &Shape, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+    let m = mesh_body_level(shape, 0, bb)?;
     // a mesh that ran out of time (and fell back to a coarse one) would only take longer again
     if m.faces.len() >= 1500 || m.surface || ffi::extra::ex_mesh_timed_out() || mesh_open_edges(&m).is_empty() {
         return Ok(m);
     }
     // the mesher left gaps (it struggles with tiny edges): try more careful settings
     for level in 1..=3 {
-        if let Ok(m2) = mesh_body_level(shape, level) {
+        if let Ok(m2) = mesh_body_level(shape, level, None) {
             if mesh_open_edges(&m2).is_empty() {
                 return Ok(m2);
             }
@@ -3282,28 +3491,27 @@ pub fn mesh_open_edges(m: &BodyMesh) -> Vec<([f64; 3], [f64; 3])> {
     count.into_iter().filter(|(_, v)| *v > 0).map(|((a, b), _)| (f(a), f(b))).collect()
 }
 
-fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
-    let bb = opencascade::bounding_box::aabb(shape);
-    let diag = (bb.max() - bb.min()).length().max(1.0);
+fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+    let (lo, hi) = bb.unwrap_or_else(|| {
+        let b = opencascade::bounding_box::aabb(shape);
+        (b.min(), b.max())
+    });
+    let diag = (hi - lo).length().max(1.0);
     let tol = (diag * 0.0008).clamp(0.005, 0.5);
-    let tt = std::time::Instant::now();
-    let dbg = std::env::var("CAD_TIME").is_ok();
     // the angular limit keeps small and large curved faces smooth alike (~8.6°)
     let meshed = if level == 0 { ffi::extra::ex_mesh(&shape.inner, tol, 0.15) } else { ffi::extra::ex_mesh_careful(&shape.inner, tol, 0.15, level) };
     if !meshed {
         return Err("meshing failed".into());
     }
-    if dbg { eprintln!("  mesh {:?}", tt.elapsed()); }
     let nfaces = unique_faces(shape).len();
     let faceted = nfaces >= 1500;
     // faceted shapes: mass properties come from the (exact) triangles below, much faster
     let mut out = if faceted {
-        BodyMesh { bbox: [bb.min().into(), bb.max().into()], ..Default::default() }
+        BodyMesh { bbox: [lo.into(), hi.into()], ..Default::default() }
     } else {
         let inertia = occ::mass_props(shape, 0).map(|m| m.2.to_cols_array()).unwrap_or_default();
-        BodyMesh { bbox: [bb.min().into(), bb.max().into()], volume: volume(shape), area: surface_area(shape), centroid: centroid(shape).into(), inertia, ..Default::default() }
+        BodyMesh { bbox: [lo.into(), hi.into()], volume: volume(shape), area: surface_area(shape), centroid: centroid(shape).into(), inertia, ..Default::default() }
     };
-    if dbg { eprintln!("  props {:?}", tt.elapsed()); }
     for (fi, face) in unique_faces(shape).into_iter().enumerate() {
         let mut loc = ffi::top_loc::Location_new();
         let th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
@@ -3375,7 +3583,6 @@ fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
         }
         out.bbox = [lo, hi];
     }
-    if dbg { eprintln!("  faces {:?}", tt.elapsed()); }
     // faceted shapes (imported meshes) only show edges where the surface turns by 20° or more
     let shown = match ffi::extra::ex_feature_edges(&shape.inner, 20f64.to_radians(), 1500) {
         p if !p.is_null() && !p.IsNull() => unique_edges(&Shape::from_shape(&p)),
@@ -3541,6 +3748,64 @@ mod feature_tests {
     fn forget_resume() {
         RESUME.with_borrow_mut(|r| r.clear());
         MESHES.with_borrow_mut(|m| m.clear());
+    }
+
+    /// Exports, interference checks and queries take the parts a rebuild made instead of making them again,
+    /// also after the frames and references it found were stored in the document, and with other Part
+    /// Studios that start with the same features built in between.
+    #[test]
+    fn built_parts_are_kept_for_exports() {
+        forget_resume();
+        let part = |depth: &str| {
+            let mut doc = Document::default();
+            let s1 = rect_sketch(&mut doc, 40.0, 20.0);
+            extrude(&mut doc, s1, [20.0, 10.0], "10", EndType::Blind, BoolOp::New);
+            // a sketch on a face, so its frame and the face's name are stored back by the build
+            let mut s = Sketch::default();
+            let c = s.add_point(DVec2::new(5.0, 2.0));
+            s.add_curve(Geom::Circle { c, r: 3.0 }, false);
+            let top = Ref::Face { point: [20.0, 10.0, 10.0], normal: [0.0, 0.0, 1.0], name: Default::default() };
+            let s2 = doc.insert("Sketch 2".into(), Op::Sketch { plane: top, sketch: s, frame: Frame::TOP });
+            extrude(&mut doc, s2, [5.0, 2.0], depth, EndType::Blind, BoolOp::Add);
+            doc
+        };
+        let ran = |doc: &Document| {
+            let mut n = 0;
+            let (_, steps) = run_features(doc, &[], Some(&feature_hashes(doc, &[])), &mut RebuildResult::default(), &mut |_| n += 1);
+            keep_steps(steps);
+            n
+        };
+        let mut docs = vec![];
+        for k in 0..RESUME_DOCS + 4 {
+            let mut doc = part(&format!("{}", k + 1));
+            let r = rebuild(&doc, &[], |_| {});
+            ok(&r);
+            doc = stored_back(&doc, &r);
+            assert_eq!(ran(&doc), 0, "nothing to build again right after a rebuild");
+            docs.push((doc, r));
+        }
+        for (doc, r) in &docs {
+            assert_eq!(ran(doc), 0, "still there after the others");
+            let bodies = build_bodies(doc);
+            assert_eq!(bodies.len(), r.bodies.len());
+            for (b, m) in bodies.iter().zip(&r.bodies) {
+                assert_eq!(b.id, m.id);
+                assert!((volume(&b.shape) - m.volume).abs() < 1e-9 * m.volume);
+                assert_eq!(unique_faces(&b.shape).len(), m.faces.len());
+            }
+            // the caller's own copies: the kept ones aren't touched by what is done with them
+            assert!(!occ::is_same(&bodies[0].shape, &build_bodies(doc)[0].shape));
+        }
+        // an edit in an older one builds it right (from scratch if need be)
+        let mut doc = docs[0].0.clone();
+        if let Some(Op::Extrude { depth, .. }) = doc.features.last_mut().map(|f| &mut f.op) {
+            *depth = "7".into();
+        }
+        let edited = rebuild(&doc, &[], |_| {});
+        forget_resume();
+        let fresh = rebuild(&doc, &[], |_| {});
+        assert_eq!(super::comparable(&edited), super::comparable(&fresh));
+        forget_resume();
     }
 
     /// A rebuild that carries on from the last one (features added one at a time, then an early one edited,
@@ -3879,6 +4144,44 @@ mod more_feature_tests {
         assert!(rebuild(&doc, &[], |_| {}).features.last().unwrap().error.is_some());
     }
 
+    /// Several tools at once give what one at a time gives, and a result that isn't right is not taken.
+    #[test]
+    fn many_tools_at_once_make_the_same_part() {
+        let block = Shape::box_from_corners(DVec3::ZERO, DVec3::new(60.0, 20.0, 5.0));
+        // rods crossing the block, each running into the next
+        let rod = |x: f64, tilt: f64| {
+            let c = Shape::cylinder(DVec3::new(x, 10.0, -3.0), 3.0, DVec3::Z, 12.0);
+            occ::rotate(&c, DVec3::new(x, 10.0, 0.0), DVec3::Y, tilt).unwrap()
+        };
+        let rods: Vec<Shape> = (0..9).map(|i| rod(6.0 + 5.5 * i as f64, 0.0)).collect();
+        let tools: Vec<&Shape> = rods.iter().collect();
+        for kind in [BooleanKind::Union, BooleanKind::Subtract] {
+            let at_once = boolean_at_once(&block, &tools, kind).expect("nothing here is hard");
+            let mut one = dup(&block);
+            for t in &tools {
+                one = if kind == BooleanKind::Union { fuse_checked(&one, t).unwrap() } else { occ::cut(&one, t).unwrap() };
+            }
+            let count = |s: &Shape| (solids_of(s).len(), unique_faces(s).len(), unique_edges(s).len());
+            assert_eq!(count(&at_once), count(&one), "{kind:?}");
+            assert!((volume(&at_once) - volume(&one)).abs() < 1e-6, "{kind:?}: {} and {}", volume(&at_once), volume(&one));
+            let op = if kind == BooleanKind::Union { 0 } else { 1 };
+            assert!(occ::boolean_agrees(&one, &[&block], &tools, op));
+            // a tool forgotten, or the other operation's result: seen
+            let less = boolean_at_once(&block, &tools[..8], kind).unwrap();
+            assert!(!occ::boolean_agrees(&less, &[&block], &tools, op), "{kind:?}");
+            assert!(!occ::boolean_agrees(&one, &[&block], &tools, 1 - op), "{kind:?}");
+        }
+        // a tilted rod cuts ellipses, which can stay in two pieces: left to the one at a time then
+        let mut leaning: Vec<Shape> = rods.iter().map(dup).collect();
+        leaning[4] = rod(28.0, 0.3);
+        if let Some(r) = boolean_at_once(&block, &leaning.iter().collect::<Vec<_>>(), BooleanKind::Union) {
+            assert!(!occ::conic_split(&r));
+        }
+        // a tool that doesn't touch: left to the one at a time, which says so
+        let far = rod(100.0, 0.0);
+        assert!(boolean_at_once(&block, &[&rods[0], &far], BooleanKind::Union).is_none());
+    }
+
     #[test]
     fn booleans_and_extrudes_that_make_nothing_say_so() {
         let mut doc = Document::default();
@@ -4101,39 +4404,199 @@ mod freeform_tests {
 
 // ------------------------------------------------------------------ interference
 
-/// Overlap volumes between assembly instances: (instance index a, b, volume mm³).
-/// `items` are (studio, body, row-major 3x4 pose) per instance.
-pub fn interference(items: &[(usize, BodyId, [f64; 12])]) -> Vec<(usize, usize, f64)> {
-    let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
-    let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
-    let mut shapes: Vec<Option<Shape>> = vec![];
-    for (studio, body, m) in items {
-        if !built.contains_key(studio) {
-            let b = studios.get(*studio).map(build_bodies).unwrap_or_default();
-            built.insert(*studio, b);
-        }
-        let s = built[studio].iter().find(|b| b.id == *body).and_then(|b| {
-            let rot = DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10]));
-            occ::transform(&b.shape, rot, DVec3::new(m[3], m[7], m[11])).ok()
-        });
-        shapes.push(s);
+/// What an interference check found, by index into the parts asked about.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Clashes {
+    /// Parts that share material: (a, b, volume mm³). Parts that only touch are not here.
+    pub pairs: Vec<(usize, usize, f64)>,
+    /// What could not be told: a pair whose overlap OpenCascade could not work out, or a part (both the same
+    /// index) that could not be built or has no volume. These are not clear.
+    pub unchecked: Vec<(usize, usize, String)>,
+    /// Pairs of parts looked at (all of them, also those too far apart to matter).
+    pub checked: usize,
+}
+
+/// A part of an assembly to check: studio, body, row-major 3x4 pose, and the instance it belongs to (parts of
+/// one instance are not checked against each other: that is for the sub-assembly they are placed in).
+pub type ClashItem = (usize, BodyId, [f64; 12], u64);
+
+/// The result of a pair of parts by what they are and how they lie to each other.
+type PairKey = (u64, BodyId, u64, BodyId, [i64; 12]);
+
+thread_local! {
+    static PAIRS: std::cell::RefCell<HashMap<PairKey, Option<f64>>> = Default::default();
+    /// The box of a part where it was modelled (None: it has no solid).
+    static PART_BOXES: std::cell::RefCell<HashMap<(u64, BodyId), Option<(DVec3, DVec3)>>> = Default::default();
+}
+/// Entries in each of those before it starts again.
+const PAIRS_MAX: usize = 200_000;
+
+/// What a Part Studio's parts come out as depends on this.
+fn studio_key(doc: &Document) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::build_cache::FnvHasher::default();
+    for x in feature_hashes(doc, &[]) {
+        h.write(&x.to_le_bytes());
     }
-    let mut out = vec![];
-    for i in 0..shapes.len() {
-        for j in i + 1..shapes.len() {
-            let (Some(a), Some(b)) = (&shapes[i], &shapes[j]) else { continue };
-            if bbox_apart(a, b) {
+    h.write(&(doc.rollback_index() as u64).to_le_bytes());
+    h.finish()
+}
+
+/// Which assembly parts share material. Pairs already checked (the same two parts lying the same way to each
+/// other, in this check or an earlier one) are not worked out again.
+pub fn interference(items: &[ClashItem]) -> Result<Clashes, String> {
+    let (t, c) = (std::time::Instant::now(), prof::cpu());
+    let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
+    let mut keys: HashMap<usize, u64> = HashMap::new();
+    for i in items {
+        if let (Some(d), false) = (studios.get(i.0), keys.contains_key(&i.0)) {
+            keys.insert(i.0, studio_key(d));
+        }
+    }
+    let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
+    let mut out = Clashes::default();
+    // each part's own box, and where that puts it
+    let mut boxes = vec![];
+    for (k, (studio, body, m, _)) in items.iter().enumerate() {
+        let id = (keys.get(studio).copied().unwrap_or(0), *body);
+        let own = match PART_BOXES.with_borrow(|b| b.get(&id).copied()) {
+            Some(b) => b,
+            None => {
+                let bodies = built_bodies(&mut built, &studios, *studio)?;
+                let Some(b) = bodies.iter().find(|b| b.id == *body) else {
+                    out.unchecked.push((k, k, "it could not be built".into()));
+                    boxes.push(None);
+                    continue;
+                };
+                let own = if solids_of(&b.shape).is_empty() { None } else { occ::bbox(&b.shape, false) };
+                PART_BOXES.with_borrow_mut(|b| {
+                    if b.len() >= PAIRS_MAX {
+                        b.clear();
+                    }
+                    b.insert(id, own)
+                });
+                own
+            }
+        };
+        if own.is_none() {
+            out.unchecked.push((k, k, "it is a surface, without a volume".into()));
+        }
+        boxes.push(own.map(|(lo, hi)| {
+            let (r, o) = pose_of(m);
+            let (mut a, mut b) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+            for c in 0..8 {
+                let p = r * DVec3::new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }) + o;
+                (a, b) = (a.min(p), b.max(p));
+            }
+            (a - 1e-6, b + 1e-6)
+        }));
+    }
+    // the pairs near each other that aren't known yet
+    let mut ask: Vec<(PairKey, usize, usize, [f64; 12])> = vec![];
+    let mut asked: HashMap<PairKey, usize> = HashMap::new();
+    let mut near: Vec<(usize, usize, PairKey)> = vec![];
+    for i in 0..items.len() {
+        for j in i + 1..items.len() {
+            let (Some(a), Some(b)) = (&boxes[i], &boxes[j]) else { continue };
+            if items[i].3 == items[j].3 {
                 continue;
             }
-            if let Ok(c) = occ::common(a, b) {
-                let v = volume(&c);
-                if v > 1e-6 {
-                    out.push((i, j, v));
+            out.checked += 1;
+            if a.0.cmpgt(b.1).any() || b.0.cmpgt(a.1).any() {
+                continue;
+            }
+            // j's place in i's coordinates
+            let ((ra, oa), (rb, ob)) = (pose_of(&items[i].2), pose_of(&items[j].2));
+            let (r, o) = (ra.transpose() * rb, ra.transpose() * (ob - oa));
+            let rel = [r.x_axis.x, r.y_axis.x, r.z_axis.x, o.x, r.x_axis.y, r.y_axis.y, r.z_axis.y, o.y, r.x_axis.z, r.y_axis.z, r.z_axis.z, o.z];
+            let key = (keys[&items[i].0], items[i].1, keys[&items[j].0], items[j].1, rel.map(|v| (v * 1e9).round() as i64));
+            if !PAIRS.with_borrow(|p| p.contains_key(&key)) && !asked.contains_key(&key) {
+                asked.insert(key, ask.len());
+                ask.push((key, i, j, rel));
+            }
+            near.push((i, j, key));
+        }
+    }
+    let mut failed: HashMap<PairKey, String> = HashMap::new();
+    let mut found: HashMap<PairKey, Option<f64>> = HashMap::new();
+    if !ask.is_empty() {
+        let mut shapes: Vec<(usize, BodyId)> = vec![];
+        let mut pairs: Vec<i32> = vec![];
+        let mut poses: Vec<f64> = vec![];
+        for (_, i, j, rel) in &ask {
+            for k in [*i, *j] {
+                let id = (items[k].0, items[k].1);
+                let at = shapes.iter().position(|s| *s == id).unwrap_or_else(|| {
+                    shapes.push(id);
+                    shapes.len() - 1
+                });
+                pairs.push(at as i32);
+            }
+            poses.extend(rel);
+        }
+        for (studio, _) in &shapes {
+            built_bodies(&mut built, &studios, *studio)?;
+        }
+        prof::report("interference build", t.elapsed(), c);
+        let (t, c) = (std::time::Instant::now(), prof::cpu());
+        job::stage("Checking pairs of parts");
+        let list = occ::list(shapes.iter().filter_map(|(s, b)| built[s].iter().find(|x| x.id == *b)).map(|b| &*b.shape.inner));
+        if list.Size() as usize != shapes.len() {
+            return Err("a part could not be built".into());
+        }
+        let r = ffi::extra::ex_interference(&list, &pairs, &poses);
+        job::check()?;
+        for ((key, i, ..), r) in ask.iter().zip(r.chunks(5)) {
+            match r[0] as i32 {
+                0 => {
+                    found.insert(*key, None);
+                }
+                1 => {
+                    found.insert(*key, Some(r[1]));
+                }
+                _ if r[1] < 0.0 => {
+                    failed.insert(*key, "OpenCascade could not work out their overlap".into());
+                }
+                _ => {
+                    let (m, o) = pose_of(&items[*i].2);
+                    let p = m * DVec3::new(r[2], r[3], r[4]) + o;
+                    failed.insert(*key, format!("they overlap near ({:.2}, {:.2}, {:.2}), but OpenCascade could not work out by how much", p.x, p.y, p.z));
                 }
             }
         }
+        prof::report("interference pairs", t.elapsed(), c);
     }
-    out
+    for (i, j, key) in near {
+        let known = found.get(&key).copied().or_else(|| PAIRS.with_borrow(|p| p.get(&key).copied()));
+        match known {
+            Some(Some(v)) => out.pairs.push((i, j, v)),
+            Some(None) => {}
+            None => out.unchecked.push((i, j, failed.get(&key).cloned().unwrap_or_else(|| "it was not looked at".into()))),
+        }
+    }
+    PAIRS.with_borrow_mut(|p| {
+        if p.len() + found.len() > PAIRS_MAX {
+            p.clear();
+        }
+        p.extend(found);
+    });
+    Ok(out)
+}
+
+/// A row-major 3x4 pose as rotation and place.
+fn pose_of(m: &[f64; 12]) -> (DMat3, DVec3) {
+    (DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10])), DVec3::new(m[3], m[7], m[11]))
+}
+
+/// A Part Studio's bodies, built once in `built`; an error when the job is cancelled meanwhile.
+fn built_bodies<'a>(built: &'a mut HashMap<usize, Vec<Body>>, studios: &[Document], studio: usize) -> Result<&'a Vec<Body>, String> {
+    if !built.contains_key(&studio) {
+        job::stage("Building the parts");
+        let b = studios.get(studio).map(build_bodies).unwrap_or_default();
+        job::check()?;
+        built.insert(studio, b);
+    }
+    Ok(&built[&studio])
 }
 
 // ------------------------------------------------------------------ assembly STEP
@@ -4141,12 +4604,11 @@ pub fn interference(items: &[(usize, BodyId, [f64; 12])]) -> Vec<(usize, usize, 
 /// One placed part of an assembly export: studio, body, row-major 3x4 pose, name.
 pub type AsmExportItem = (usize, BodyId, [f64; 12], String);
 
-/// The shape of a Part Studio body moved to an instance pose (row-major 3x4).
-fn placed(built: &mut HashMap<usize, Vec<Body>>, studios: &[Document], studio: usize, body: BodyId, m: &[f64; 12]) -> Option<Shape> {
-    let bodies = built.entry(studio).or_insert_with(|| studios.get(studio).map(build_bodies).unwrap_or_default());
-    let b = bodies.iter().find(|b| b.id == body)?;
-    let rot = DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10]));
-    occ::transform(&b.shape, rot, DVec3::new(m[3], m[7], m[11])).ok()
+/// The shape of a Part Studio body moved to an instance pose (row-major 3x4). None when it couldn't be built.
+fn placed(built: &mut HashMap<usize, Vec<Body>>, studios: &[Document], studio: usize, body: BodyId, m: &[f64; 12]) -> Result<Option<Shape>, String> {
+    let Some(b) = built_bodies(built, studios, studio)?.iter().find(|b| b.id == body) else { return Ok(None) };
+    let (rot, at) = pose_of(m);
+    Ok(occ::transform(&b.shape, rot, at).ok())
 }
 
 /// Write each placed part to a STEP file of its own (`items`: part, path). The first error stops it.
@@ -4154,9 +4616,12 @@ pub fn export_parts(items: &[(AsmExportItem, String)]) -> Result<Option<String>,
     let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
     // each Part Studio is built once for all its parts
     let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
-    for ((studio, body, m, name), path) in items {
-        let s = placed(&mut built, &studios, *studio, *body, m).ok_or_else(|| format!("{name} could not be built"))?;
+    for (k, ((studio, body, m, name), path)) in items.iter().enumerate() {
+        job::check()?;
+        let s = placed(&mut built, &studios, *studio, *body, m)?.ok_or_else(|| format!("{name} could not be built"))?;
         let color = studios.get(*studio).and_then(|d| d.parts.get(&crate::doc::body_key(*body))).and_then(|p| p.color);
+        job::stage("Writing the files");
+        job::at(k, items.len());
         occ::write_step_named(name, &[(&s, name.clone(), color)], path).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(None)
@@ -4168,10 +4633,11 @@ pub fn export_parts(items: &[(AsmExportItem, String)]) -> Result<Option<String>,
 pub fn export_assembly(items: &[AsmExportItem], name: &str, path: &str, single_body: bool) -> Result<Option<String>, String> {
     let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
     let mut built: HashMap<usize, Vec<Body>> = HashMap::new();
+    let (t, c) = (std::time::Instant::now(), prof::cpu());
     let mut parts: Vec<(Shape, String, Option<[u8; 3]>)> = vec![];
     let mut missing = 0;
     for (studio, body, m, n) in items {
-        match placed(&mut built, &studios, *studio, *body, m) {
+        match placed(&mut built, &studios, *studio, *body, m)? {
             Some(s) => {
                 let color = studios.get(*studio).and_then(|d| d.parts.get(&crate::doc::body_key(*body))).and_then(|p| p.color);
                 parts.push((s, n.clone(), color));
@@ -4179,6 +4645,8 @@ pub fn export_assembly(items: &[AsmExportItem], name: &str, path: &str, single_b
             None => missing += 1,
         }
     }
+    prof::report("export build", t.elapsed(), c);
+    let (t, c) = (std::time::Instant::now(), prof::cpu());
     if parts.is_empty() {
         return Err("there are no parts to export".into());
     }
@@ -4187,8 +4655,10 @@ pub fn export_assembly(items: &[AsmExportItem], name: &str, path: &str, single_b
         notes.push(format!("{missing} part{} could not be built and {} left out", if missing == 1 { "" } else { "s" }, if missing == 1 { "was" } else { "were" }));
     }
     if !single_body {
+        job::stage("Writing the file");
         let refs: Vec<(&Shape, String, Option<[u8; 3]>)> = parts.iter().map(|(s, n, c)| (s, n.clone(), *c)).collect();
         occ::write_step_named(name, &refs, path)?;
+        prof::report("export write", t.elapsed(), c);
         return Ok((!notes.is_empty()).then(|| notes.join("; ")));
     }
     // one colour for the body when every part has the same one
@@ -4344,13 +4814,12 @@ struct HoleSpec {
 
 /// Build the document, noting the holes its Hole features make.
 fn build_with_holes(doc: &Document) -> (Vec<Body>, Vec<HoleSpec>) {
-    let mut m = Model::new(doc);
+    let (bodies, statuses, frames) = build_model(doc);
+    // for the holes' sizes and places, which come from the document and its sketches' frames alone
+    let m = Model { frames, ..Model::new(doc) };
+    let ok = |id: FeatId| statuses.iter().any(|s| s.id == id && s.error.is_none());
     let mut holes = vec![];
-    let end = doc.rollback_index();
-    for (i, f) in doc.features.iter().enumerate() {
-        if i >= end || f.suppressed || m.run(f.id).is_err() {
-            continue;
-        }
+    for f in doc.features.iter().filter(|f| ok(f.id)) {
         if let Op::Hole { points, hole_type, diameter, depth, through, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } = &f.op {
             let (kind, dia2, v2) = match hole_type {
                 HoleType::Simple => (0, 0.0, 0.0),
@@ -4365,7 +4834,7 @@ fn build_with_holes(doc: &Document) -> (Vec<Body>, Vec<HoleSpec>) {
             }
         }
     }
-    (m.bodies, holes)
+    (bodies, holes)
 }
 
 fn polylines_2d(s: &Shape) -> Vec<Vec<[f64; 2]>> {
@@ -5176,10 +5645,52 @@ mod derived_tests {
         let eid = a.insert("E".into(), e);
         *STUDIOS.lock().unwrap() = vec![a];
         let at = |x: f64| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        let r = interference(&[(0, (eid, 0), at(0.0)), (0, (eid, 0), at(5.0)), (0, (eid, 0), at(30.0))]);
-        assert_eq!(r.len(), 1);
-        assert_eq!((r[0].0, r[0].1), (0, 1));
-        assert!((r[0].2 - 500.0).abs() < 1e-6, "{}", r[0].2);
+        let part = |x: f64, inst: u64| (0, (eid, 0), at(x), inst);
+        let r = interference(&[part(0.0, 1), part(5.0, 2), part(30.0, 3)]).unwrap();
+        assert_eq!((r.pairs.len(), r.unchecked.len(), r.checked), (1, 0, 3), "{r:?}");
+        assert_eq!((r.pairs[0].0, r.pairs[0].1), (0, 1));
+        assert!((r.pairs[0].2 - 500.0).abs() < 1e-6, "{}", r.pairs[0].2);
+        // the same again, from what was found then; and moved together, still so
+        assert_eq!(interference(&[part(0.0, 1), part(5.0, 2), part(30.0, 3)]).unwrap(), r);
+        assert_eq!(interference(&[part(100.0, 1), part(105.0, 2), part(130.0, 3)]).unwrap().pairs, r.pairs);
+        // parts of one instance (a sub-assembly's) are that assembly's business
+        let r = interference(&[part(0.0, 1), part(5.0, 1)]).unwrap();
+        assert_eq!((r.pairs.len(), r.checked), (0, 0));
+        // face to face is contact, not an overlap; a hundredth of a millimetre more is one
+        let r = interference(&[part(0.0, 1), part(10.0, 2)]).unwrap();
+        assert!(r.pairs.is_empty() && r.unchecked.is_empty(), "{r:?}");
+        let r = interference(&[part(0.0, 1), part(9.99, 2)]).unwrap();
+        assert!((r.pairs[0].2 - 1.0).abs() < 1e-6, "{r:?}");
+        // a part that can't be built is not clear
+        let r = interference(&[part(0.0, 1), (0, (99, 0), at(0.0), 2)]).unwrap();
+        assert!(r.pairs.is_empty());
+        assert_eq!(r.unchecked.iter().map(|u| (u.0, u.1)).collect::<Vec<_>>(), [(1, 1)]);
+    }
+
+    /// The pair check itself against shapes whose faces never come near each other's, and one where the
+    /// boolean is not to be trusted alone.
+    #[test]
+    fn a_part_inside_another_is_an_overlap_and_one_in_its_cavity_is_not() {
+        let cube = |a: f64, b: f64| Shape::box_from_corners(DVec3::splat(a), DVec3::splat(b));
+        let id = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let check = |a: &Shape, b: &Shape, pose: [f64; 12]| ffi::extra::ex_interference(&occ::list([&*a.inner, &*b.inner]), &[0, 1], &pose).to_vec();
+        let (big, small) = (cube(0.0, 10.0), cube(4.0, 6.0));
+        for (a, b) in [(&big, &small), (&small, &big)] {
+            let r = check(a, b, id);
+            assert_eq!(r[0], 1.0);
+            assert!((r[1] - 8.0).abs() < 1e-9, "{r:?}");
+        }
+        let hollow = occ::cut(&big, &cube(2.0, 8.0)).unwrap();
+        assert_eq!(check(&hollow, &small, id)[0], 0.0);
+        assert_eq!(check(&small, &hollow, id)[0], 0.0);
+        // the same turned an eighth of a turn about z, still inside the cavity, then pushed into its wall
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let turned = |x: f64| [c, -c, 0.0, x, c, c, 0.0, 5.0 - 10.0 * c, 0.0, 0.0, 1.0, 0.0];
+        assert_eq!(check(&hollow, &small, turned(5.0))[0], 0.0);
+        let r = check(&hollow, &small, turned(7.0));
+        assert_eq!(r[0], 1.0);
+        // its corner reaches 2 * sqrt(2) / 2 beyond its centre at x = 7: 0.414 past the wall at 8
+        assert!((r[1] - 2.0 * (2f64.sqrt() - 1.0).powi(2)).abs() < 1e-9, "{r:?}");
     }
 
     #[test]

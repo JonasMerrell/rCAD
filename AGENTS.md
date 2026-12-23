@@ -90,6 +90,13 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   in seconds; 0 for no limit) is stopped: it fails with an error saying so and
   stays skipped until it or what it depends on changes, and the script carries
   on. The kernel worker process ends with the program that started it.
+- `assembly_info` with `interference: true` gives the overlapping instances
+  (`interference`), how many pairs were checked (`interference_pairs_checked`)
+  and, when some pair could not be told either way, `interference_unchecked`:
+  those are not known to be clear. Parts that only touch are not listed.
+- A long interference check or export says how far it is: `notifications/progress`
+  over MCP when the call has a `progressToken`, a line on stderr with `run`. A
+  client can stop one with `notifications/cancelled`; the document is unchanged.
 - A call that leaves a feature failing (a fillet too big for its edge, say)
   keeps it, as the editor does, but its result has `"ok": false` and
   `new_errors`, MCP marks it `isError`, and `run` counts the step as failed.
