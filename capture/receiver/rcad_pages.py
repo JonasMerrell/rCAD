@@ -558,8 +558,7 @@ function show() {
     css.textContent = '#rcad-old{position:fixed;left:12px;top:calc(var(--app-top,0px) + 54px);z-index:9999;max-width:min(100vw - 88px,460px);box-sizing:border-box;'
       + 'padding:7px 14px;border-radius:16px;border:0;font:13px/1.35 system-ui,sans-serif;text-align:left;color:#fff;background:#8a5a00;box-shadow:0 1px 6px rgba(0,0,0,.3)}'
       + '#rcad-old[hidden]{display:none}#rcad-old.bad{background:#a32a2a}'
-      + '#rcad-old.busy::before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:50%;background:#fff;animation:rcad-old 1s ease-in-out infinite alternate}'
-      + '@keyframes rcad-old{from{opacity:.25}to{opacity:1}}';
+      + '#rcad-old.busy::before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:50%;background:#fff;opacity:.7}';  // (not animated: that redraws the whole view all the time)
     document.head.appendChild(css);
     pill = document.createElement('button');
     pill.id = 'rcad-old'; pill.type = 'button'; pill.setAttribute('role', 'status');
