@@ -897,7 +897,7 @@ inline void ex_volume_props(const TopoDS_Shape &s, GProp_GProps &g, bool only_cl
   BRepGProp::VolumeProperties(s, g, only_closed);
 }
 
-inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b, int op, double fuzzy) {
+inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b, int op, double fuzzy, bool obb = false) { // obb: oriented boxes too
   ExScope prof("boolean");
   TopTools_ListOfShape args, tools;
   args.Append(a);
@@ -913,6 +913,8 @@ inline TopoDS_Shape ex_boolean_raw(const TopoDS_Shape &a, const TopoDS_Shape &b,
   bop->SetTools(tools);
   bop->SetFuzzyValue(fuzzy);
   bop->SetRunParallel(true);
+  if (obb)
+    bop->SetUseOBB(true);
   ex_build(*bop);
   if (!bop->IsDone() || bop->HasErrors())
     return TopoDS_Shape();
@@ -2549,6 +2551,7 @@ inline bool ex_write_step_assembly(const TopTools_ListOfShape &shapes, rust::Sli
 struct ExPairPart {
   std::vector<TopoDS_Face> faces;
   std::vector<Bnd_Box> boxes;
+  std::vector<char> free_form;
   Bnd_Box all;
   bool solid = false;
 };
@@ -2564,6 +2567,7 @@ inline ExPairPart ex_pair_part(const TopoDS_Shape &s) {
     p.faces.push_back(TopoDS::Face(fm(i)));
     p.boxes.push_back(b);
     p.all.Add(b);
+    p.free_form.push_back(BRepAdaptor_Surface(TopoDS::Face(fm(i)), Standard_False).GetType() > GeomAbs_Torus);
   }
   p.solid = TopExp_Explorer(s, TopAbs_SOLID).More();
   return p;
@@ -2572,31 +2576,59 @@ inline ExPairPart ex_pair_part(const TopoDS_Shape &s) {
 /// Where `a` and `b` share material, by looking just under the faces of each (`fa`, `fb`: those near the
 /// other part).
 inline bool ex_pair_probe(const TopoDS_Shape &a, const TopoDS_Shape &b, const std::vector<TopoDS_Face> &fa, const std::vector<TopoDS_Face> &fb, gp_Pnt &at) {
-  Handle(IntTools_Context) ctx = new IntTools_Context();
-  BRepClass3d_SolidClassifier ca(a), cb(b);
-  for (int k = 0; k < 2; k++)
-    for (auto &f : k == 0 ? fa : fb) {
+  struct Tools {
+    Handle(IntTools_Context) ctx;
+    std::unique_ptr<BRepClass3d_SolidClassifier> a, b;
+  };
+  std::vector<Tools> tools(64);
+  size_t n = fa.size() + fb.size();
+  std::vector<char> hit(n, 0);
+  std::vector<gp_Pnt> where(n);
+  std::atomic<bool> bad(false);
+  ex_parallel(n, 1, [&](size_t i, size_t thread) {
+    if (ex_job_cancelled())
+      return;
+    try {
+      OCC_CATCH_SIGNALS
+      Tools &t = tools[thread];
+      if (!t.a) {
+        t.ctx = new IntTools_Context();
+        t.a.reset(new BRepClass3d_SolidClassifier(a));
+        t.b.reset(new BRepClass3d_SolidClassifier(b));
+      }
+      const TopoDS_Face &f = i < fa.size() ? fa[i] : fb[i - fa.size()];
       gp_Pnt p;
       gp_Pnt2d uv;
-      gp_Dir n;
-      if (BOPTools_AlgoTools3D::PointInFace(f, p, uv, ctx) != 0 || !BOPTools_AlgoTools3D::GetNormalToSurface(BRep_Tool::Surface(f), uv.X(), uv.Y(), n))
-        continue;
+      gp_Dir nrm;
+      if (BOPTools_AlgoTools3D::PointInFace(f, p, uv, t.ctx) != 0 || !BOPTools_AlgoTools3D::GetNormalToSurface(BRep_Tool::Surface(f), uv.X(), uv.Y(), nrm))
+        return;
       for (double d : {-1e-3, 1e-3}) {
-        gp_Pnt q = p.Translated(gp_Vec(n) * d);
-        ca.Perform(q, 1e-5);
-        if (ca.State() != TopAbs_IN)
+        gp_Pnt q = p.Translated(gp_Vec(nrm) * d);
+        t.a->Perform(q, 1e-5);
+        if (t.a->State() != TopAbs_IN)
           continue;
-        cb.Perform(q, 1e-5);
-        if (cb.State() == TopAbs_IN) {
-          at = q;
-          return true;
+        t.b->Perform(q, 1e-5);
+        if (t.b->State() == TopAbs_IN) {
+          hit[i] = 1;
+          where[i] = q;
+          return;
         }
       }
+    } catch (...) {
+      bad = true;
     }
+  });
+  for (size_t i = 0; i < n; i++)
+    if (hit[i]) {
+      at = where[i];
+      return true;
+    }
+  if (bad)
+    throw Standard_Failure("a face could not be looked at");
   return false;
 }
 
-inline void ex_pair_check(const TopoDS_Shape &a, const ExPairPart &pa, const TopoDS_Shape &b0, const ExPairPart &pb, const double *m, double *out) {
+inline void ex_pair_check(const TopoDS_Shape &a0, const ExPairPart &pa, const TopoDS_Shape &b0, const ExPairPart &pb, const double *m, double *out) {
   out[0] = 0;
   gp_Trsf t;
   t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
@@ -2615,7 +2647,10 @@ inline void ex_pair_check(const TopoDS_Shape &a, const ExPairPart &pa, const Top
         na[i] = nb[j] = 1;
       }
   }
-  TopoDS_Shape b = BRepBuilderAPI_Transform(b0, t, Standard_True).Shape();
+  // both without their triangles: the oriented boxes the boolean sorts faces out by would be made round those,
+  // and they cut corners
+  TopoDS_Shape a = BRepBuilderAPI_Copy(a0, Standard_True, Standard_False).Shape();
+  TopoDS_Shape b = BRepBuilderAPI_Transform(b0, t, Standard_True, Standard_False).Shape();
   if (!meet) {
     // one point of each solid tells for all of it: its surface doesn't come near the other's
     auto apart = [](const TopoDS_Shape &x, const TopoDS_Shape &y) {
@@ -2644,7 +2679,7 @@ inline void ex_pair_check(const TopoDS_Shape &a, const ExPairPart &pa, const Top
   bool valid = false;
   double v = 0;
   for (double f : {1e-6, std::min(1e-5 * diag, 0.05), std::min(1e-4 * diag, 0.05)}) {
-    TopoDS_Shape r = ex_boolean_raw(a, b, 2, f);
+    TopoDS_Shape r = ex_boolean_raw(a, b, 2, f, true);
     if (ex_job_cancelled()) {
       out[0] = 3;
       return;
@@ -2675,6 +2710,10 @@ inline void ex_pair_check(const TopoDS_Shape &a, const ExPairPart &pa, const Top
       fb.push_back(TopoDS::Face(BRepBuilderAPI_Transform(pb.faces[j], t, Standard_True).Shape()));
   gp_Pnt at;
   bool hit = ex_pair_probe(a, b, fa, fb, at);
+  if (ex_job_cancelled()) {
+    out[0] = 3;
+    return;
+  }
   if (hit) {
     out[0] = 2;
     out[2] = at.X();
@@ -2699,16 +2738,36 @@ inline rust::Vec<double> ex_interference(const TopTools_ListOfShape &shapes, rus
       bad = true;
     }
   });
-  // the longest first, so that one of them doesn't start when the rest are done
-  std::vector<size_t> order(n);
-  for (size_t k = 0; k < n; k++)
-    order[k] = k;
-  auto cost = [&](size_t k) { return parts[pairs[2 * k]].faces.size() * parts[pairs[2 * k + 1]].faces.size(); };
-  std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return cost(x) > cost(y); });
+  // How much work a pair is: the faces that come near each other, mostly the free-form ones among them. OCCT
+  // has one pool of threads, and a boolean that finds it taken runs on a single one: so the heavy pairs go one
+  // at a time with every core each, and the rest side by side after them.
+  std::vector<std::pair<long long, size_t>> order(n);
+  std::vector<size_t> heavy, light;
+  ex_parallel(n, 4, [&](size_t k, size_t) {
+    const ExPairPart &a = parts[pairs[2 * k]], &b = parts[pairs[2 * k + 1]];
+    const double *m = &poses[12 * k];
+    gp_Trsf t;
+    long long cost = 0;
+    try {
+      t.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+      for (size_t j = 0; j < b.faces.size(); j++) {
+        Bnd_Box bj = b.boxes[j].Transformed(t);
+        if (a.all.IsOut(bj))
+          continue;
+        for (size_t i = 0; i < a.faces.size(); i++)
+          if (!a.boxes[i].IsOut(bj))
+            cost += a.free_form[i] || b.free_form[j] ? 1000 : 1;
+      }
+    } catch (...) {
+    }
+    order[k] = std::make_pair(-cost, k);
+  });
+  std::sort(order.begin(), order.end());
+  for (auto &o : order)
+    (-o.first >= 100000 ? heavy : light).push_back(o.second);
   std::atomic<int> done(0);
   ex_job_at(0, (int)n);
-  ex_parallel(n, 1, [&](size_t o, size_t) {
-    size_t k = order[o];
+  auto check = [&](size_t k) {
     double *out = &res[5 * k];
     if (ex_job_cancelled()) {
       out[0] = 3;
@@ -2725,7 +2784,10 @@ inline rust::Vec<double> ex_interference(const TopTools_ListOfShape &shapes, rus
       out[1] = -1;
     }
     ex_job_at(++done, (int)n);
-  });
+  };
+  for (size_t k : heavy)
+    check(k);
+  ex_parallel(light.size(), 1, [&](size_t i, size_t) { check(light[i]); });
   rust::Vec<double> r;
   for (double v : res)
     r.push_back(v);
