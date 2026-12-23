@@ -10,6 +10,8 @@
 #include <memory>
 #include <string>
 
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <IMeshTools_Parameters.hxx>
@@ -994,6 +996,57 @@ inline std::unique_ptr<TopoDS_Shape> ex_fillet(const TopoDS_Shape &s, const TopT
     return ex_null("the fillet could not be built (radius too large?)");
   return ex_wrap(mk.Shape());
   EX_CATCH("fillet")
+}
+
+/// The tightest place an edge curves towards the inside of a flat face it bounds: its radius there and the
+/// point (r, x, y, z), empty when it doesn't. A fillet or chamfer along the edge has to be smaller than that
+/// radius, or it would run into itself.
+inline rust::Vec<double> ex_tightest_curve(const TopoDS_Shape &body, const TopoDS_Shape &edge) {
+  rust::Vec<double> out;
+  try {
+    double best = 1e30;
+    gp_Pnt at;
+    for (TopExp_Explorer fx(body, TopAbs_FACE); fx.More(); fx.Next()) {
+      const TopoDS_Face &f = TopoDS::Face(fx.Current());
+      BRepAdaptor_Surface su(f, Standard_False);
+      if (su.GetType() != GeomAbs_Plane)
+        continue;
+      gp_Vec n(su.Plane().Axis().Direction());
+      if (!su.Plane().Direct())
+        n.Reverse();
+      if (f.Orientation() == TopAbs_REVERSED)
+        n.Reverse();
+      for (TopExp_Explorer ex(f, TopAbs_EDGE); ex.More(); ex.Next()) {
+        if (!ex.Current().IsSame(edge))
+          continue;
+        BRepAdaptor_Curve c(TopoDS::Edge(ex.Current()));
+        if (c.GetType() == GeomAbs_Line)
+          continue;
+        bool rev = ex.Current().Orientation() == TopAbs_REVERSED;
+        int k = c.GetType() == GeomAbs_Circle ? 1 : std::max(200, 8 * c.NbIntervals(GeomAbs_C2));
+        double a = c.FirstParameter(), b = c.LastParameter();
+        for (int i = 0; i <= k; i++) {
+          gp_Pnt p;
+          gp_Vec d1, d2;
+          c.D2(a + (b - a) * i / k, p, d1, d2);
+          double v = d1.Magnitude();
+          if (v < 1e-12)
+            continue;
+          // towards the face's inside: left of the edge as the face runs along it
+          double turn = n.Crossed(d1).Dot(d2) / (v * v * v) * (rev ? -1 : 1);
+          if (turn > 1e-9 && 1 / turn < best) {
+            best = 1 / turn;
+            at = p;
+          }
+        }
+      }
+    }
+    if (best < 1e30)
+      for (double x : {best, at.X(), at.Y(), at.Z()})
+        out.push_back(x);
+  } catch (Standard_Failure const &) {
+  }
+  return out;
 }
 
 inline std::unique_ptr<TopoDS_Shape> ex_chamfer(const TopoDS_Shape &s, const TopTools_ListOfShape &edges, double d) {

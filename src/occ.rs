@@ -56,6 +56,15 @@ pub fn revolve(profile: &Shape, o: DVec3, d: DVec3, angle_rad: f64) -> R<Shape> 
     take(ex::ex_revol(&profile.inner, o.x, o.y, o.z, d.x, d.y, d.z, angle_rad), "revolve")
 }
 
+/// Where an edge curves tightest towards the inside of a flat face next to it, and the radius there: a fillet
+/// or chamfer along it has to be smaller.
+pub fn tightest_curve(s: &Shape, e: &Edge) -> Option<(f64, DVec3)> {
+    match ex::ex_tightest_curve(&s.inner, edge_shape(e))[..] {
+        [r, x, y, z] => Some((r, DVec3::new(x, y, z))),
+        _ => None,
+    }
+}
+
 pub fn fillet(s: &Shape, edges: &[Edge], r1: f64, r2: f64) -> R<Shape> {
     let l = list(edges.iter().map(edge_shape));
     take(ex::ex_fillet(&s.inner, &l, r1, r2), "fillet")

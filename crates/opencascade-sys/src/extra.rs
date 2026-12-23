@@ -82,6 +82,7 @@ mod inner {
         pub fn ex_is_equal(a: &TopoDS_Shape, b: &TopoDS_Shape) -> bool;
         pub fn ex_edge_info(e: &TopoDS_Shape) -> Vec<f64>;
         pub fn ex_edge_points(e: &TopoDS_Shape, deflection: f64) -> Vec<f64>;
+        pub fn ex_tightest_curve(body: &TopoDS_Shape, edge: &TopoDS_Shape) -> Vec<f64>;
         pub fn ex_merge_harder(on: bool);
         pub fn ex_conic_split(s: &TopoDS_Shape) -> bool;
         pub fn ex_is_same(a: &TopoDS_Shape, b: &TopoDS_Shape) -> bool;

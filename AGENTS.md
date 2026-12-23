@@ -73,6 +73,13 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   for all of its edges (not a cylinder's seam), found again at each rebuild, so
   `{"kind": "face", "point": [30, 20, 10], "normal": [0, 0, 1]}` chamfers the
   whole top outline and still does after the sketch changes.
+  A point where a circle meets its cylinder's seam means the circle. A fillet or
+  chamfer must be smaller than the tightest curve of its outline (a scalloped
+  spline, say); the error gives that radius and where it is.
+- A sketch given whole as a profile (`{"sketch": 1}`, or with `"all": true` for the holes too)
+  stays whole: its regions are found again at each rebuild, so a dimension that
+  moves or adds circles doesn't break the feature. Profiles given as regions
+  (`sketch_info` refs) are points in the sketch, each the region around it.
 - Arguments are checked against each tool's schema (`tools/list`): an unknown
   argument, feature param, sketch item key or constraint key, a value outside
   a fixed set (views, formats, kinds), a sketch id that doesn't exist or a

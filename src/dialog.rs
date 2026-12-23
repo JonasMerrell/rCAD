@@ -152,6 +152,18 @@ fn sel_fields(op: &mut Op) -> Vec<(&'static str, Accept, Slot<'_>)> {
     }
 }
 
+/// `r` is added to or taken out of the list by itself: if it is a region of a sketch used whole, the others are
+/// from here on the regions they are, not the sketch whatever becomes of it.
+fn one_by_one(list: &mut [Ref], r: &Ref) {
+    let Ref::Region { sketch, .. } = r else { return };
+    for x in list {
+        match x {
+            Ref::Region { sketch: s, whole, .. } if s == sketch => *whole = crate::doc::Whole::No,
+            _ => {}
+        }
+    }
+}
+
 fn normalize(r: Ref, accept: Accept, doc: &Document) -> Ref {
     // a sketch picked in the tree acts as its plane
     let _ = doc;
@@ -206,6 +218,7 @@ pub fn add_pick(app: &mut App, r: Ref) {
     let (_, _, slot) = &mut fields[active];
     match slot {
         Slot::Many(v) => {
+            one_by_one(v, &r);
             if let Some(i) = v.iter().position(|x| *x == r) {
                 v.remove(i);
             } else {
@@ -853,7 +866,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if let Some((_, _, slot)) = sel_fields(&mut f.op).into_iter().nth(i) {
                 match slot {
                     Slot::Many(v) if j < v.len() => {
-                        v.remove(j);
+                        let r = v.remove(j);
+                        one_by_one(v, &r);
                     }
                     Slot::One(o) => *o = None,
                     _ => {}

@@ -443,9 +443,12 @@ impl<'a> Model<'a> {
     pub fn find_edge(&self, p: DVec3) -> R<(Edge, usize)> {
         let mut best: Option<(f64, Edge, usize)> = None;
         for (bi, b) in self.bodies.iter().enumerate() {
-            for e in unique_edges(&b.shape) {
+            let faces = occ::edge_faces(&b.shape);
+            for (k, e) in unique_edges(&b.shape).into_iter().enumerate() {
                 let pts: Vec<DVec3> = e.approximation_segments().collect();
-                let d = polyline_distance(&pts, p);
+                // a seam ends on the circle it runs to: a point there means the circle
+                let seam = faces.get(k).is_some_and(|f| f.len() < 2);
+                let d = polyline_distance(&pts, p) + if seam { 1e-3 } else { 0.0 };
                 if best.as_ref().map(|b| d < b.0).unwrap_or(true) {
                     best = Some((d, e, bi));
                 }
@@ -527,13 +530,33 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// `op` with the regions its whole sketches (see `doc::Whole`) have now; None when it has none, or they are
+    /// as it lists them. The changes go back to the document like references that moved.
+    fn whole_profiles(&self, op: &Op) -> R<Option<Op>> {
+        let mut out: Option<Op> = None;
+        for (id, whole) in op.whole_sketches() {
+            let (sk, _) = self.sketch(id)?;
+            let all: Vec<Ref> =
+                crate::regions::whole_sketch(&find_regions(sk), matches!(whole, crate::doc::Whole::All)).into_iter().map(|p| Ref::Region { sketch: id, point: p.into(), whole }).collect();
+            if all.is_empty() {
+                let name = self.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+                return Err(format!("{name} has no closed region any more"));
+            }
+            if let Some(o) = out.as_ref().unwrap_or(op).with_whole_sketch(id, &all) {
+                out = Some(o);
+                self.updates.borrow_mut().push(crate::doc::RefUpdate { feature: self.current.get(), old: all[0].clone(), new: all[0].clone(), all });
+            }
+        }
+        Ok(out)
+    }
+
     /// Faces for region references, grouped with the frame they lie in.
     fn profile_faces(&self, refs: &[Ref]) -> R<Vec<(Face, Frame)>> {
         let mut out = vec![];
         let mut cache: HashMap<FeatId, Vec<Region>> = HashMap::new();
         for r in refs {
             match r {
-                Ref::Region { sketch, point } => {
+                Ref::Region { sketch, point, .. } => {
                     let (sk, fr) = self.sketch(*sketch)?;
                     let regions = cache.entry(*sketch).or_insert_with(|| find_regions(sk));
                     let p = DVec2::from(*point);
@@ -652,7 +675,8 @@ impl<'a> Model<'a> {
 
     pub fn run(&mut self, fid: FeatId) -> R<()> {
         let f = self.doc.feature(fid).ok_or("missing feature")?;
-        match &f.op {
+        let now = self.whole_profiles(&f.op)?;
+        match now.as_ref().unwrap_or(&f.op) {
             Op::Sketch { plane, .. } => {
                 // no falling back to where the plane was: the sketch would silently stay behind
                 let fr = self.frame_of(plane).map_err(|e| format!("the sketch plane could not be found: {e}"))?;
@@ -914,7 +938,7 @@ impl<'a> Model<'a> {
                 if r2 <= 0.0 {
                     return Err("end radius must be positive".into());
                 }
-                self.edge_op(fid, "fillet", edges, |shape, es| occ::fillet(shape, es, r, r2).and_then(|s| occ::checked(s, "the fillet", " (radius too large?)")))
+                self.edge_op(fid, "fillet", edges, r.min(r2), |shape, es| occ::fillet(shape, es, r, r2).and_then(|s| occ::checked(s, "the fillet", " (radius too large?)")))
             }
             Op::Chamfer { edges, distance, mode, distance2, angle } => {
                 let d = self.len(distance)?;
@@ -924,13 +948,13 @@ impl<'a> Model<'a> {
                 match mode.as_str() {
                     "two" => {
                         let d2 = self.len(distance2)?;
-                        self.edge_op(fid, "chamfer", edges, |shape, es| occ::chamfer2(shape, es, d, d2, 0))
+                        self.edge_op(fid, "chamfer", edges, d.min(d2), |shape, es| occ::chamfer2(shape, es, d, d2, 0))
                     }
                     "angle" => {
                         let a = self.ang(angle)?.to_radians();
-                        self.edge_op(fid, "chamfer", edges, |shape, es| occ::chamfer2(shape, es, d, a, 1))
+                        self.edge_op(fid, "chamfer", edges, d, |shape, es| occ::chamfer2(shape, es, d, a, 1))
                     }
-                    _ => self.edge_op(fid, "chamfer", edges, |shape, es| occ::chamfer(shape, es, d)),
+                    _ => self.edge_op(fid, "chamfer", edges, d, |shape, es| occ::chamfer(shape, es, d)),
                 }
             }
             Op::Shell { faces, thickness } => {
@@ -1894,7 +1918,7 @@ impl<'a> Model<'a> {
                     let (sk, fr) = self.sketch(*sketch)?;
                     edges.extend(curve_edges(sk, &fr, *curve)?);
                 }
-                Ref::Region { sketch, point } => {
+                Ref::Region { sketch, point, .. } => {
                     let (sk, fr) = self.sketch(*sketch)?;
                     let reg = find_regions(sk).into_iter().filter(|g| g.contains(DVec2::from(*point))).min_by(|a, b| a.area.total_cmp(&b.area)).ok_or("a region no longer exists")?;
                     edges.extend(seg_edges(&reg.outer.segs, &fr)?);
@@ -1912,7 +1936,7 @@ impl<'a> Model<'a> {
     /// Apply an edge operation (fillet, chamfer) to the referenced edges, body by body. Edges
     /// that can't be found are left out and named in the error, so one stale reference doesn't
     /// take the others with it.
-    fn edge_op(&mut self, fid: FeatId, role: &str, refs: &[Ref], f: impl Fn(&Shape, &[Edge]) -> R<Shape>) -> R<()> {
+    fn edge_op(&mut self, fid: FeatId, role: &str, refs: &[Ref], size: f64, f: impl Fn(&Shape, &[Edge]) -> R<Shape>) -> R<()> {
         if refs.is_empty() {
             return Err("select edges or faces".into());
         }
@@ -1923,6 +1947,10 @@ impl<'a> Model<'a> {
         for (i, r) in refs.iter().enumerate() {
             match r {
                 Ref::Edge { .. } => match self.find_edge_ref(r) {
+                    Ok((e, bi)) if on_one_face(&self.bodies[bi].shape, &e) => {
+                        let m = naming::edge_mid(&e);
+                        missing.push(format!("edge {}: that is the seam where a round face closes on itself (its middle is [{:.3}, {:.3}, {:.3}]), not an edge between two faces", i + 1, m.x, m.y, m.z));
+                    }
                     Ok((e, bi)) => {
                         keys.insert(i, self.edge_key(r, bi, &e, i));
                         by_body.entry(bi).or_default().push((i, format!("edge {}", i + 1), e))
@@ -1971,6 +1999,14 @@ impl<'a> Model<'a> {
                     self.name_edge_faces(fid, role, &before, &after, &keyed);
                 }
                 Err(e) => {
+                    // an outline that curves tighter than the fillet's radius can't have it, however it is built
+                    let tight = list.iter().filter_map(|(_, _, edge)| occ::tightest_curve(&self.bodies[bi].shape, edge)).min_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((r, p)) = tight.filter(|t| t.0 <= size * 1.001) {
+                        return Err(format!(
+                            "the {role} is too big for its edge: the edge curves with a radius of only {r:.3} mm near [{:.3}, {:.3}, {:.3}], and the {role} ({size:.3} mm) has to be smaller than that",
+                            p.x, p.y, p.z
+                        ));
+                    }
                     // find the edges that fail on their own, to say which ones
                     let bad: Vec<String> = list
                         .iter()
@@ -3198,6 +3234,13 @@ pub fn face_boundary_edges(body: &Shape, face: &Face) -> Vec<Edge> {
         .collect()
 }
 
+/// Whether an edge of `body` belongs to a single face (the seam of a cylinder, or an open sheet's border).
+fn on_one_face(body: &Shape, e: &Edge) -> bool {
+    let all = unique_edges(body);
+    let at = all.iter().position(|x| occ::is_same(&Shape::from(x), &Shape::from(e)));
+    at.is_some_and(|i| occ::edge_faces(body).get(i).is_some_and(|f| f.len() < 2))
+}
+
 /// Edges shared by two faces: leaves out seams of closed surfaces such as cylinders.
 pub fn visible_edges(s: &Shape) -> Vec<Edge> {
     let mut map = ffi::top_tools::new_indexed_data_map_of_shape_list_of_shape();
@@ -3666,7 +3709,7 @@ mod feature_tests {
     fn extrude(doc: &mut Document, sk: FeatId, at: [f64; 2], depth: &str, end: EndType, op: BoolOp) -> FeatId {
         let mut o = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth: d, end: e, op: bop, .. } = &mut o {
-            profiles.push(Ref::Region { sketch: sk, point: at });
+            profiles.push(Ref::Region { sketch: sk, point: at, whole: crate::doc::Whole::No });
             *d = depth.into();
             *e = end;
             *bop = op;
@@ -3819,6 +3862,76 @@ mod feature_tests {
         forget_resume();
     }
 
+    /// A point where a circle and the seam of its cylinder meet picks the circle; the seam itself is named as such.
+    #[test]
+    fn a_fillet_point_on_a_circle_is_not_its_cylinders_seam() {
+        let mut doc = Document::default();
+        let mut s = Sketch::default();
+        let c = s.add_point(DVec2::ZERO);
+        s.add_curve(Geom::Circle { c, r: 10.0 }, false);
+        let id = doc.insert("Sketch".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
+        extrude(&mut doc, id, [0.0, 0.0], "8", EndType::Blind, BoolOp::New);
+        let at = |p: [f64; 3], size: &str| {
+            let mut doc = doc.clone();
+            let mut f = Op::new_default("fillet").unwrap();
+            if let Op::Fillet { edges, radius, .. } = &mut f {
+                edges.push(Ref::Edge { point: p, name: Default::default() });
+                *radius = size.into();
+            }
+            doc.insert("Fillet".into(), f);
+            let r = rebuild(&doc, &[], |_| {});
+            (r.bodies[0].volume, r.features.last().unwrap().error.clone())
+        };
+        let (want, e) = at([0.0, 10.0, 8.0], "1");
+        assert_eq!(e, None);
+        for a in 0..16 {
+            let t = a as f64 * std::f64::consts::TAU / 16.0;
+            let (v, e) = at([10.0 * t.cos(), 10.0 * t.sin(), 8.0], "1");
+            assert_eq!(e, None, "at {a}/16 of the way round");
+            assert!((v - want).abs() < 1e-6, "{v} {want}");
+        }
+        let (_, e) = at([10.0, 0.0, 4.0], "1");
+        assert!(e.as_ref().is_some_and(|e| e.contains("seam")), "{e:?}");
+        let (_, e) = at([0.0, 10.0, 8.0], "11");
+        assert!(e.as_ref().is_some_and(|e| e.contains("radius of only 10.000 mm")), "{e:?}");
+    }
+
+    /// A scalloped outline (a closed spline) takes a fillet smaller than its tightest curve; a bigger one fails
+    /// with that radius in the error.
+    #[test]
+    fn a_fillet_on_a_scalloped_outline() {
+        let mut doc = Document::default();
+        let mut s = Sketch::default();
+        let n = 80;
+        let pts = (0..n)
+            .map(|i| {
+                let t = i as f64 * std::f64::consts::TAU / n as f64;
+                let r = 13.0 + 0.6 * (20.0 * t).cos();
+                s.add_point(DVec2::new(r * t.cos(), r * t.sin()))
+            })
+            .collect();
+        s.add_curve(Geom::Spline { pts, closed: true }, false);
+        let id = doc.insert("Sketch".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
+        extrude(&mut doc, id, [0.0, 0.0], "10", EndType::Blind, BoolOp::New);
+        let with = |size: &str| {
+            let mut doc = doc.clone();
+            let mut f = Op::new_default("fillet").unwrap();
+            if let Op::Fillet { edges, radius, .. } = &mut f {
+                edges.push(Ref::Face { point: [0.0, 0.0, 10.0], normal: [0.0, 0.0, 1.0], name: Default::default() });
+                *radius = size.into();
+            }
+            doc.insert("Fillet".into(), f);
+            let r = rebuild(&doc, &[], |_| {});
+            (r.bodies[0].volume, r.features.last().unwrap().error.clone())
+        };
+        let (v, e) = with("0.35");
+        assert_eq!(e, None);
+        let plain = rebuild(&doc, &[], |_| {}).bodies[0].volume;
+        assert!(v < plain && v > plain * 0.99, "{v} of {plain}");
+        let (_, e) = with("1.5");
+        assert!(e.as_ref().is_some_and(|e| e.contains("curves with a radius of only 0.41")), "{e:?}");
+    }
+
     /// Going back to a document after rebuilding another one gives what a rebuild from scratch gives (each
     /// keeps its own meshes and body checks), and a body moved to a new id reports its issues under it.
     #[test]
@@ -3907,7 +4020,7 @@ mod feature_tests {
         let sk = doc.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let mut rv = Op::new_default("revolve").unwrap();
         if let Op::Revolve { profiles, axis, .. } = &mut rv {
-            profiles.push(Ref::Region { sketch: sk, point: [7.0, 10.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [7.0, 10.0], whole: crate::doc::Whole::No });
             *axis = Some(Ref::Axis { axis: 1 });
         }
         doc.insert("R".into(), rv);
@@ -3936,7 +4049,7 @@ mod more_feature_tests {
     fn extrude(doc: &mut Document, sk: FeatId, at: [f64; 2], depth: &str, op: BoolOp) -> FeatId {
         let mut o = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth: d, op: bop, .. } = &mut o {
-            profiles.push(Ref::Region { sketch: sk, point: at });
+            profiles.push(Ref::Region { sketch: sk, point: at, whole: crate::doc::Whole::No });
             *d = depth.into();
             *bop = op;
         }
@@ -3969,6 +4082,66 @@ mod more_feature_tests {
 
     fn error_of(r: &RebuildResult, id: FeatId) -> String {
         r.features.iter().find(|f| f.id == id).and_then(|f| f.error.clone()).unwrap_or_default()
+    }
+
+    /// A profile that is a whole sketch follows it: holes that move, one that is added, one that goes. Regions
+    /// picked by themselves stay the points they are.
+    #[test]
+    fn a_sketch_used_whole_is_followed_when_it_changes() {
+        use crate::doc::Whole;
+        let mut doc = Document::default();
+        let plate = sketch_rect(&mut doc, 0.0, 0.0, 60.0, 40.0);
+        let holes = |xs: &[f64]| {
+            let mut s = Sketch::default();
+            for x in xs {
+                let c = s.add_point(DVec2::new(*x, 20.0));
+                s.add_curve(Geom::Circle { c, r: 3.0 }, false);
+            }
+            s
+        };
+        extrude(&mut doc, plate, [5.0, 5.0], "10", BoolOp::New);
+        let sk = doc.insert("Holes".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: holes(&[10.0, 20.0]), frame: Frame::TOP });
+        let mut e = Op::new_default("extrude").unwrap();
+        if let Op::Extrude { profiles, depth, op, .. } = &mut e {
+            *profiles = [10.0, 20.0].iter().map(|x| Ref::Region { sketch: sk, point: [*x, 20.0], whole: Whole::Outline }).collect();
+            *depth = "10".into();
+            *op = BoolOp::Remove;
+        }
+        let cut = doc.insert("Cut".into(), e);
+        let one = std::f64::consts::PI * 90.0;
+        let listed = |d: &Document| match &d.feature(cut).unwrap().op {
+            Op::Extrude { profiles, .. } => profiles.iter().filter_map(|r| if let Ref::Region { point, .. } = r { Some(point[0].round()) } else { None }).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for xs in [&[10.0, 20.0][..], &[30.0, 40.0], &[30.0, 40.0, 50.0], &[15.0]] {
+            if let Op::Sketch { sketch, .. } = &mut doc.feature_mut(sk).unwrap().op {
+                *sketch = holes(xs);
+            }
+            let r = run(&doc);
+            assert!((r.bodies[0].volume - (24000.0 - xs.len() as f64 * one)).abs() < 1e-3, "{xs:?}: {}", r.bodies[0].volume);
+            // the document's list is brought up to date, also through a file, and is then left alone
+            doc.apply_ref_updates(&r.refs);
+            let mut now = listed(&doc);
+            now.sort_by(f64::total_cmp);
+            assert_eq!(now, xs);
+            doc = Document::from_json(&doc.to_json()).unwrap();
+            assert!(run(&doc).refs.iter().all(|u| u.all.is_empty()), "{xs:?}");
+        }
+        // nothing left of the sketch: it says so
+        if let Op::Sketch { sketch, .. } = &mut doc.feature_mut(sk).unwrap().op {
+            *sketch = Sketch::default();
+        }
+        let r = rebuild(&doc, &[], |_| {});
+        assert!(r.features.last().unwrap().error.as_ref().unwrap().contains("Holes has no closed region"), "{:?}", r.features);
+        // picked by itself: a region that isn't there any more is an error, as it always was
+        if let Op::Sketch { sketch, .. } = &mut doc.feature_mut(sk).unwrap().op {
+            *sketch = holes(&[10.0, 20.0]);
+        }
+        if let Op::Extrude { profiles, .. } = &mut doc.feature_mut(cut).unwrap().op {
+            *profiles = vec![Ref::Region { sketch: sk, point: [30.0, 20.0], whole: Whole::No }];
+        }
+        assert!(!doc.to_json().contains("whole"));
+        assert!(rebuild(&doc, &[], |_| {}).features.last().unwrap().error.is_some());
     }
 
     /// Several tools at once give what one at a time gives, and a result that isn't right is not taken.
@@ -4085,7 +4258,7 @@ mod more_feature_tests {
         let s = sketch_rect(&mut doc, 0.0, 0.0, 10.0, 10.0);
         let mut t = Op::new_default("thicken").unwrap();
         if let Op::Thicken { faces, thickness, .. } = &mut t {
-            faces.push(Ref::Region { sketch: s, point: [5.0, 5.0] });
+            faces.push(Ref::Region { sketch: s, point: [5.0, 5.0], whole: crate::doc::Whole::No });
             *thickness = "3".into();
         }
         doc.insert("T".into(), t);
@@ -4127,7 +4300,7 @@ mod more_feature_tests {
         let sk = doc.insert("P".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Front }, sketch: s, frame: Frame::FRONT });
         let mut sw = Op::new_default("sweep").unwrap();
         if let Op::Sweep { profiles, path, .. } = &mut sw {
-            profiles.push(Ref::Region { sketch: sk, point: [10.0, 0.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [10.0, 0.0], whole: crate::doc::Whole::No });
             path.push(Ref::Curve { feature: hid });
         }
         doc.insert("Sw".into(), sw);
@@ -4197,7 +4370,7 @@ mod freeform_tests {
         let mut o = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth, .. } = &mut o {
             for r in &regions {
-                profiles.push(Ref::Region { sketch: sk, point: r.sample.into() });
+                profiles.push(Ref::Region { sketch: sk, point: r.sample.into(), whole: crate::doc::Whole::No });
             }
             *depth = "2".into();
         }
@@ -4955,7 +5128,7 @@ mod projection_tests {
         let sk = doc.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No });
             *depth = "10".into();
         }
         doc.insert("E".into(), e);
@@ -5000,13 +5173,13 @@ mod projection_tests {
         let sk = doc.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No });
             *depth = "20".into();
         }
         doc.insert("E".into(), e);
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [5.0, 25.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [5.0, 25.0], whole: crate::doc::Whole::No });
             *depth = "10".into();
         }
         doc.insert("E2".into(), e);
@@ -5121,7 +5294,7 @@ impl Model<'_> {
             let mut flat = FlatPattern { feature: fid, ..Default::default() };
             for (f, fr) in &faces {
                 tools.push(occ::prism(&Shape::from(f), fr.normal() * if flip { -t } else { t })?);
-                if let Ref::Region { sketch, point } = &profile[0] {
+                if let Ref::Region { sketch, point, .. } = &profile[0] {
                     let (sk, _) = self.sketch(*sketch)?;
                     if let Some(reg) = find_regions(sk).into_iter().find(|g| g.contains(DVec2::from(*point))) {
                         flat.outline.push(reg.outer.poly.iter().map(|p| [p.x, p.y]).collect());
@@ -5296,7 +5469,7 @@ mod face_tests {
         let sk = doc.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Front }, sketch: s, frame: Frame::FRONT });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [2.0, 2.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [2.0, 2.0], whole: crate::doc::Whole::No });
             *depth = "20".into();
         }
         doc.insert("E".into(), e);
@@ -5353,7 +5526,7 @@ mod derived_tests {
         let sk = a.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No });
         }
         a.insert("E".into(), e);
         // studio 1 derives it and moves a copy
@@ -5398,7 +5571,7 @@ mod derived_tests {
             let sk = a.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
             let mut e = Op::new_default("extrude").unwrap();
             if let Op::Extrude { profiles, depth: d, .. } = &mut e {
-                profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+                profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No });
                 *d = depth.into();
             }
             a.insert("E".into(), e);
@@ -5467,7 +5640,7 @@ mod derived_tests {
         let sk = a.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No });
         }
         let eid = a.insert("E".into(), e);
         *STUDIOS.lock().unwrap() = vec![a];
@@ -5532,7 +5705,7 @@ mod derived_tests {
         let sk = a.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No });
         }
         let eid = a.insert("E".into(), e);
         let at = |x: f64| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -5662,7 +5835,7 @@ mod flange_tests {
         let sk = doc.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
         let sm = doc.insert(
             "SM".into(),
-            Op::SheetMetal { profile: vec![Ref::Region { sketch: sk, point: [5.0, 5.0] }], thickness: "2".into(), radius: "2".into(), k_factor: "0.5".into(), depth: "10".into(), flip: false, op: BoolOp::New },
+            Op::SheetMetal { profile: vec![Ref::Region { sketch: sk, point: [5.0, 5.0], whole: crate::doc::Whole::No }], thickness: "2".into(), radius: "2".into(), k_factor: "0.5".into(), depth: "10".into(), flip: false, op: BoolOp::New },
         );
         doc.insert("F".into(), Op::Flange { edges: vec![Ref::Edge { point: [40.0, 15.0, 2.0], name: Default::default() }], length: "10".into(), angle: "90".into(), flip: false, inset: "0".into() });
         let r = rebuild(&doc, &[], |_| {});
@@ -5699,7 +5872,7 @@ mod feature_option_tests {
     fn extrude(doc: &mut Document, sk: FeatId, at: [f64; 2], f: impl FnOnce(&mut Op)) {
         let mut o = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, .. } = &mut o {
-            profiles.push(Ref::Region { sketch: sk, point: at });
+            profiles.push(Ref::Region { sketch: sk, point: at, whole: crate::doc::Whole::No });
         }
         f(&mut o);
         doc.insert("E".into(), o);
@@ -6013,7 +6186,7 @@ mod check_tests {
         let s1 = doc.insert("S".into(), Op::Sketch { plane: top.clone(), sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, op, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: s1, point: [1.0, 1.0] });
+            profiles.push(Ref::Region { sketch: s1, point: [1.0, 1.0], whole: crate::doc::Whole::No });
             *op = BoolOp::New;
         }
         doc.insert("E".into(), e);
@@ -6023,7 +6196,7 @@ mod check_tests {
         let s2 = doc.insert("S2".into(), Op::Sketch { plane: top, sketch: s, frame: Frame::TOP });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, depth, op, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: s2, point: [25.0, 25.0] });
+            profiles.push(Ref::Region { sketch: s2, point: [25.0, 25.0], whole: crate::doc::Whole::No });
             *depth = "5".into();
             *op = BoolOp::Add;
         }
@@ -6062,7 +6235,7 @@ mod sweep_pattern_tests {
             Op::Sketch { sketch, .. } => sketch.curves.iter().map(|c| Ref::SketchCurve { sketch: path, curve: c.id }).collect(),
             _ => unreachable!(),
         };
-        doc.insert("Sweep".into(), Op::Sweep { profiles: vec![Ref::Region { sketch: profile, point: at }], path: curves, op: BoolOp::New });
+        doc.insert("Sweep".into(), Op::Sweep { profiles: vec![Ref::Region { sketch: profile, point: at, whole: crate::doc::Whole::No }], path: curves, op: BoolOp::New });
     }
 
     fn ok(r: &RebuildResult) {
@@ -6166,7 +6339,7 @@ mod sweep_pattern_tests {
         let s = sketch(&mut doc, OriginPlane::Top, |s| polyline(s, &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]));
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, op, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0], whole: crate::doc::Whole::No });
             *op = BoolOp::New;
         }
         let e = doc.insert("Extrude".into(), e);
@@ -6210,7 +6383,7 @@ mod sweep_pattern_tests {
             });
             let mut e = Op::new_default("extrude").unwrap();
             if let Op::Extrude { profiles, op, .. } = &mut e {
-                profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0] });
+                profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0], whole: crate::doc::Whole::No });
                 *op = BoolOp::New;
             }
             doc.insert("Extrude".into(), e);
@@ -6241,8 +6414,8 @@ mod sweep_pattern_tests {
         });
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, op, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0] });
-            profiles.push(Ref::Region { sketch: s, point: [25.0, 5.0] });
+            profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0], whole: crate::doc::Whole::No });
+            profiles.push(Ref::Region { sketch: s, point: [25.0, 5.0], whole: crate::doc::Whole::No });
             *op = BoolOp::New;
         }
         let e = doc.insert("Extrude".into(), e);
@@ -6267,7 +6440,7 @@ mod sweep_pattern_tests {
         let p = doc.insert("Pattern".into(), lp);
         let mut e = Op::new_default("extrude").unwrap();
         if let Op::Extrude { profiles, op, .. } = &mut e {
-            profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0] });
+            profiles.push(Ref::Region { sketch: s, point: [5.0, 5.0], whole: crate::doc::Whole::No });
             *op = BoolOp::New;
         }
         assert_eq!(doc.insert("Extrude".into(), e), e_id);
