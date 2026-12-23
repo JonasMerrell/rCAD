@@ -37,7 +37,7 @@ class ViewTiming {
     fun report(): String {
         if (t0 == 0L) return "Nothing loaded yet."
         val lines = mutableListOf("$what")
-        val names = mapOf("html" to "page arrived from netdash", "loaded" to "page and scripts loaded", "first frame" to "first 3D frame drawn",
+        val names = mapOf("copy" to "this phone's copy of the page opened", "html" to "page arrived", "loaded" to "page and scripts loaded", "first frame" to "first 3D frame drawn",
             "no first frame" to "gave up waiting for a first frame",
             "netdash building" to "netdash started building it (progress page)")
         marks.forEach { (k, v) -> lines += "${secs(v)}  ${names[k] ?: k}" }

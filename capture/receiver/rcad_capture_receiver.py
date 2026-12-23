@@ -38,7 +38,7 @@ try:  # projects, web viewer and Claude chats for the rCAD phone app (installed 
 except ImportError:
     rcad_projects = None
 
-VERSION = "1.3"
+VERSION = "1.4"
 CONFIG_DIR = os.path.expanduser("~/.config/rcad-capture")
 TOKEN_FILE = os.path.join(CONFIG_DIR, "token")
 # Served at /rcad-capture.apk so the phone can install the app from netdash.
@@ -300,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         return [urllib.parse.unquote(p) for p in path.strip("/").split("/") if p]
 
-    def send_file(self, path, ctype, name=None, encoding=None):
+    def send_file(self, path, ctype, name=None, encoding=None, headers=None):
         try:
             f = open(path, "rb")
         except OSError:
@@ -315,6 +315,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Accept-Encoding")
             if name:
                 self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             shutil.copyfileobj(f, self.wfile, 1 << 20)
 
@@ -539,6 +541,8 @@ def main(argv=None):
         return 0
     projects = rcad_projects.Projects(a.projects or None, a.rcad, a.model, a.auth, a.serve_url) if rcad_projects else None
     Handler.app = App(a.root, token, a.also_url, projects)
+    if projects:
+        projects.build_ahead()
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.daemon_threads = True
     print(f"rcad-capture {VERSION} on {a.bind}:{a.port}, saving to {Handler.app.root}", flush=True)

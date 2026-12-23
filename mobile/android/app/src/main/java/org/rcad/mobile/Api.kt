@@ -12,6 +12,7 @@ class ApiException(val code: Int, msg: String) : IOException(msg)
 /** Settings, kept in SharedPreferences. */
 class Prefs(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val cache = context.applicationContext.cacheDir
 
     /** netdash addresses, tried in order (home LAN first, then e.g. a VPN address). */
     var urls: List<String>
@@ -20,7 +21,11 @@ class Prefs(context: Context) {
 
     var token: String
         get() = sp.getString("token", "") ?: ""
-        set(v) = sp.edit().putString("token", v.trim()).apply()
+        set(v) {
+            // paired with another computer (or again): the pages kept from the last one go
+            if (v.trim() != token) java.io.File(cache, PageCache.DIR).deleteRecursively()
+            sp.edit().putString("token", v.trim()).apply()
+        }
 
     var lastGoodUrl: String
         get() = sp.getString("lastGoodUrl", "") ?: ""
@@ -130,6 +135,9 @@ class Api(val base: String, val token: String) {
     /** The viewer page's address (the web view sends no headers on its own, so the token goes in the query). */
     /** The page showing one tab; [sel] is the tab as a query ("studio=0", "cam=1&page=sheet"). */
     fun viewUrl(doc: String, sel: String): String = "$base/api/doc/${enc(doc)}/view?t=${enc(token)}&$sel"
+
+    /** The same page for a request that sends the token as a header. */
+    fun viewPath(doc: String, sel: String): String = "/api/doc/${enc(doc)}/view?$sel"
 
     companion object {
         fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")

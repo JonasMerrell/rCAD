@@ -16,9 +16,17 @@ token as the Capture app). Standard library only.
                                             a "solving" page that reloads itself until the result
                                             pictures are ready), pcb (board top and bottom,
                                             schematic and circuit waveforms; page "3d" the board
-                                            in 3D)
+                                            in 3D). While the document has moved on from the last page
+                                            made, that one comes at once and a new one is built: the
+                                            page asks view/state and swaps it in (rcad_pages.PAGE_JS).
+                                            ETag, and 304 for If-None-Match
+    GET  /api/doc/<id>/view/state?[<kind>=N][&page=P]&have=<key>[&retry=1]
+                                            what the page with that key is now: {"state": "current",
+                                            "building" (seconds, progress), "ready" (a newer page is
+                                            there), "failed" (error; retry=1 tries again) or "gone"}
     GET  /api/doc/<id>/tree[?<kind>=N][&page=P]
-                                            what the phone lists beside that page: the feature tree,
+                                            what the phone lists beside that page ("stale": true beside
+                                            an out-of-date one): the feature tree,
                                             an assembly's instances and mates, or (other kinds)
                                             "sections" of rows plus the tab's other "pages"
     GET  /api/doc/<id>/chats/<chat>         a saved chat (the same .rcad-chats the editor uses)
@@ -91,7 +99,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -100,6 +110,9 @@ import urllib.parse
 import urllib.request
 import zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rcad_pages  # noqa: E402  (installed next to this file)
+
 try:  # printing from the phone: the filament hub, the Trad Rack lanes, orca-slice (installed next to this file)
     import rcad_print
 except ImportError:
@@ -107,6 +120,7 @@ except ImportError:
 
 DOC_MARK = b'"cad-rust-app/'
 SKIP_DIRS = {"target", "node_modules", "__pycache__", "rcad-scan"}
+STOPPED = "stopped: the document changed"  # _run_script, when its `watch` says so
 MAX_DEPTH = 8  # folders of projects (CNC/Fixtures/<project>), then the project's own folders
 MOVES_FILE = ".rcad-moves.json"  # rcad serve's record of moved projects' old document paths
 CACHE_DIR = os.path.expanduser("~/.cache/rcad-mobile")
@@ -115,8 +129,8 @@ EXPORT_TIMEOUT = 15 * 60
 # a background build has no request waiting on it: give a first import of a big STEP file time
 # (it is stored in rCAD's build cache as soon as it is built, so it is slow only once)
 BACKGROUND_TIMEOUT = 60 * 60
-# bump when what a cached page holds changes
-VIEW_VERSION = 5
+# bump when what a cached page holds changes (the script put in it counts by itself)
+VIEW_VERSION = "6-" + rcad_pages.digest(rcad_pages.PAGE_JS)[:8]
 # tab kinds a page can show, by query parameter, and their list in the workspace file
 TAB_KINDS = {"studio": "studios", "assembly": "assemblies", "cam": "cams", "drawing": "drawings", "simulation": "simulations", "pcb": "pcbs"}
 # kinds whose page can take minutes (an FEA solve, a big assembly opened the first time): built in the
@@ -539,6 +553,16 @@ class Job:
             return self.events[after:], len(self.events), self.done
 
 
+class Build:
+    """A page being made."""
+
+    def __init__(self, wanted=True):
+        self.t0 = time.time()
+        self.done = threading.Event()
+        self.error = None
+        self.wanted = wanted  # someone is waiting for it (not: made ahead)
+
+
 class Projects:
     def __init__(self, roots=None, rcad=None, model=None, auth=None, serve_url=None):
         roots = roots or default_roots()
@@ -553,9 +577,11 @@ class Projects:
         self.info_cache = {}  # path -> (mtime, size, info)
         self.hash_cache = {}  # path -> (mtime, size, sha256) for etags
         self.export_locks = {}
-        self.building = {}  # cache key -> start time, for background builds
-        self.build_done = {}  # cache key -> Event set when its background build ends
-        self.build_errors = {}  # cache key -> error of a background build that failed
+        self.building = {}  # page key -> Build, for the pages being made
+        self.build_errors = {}  # page key -> error of a build that failed
+        self.indexes = rcad_pages.Indexes()
+        self.version = rcad_pages.RcadVersion()
+        self.slots = rcad_pages.Slots(CACHE_DIR)
         self.gh_status = None  # (time, `rcad github status`)
         self.gh_device = None  # (device code, expiry) of a sign-in under way
 
@@ -659,9 +685,11 @@ class Projects:
             return hit[2]
         try:
             with open(path) as f:
+                st = os.fstat(f.fileno())
                 ws = json.load(f)
         except (OSError, ValueError):
             return None
+        self.indexes.remember(path, st, ws)
         if "studios" in ws:
             studios = [s for s in ws.get("studios") or [] if isinstance(s, dict)]
             info = {
@@ -779,9 +807,10 @@ class Projects:
 
     # ---------------------------------------------------------------- viewer
 
-    def _run_script(self, rcad, steps, cwd, timeout, results=None, stderr_path=None, stop_on_error=False):
+    def _run_script(self, rcad, steps, cwd, timeout, results=None, stderr_path=None, stop_on_error=False, low=False, watch=None):
         """Run tool calls with `rcad run`; an error text, or None. `results` (a list) gets each step's result.
-        With `stderr_path`, rcad's progress lines go to that file as they come."""
+        With `stderr_path`, rcad's progress lines go to that file as they come. `low`: on idle CPU time only.
+        `watch(tool)` is asked after each step, and with None twice a second; True stops the run (`STOPPED`)."""
         # rCAD's kernel gives up on one Part Studio after 10 minutes unless told otherwise: let a
         # long build (a big STEP import) run as long as the whole run may
         env = dict(os.environ, RCAD_KERNEL_TIMEOUT=str(int(timeout)))
@@ -790,47 +819,81 @@ class Projects:
             json.dump(steps, f)
         try:
             # no --stop-on-error: a document whose features fail still opens and exports
-            if stderr_path:
-                with open(stderr_path, "w") as ef:
-                    r = subprocess.run([rcad, "run", sp], cwd=cwd, stdout=subprocess.PIPE, stderr=ef, text=True, timeout=timeout, env=env)
-                r.stderr = _tail(stderr_path, 2000)
-            else:
-                cmd = [rcad, "run", "--stop-on-error", sp] if stop_on_error else [rcad, "run", sp]
-                r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
-        except subprocess.TimeoutExpired:
-            return "rcad took too long"
+            cmd = [rcad, "run", "--stop-on-error", sp] if stop_on_error else [rcad, "run", sp]
+            out, code, err = self._run_lines(rcad_pages.low_priority() + cmd if low else cmd, cwd, timeout, env, stderr_path or sp + ".err", watch)
         except OSError as e:
             return f"could not run rcad: {e}"
         finally:
-            os.unlink(sp)
-        out = []
-        for ln in r.stdout.splitlines():
-            try:
-                v = json.loads(ln)
-            except ValueError:
-                continue
-            if isinstance(v, dict) and "tool" in v:
-                out.append(v)
+            for p in (sp, sp + ".err"):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+        if err:
+            return err
         if results is not None:
             results.extend(out)
-        if r.returncode != 0:
+        if code:
             # the first step that failed outright (not one that only reports failing features)
             hard = [v["error"] for v in out if isinstance(v.get("error"), str)]
             if hard:
                 return hard[0]
             if not out:
-                return r.stderr.strip()[-400:] or f"rcad failed ({r.returncode})"
+                return code
         return None
 
+    @staticmethod
+    def _run_lines(cmd, cwd, timeout, env, stderr_path, watch):
+        """Run `cmd`, reading the steps it prints as they come: (steps, what it says if it failed or
+        None, why it was stopped or None)."""
+        out, stop = [], []
+        with open(stderr_path, "w") as ef:
+            # its own session, so stopping it takes along whatever it started
+            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=ef, text=True, env=env, start_new_session=True)
+
+        def kill(why):
+            stop.append(why)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        def read():
+            for ln in p.stdout:
+                try:
+                    v = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(v, dict) and "tool" in v:
+                    out.append(v)
+                    if watch and not stop and watch(v["tool"]):
+                        kill(STOPPED)
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                p.wait(0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if stop:
+                    continue
+                if time.monotonic() > end:
+                    kill("rcad took too long")
+                elif watch and watch(None):
+                    kill(STOPPED)
+        reader.join(10)
+        if stop:
+            return out, None, stop[0]
+        return out, (_tail(stderr_path, 2000).strip()[-400:] or f"rcad failed ({p.returncode})") if p.returncode else None, None
+
     def _page_key(self, path, kind, index, page):
-        """The cache key and page path for one tab of a document as it is now."""
-        st = os.stat(path)
+        """The key, page file and name of one tab of a document as it is now (rcad_pages: what counts).
+        A Simulation tab's pages (3D and pictures) come from one solve, so they share a key."""
+        page = "" if kind in SHARED_BUILD_KINDS else page
         sel = f"{kind}{index}{'-' + page if page else ''}"
-        try:  # a new rcad build can change the page (it is compiled in), so it is part of the key
-            built = os.stat(self.rcad).st_mtime_ns
-        except OSError:
-            built = 0
-        key = hashlib.sha256(f"{path}\0{st.st_mtime_ns}\0{st.st_size}\0{sel}\0{VIEW_VERSION}\0{built}".encode()).hexdigest()[:24]
+        version, _ = self.version.of(self.rcad)
+        key = rcad_pages.digest(path, sel, VIEW_VERSION, version, self.indexes.tab(path, kind, index))[:24]
         return key, os.path.join(CACHE_DIR, f"{key}.html"), sel
 
     def _check(self, did, kind, index, page):
@@ -848,39 +911,123 @@ class Projects:
             return None, 0, "", "no such tab"
         return path, index, re.sub(r"[^a-z0-9]", "", page or "")[:16], None
 
+    @staticmethod
+    def _have(out):
+        """Whether the page file `out` is there, with its tree."""
+        return os.path.isfile(out) and os.path.isfile(out[:-5] + ".tree.json")
+
+    def _last_page(self, path, sel, page):
+        """The newest page made of a tab, whatever the document is now, or None."""
+        key = self.slots.get(path, sel).get("key")
+        out = os.path.join(CACHE_DIR, f"{key}.html")
+        return self._companion(out, page) if key and self._have(out) else None
+
     def view(self, did, kind="studio", index=0, page=""):
-        """Path of the page showing one tab of a document (made with rCAD when the document changed),
-        or (None, error). The same run writes what the phone lists beside it (see `tree`). For a
-        kind in BACKGROUND_KINDS the error is "building" while rCAD works on it (see `progress`)."""
+        """Path of the page showing one tab of a document, or (None, error). When the document moved
+        on since the tab's last page was made, that one: it says so itself (rcad_pages.PAGE_JS) while
+        the new one is built in the background. With no page at all yet, rCAD makes it now; for a kind
+        in BACKGROUND_KINDS the error is "building" while it works on it (see `progress`). The same run
+        writes what the phone lists beside it (see `tree`)."""
         path, index, page, err = self._check(did, kind, index, page)
         if err:
             return None, err
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        # a Simulation tab's pages (3D and pictures) come from one solve, so they share one build
-        shared = kind in SHARED_BUILD_KINDS
-        key, out, sel = self._page_key(path, kind, index, "" if shared else page)
-        if os.path.isfile(out) and os.path.isfile(out[:-5] + ".tree.json"):
-            return self._companion(out, page) if shared else out, None
-        if kind in BACKGROUND_KINDS:
+        for _ in range(4):
+            key, out, sel = self._page_key(path, kind, index, page)
+            slot = self.slots.put(path, sel, kind=kind, index=index, page="" if kind in SHARED_BUILD_KINDS else page, viewed=time.time())
+            if self._have(out):
+                rcad_pages.used(out)
+                if slot.get("key") != key:
+                    self.slots.put(path, sel, key=key)  # back to how it was: this page is the newest again
+                return self._companion(out, page), None
             with self.lock:
-                err = self.build_errors.pop(key, None)
-                if err:
-                    return None, err  # shown once; asking again tries again
-                if key not in self.building:
-                    self.building[key] = time.time()
-                    self.build_done[key] = threading.Event()
-                    threading.Thread(target=self._build_bg, args=(path, kind, index, "" if shared else page, key, out, sel), daemon=True).start()
-                done = self.build_done.get(key)
+                failed = self.build_errors.pop(key, None)
+            old = self._last_page(path, sel, page)
+            if old:
+                self._start(path, kind, index, page, key, out, sel)
+                rcad_pages.used(os.path.join(CACHE_DIR, slot["key"] + ".html"))
+                return old, None
+            if failed:
+                return None, failed  # shown once; asking again tries again
+            b = self._start(path, kind, index, page, key, out, sel)
             # most pages build in a second or two: wait for those rather than show the progress page
-            if done and done.wait(max(0.0, QUICK_WAIT - (time.time() - self.building.get(key, time.time())))):
+            wait = max(0.0, QUICK_WAIT - (time.time() - b.t0)) if kind in BACKGROUND_KINDS else BACKGROUND_TIMEOUT
+            if not b.done.wait(wait):
+                return None, "building"
+            if b.error:
                 with self.lock:
-                    err = self.build_errors.pop(key, None)
-                if err:
-                    return None, err
-                if os.path.isfile(out) and os.path.isfile(out[:-5] + ".tree.json"):
-                    return self._companion(out, page) if shared else out, None
-            return None, "building"
-        return self._build(path, kind, index, page, key, out, sel)
+                    self.build_errors.pop(key, None)
+                return None, b.error
+            if self._have(out):
+                return self._companion(out, page), None
+            # the document changed as rCAD opened it: build it as it is now
+        return None, "building" if kind in BACKGROUND_KINDS else "the document keeps changing: try again in a moment"
+
+    def state(self, did, kind="studio", index=0, page="", have="", retry=False):
+        """What the page with the key `have` is now (GET view/state)."""
+        path, index, page, err = self._check(did, kind, index, page)
+        if err:
+            return {"state": "gone", "error": err}
+        key, out, sel = self._page_key(path, kind, index, page)
+        if have == key:
+            return {"state": "current", "key": key}
+        if self._have(out):
+            return {"state": "ready", "key": key}
+        with self.lock:
+            err = self.build_errors.get(key)
+            if err and retry:
+                err = self.build_errors.pop(key) and None
+        if err:
+            return {"state": "failed", "key": key, "error": err}
+        self._start(path, kind, index, page, key, out, sel)
+        secs, line = self._progress(key, out, kind)
+        return {"state": "building", "key": key, "seconds": int(secs), "progress": line}
+
+    def _start(self, path, kind, index, page, key, out, sel):
+        """The build of a page someone is waiting for: the one under way, or a new one."""
+        with self.lock:
+            b = self.building.get(key)
+            if b:
+                b.wanted = True
+                return b
+            b = self.building[key] = Build()
+        threading.Thread(target=self._build_bg, args=(path, kind, index, page, key, out, sel, b), daemon=True).start()
+        return b
+
+    def build_ahead(self):
+        """Keep the tabs the phone looks at ready (called by the service, not by tests of single routes)."""
+        self.ahead = rcad_pages.Ahead(self)
+        self.ahead.start()
+
+    def someone_waits(self):
+        with self.lock:
+            return any(b.wanted for b in self.building.values())
+
+    def page_due(self, slot):
+        """For building ahead (rcad_pages.Ahead), a tab the phone looked at: ("current", None),
+        ("busy", None), or with a function that makes its page: "missing", or "refresh" when the page
+        is right but another build of the same rCAD version made it."""
+        path, kind, index, page = slot["path"], slot["kind"], slot["index"], slot["page"]
+        if not self.rcad or not os.path.isfile(path):
+            return "busy", None
+        key, out, sel = self._page_key(path, kind, index, page)
+        have = self._have(out)
+        if have and (slot.get("key") != key or slot.get("rcad") == self.version.of(self.rcad)[1]):
+            return "current", None
+        with self.lock:
+            if key in self.building or key in self.build_errors or path in self.busy:
+                return "busy", None
+        n = len((self.info(path) or {}).get(TAB_KINDS[kind]) or [])
+        if index >= n:
+            return "busy", None  # the tab is gone
+
+        def build():
+            b = Build(wanted=False)
+            with self.lock:
+                if key in self.building:
+                    return
+                self.building[key] = b
+            self._build_bg(path, kind, index, page, key, out, sel, b, again=have)
+        return "refresh" if have else "missing", build
 
     def gzipped(self, out):
         """A gzip copy of a cached page beside it (made once; a big assembly's page halves), or None
@@ -914,93 +1061,149 @@ class Projects:
         other = out[:-5] + f".{page}.html"
         return other if os.path.isfile(other) else out
 
-    def _build_bg(self, path, kind, index, page, key, out, sel):
+    def _build_bg(self, path, kind, index, page, key, out, sel, b, again=False):
         try:
-            _, err = self._build(path, kind, index, page, key, out, sel, stderr_path=out[:-5] + ".progress", timeout=BACKGROUND_TIMEOUT)
+            err = self._build(path, kind, index, page, key, out, sel, b, again)
         except Exception as e:  # keep the receiver up whatever happens
             err = f"{type(e).__name__}: {e}"
         with self.lock:
             self.building.pop(key, None)
-            if err:
+            if err and err != STOPPED and not again:
+                b.error = err
+                while len(self.build_errors) > 200:
+                    self.build_errors.pop(next(iter(self.build_errors)))
                 self.build_errors[key] = err
-            done = self.build_done.pop(key, None)
-        if done:
-            done.set()
+        b.done.set()
 
     def progress(self, did, kind="studio", index=0, page=""):
         """For a page being built in the background: (seconds so far, rCAD's last progress line)."""
         path, index, page, err = self._check(did, kind, index, page)
         if err:
             return 0, ""
-        key, out, _ = self._page_key(path, kind, index, "" if kind in SHARED_BUILD_KINDS else page)
+        key, out, _ = self._page_key(path, kind, index, page)
+        return self._progress(key, out, kind)
+
+    def _progress(self, key, out, kind):
         with self.lock:
-            t0 = self.building.get(key)
+            b = self.building.get(key)
         lines = [ln.strip() for ln in re.split(r"[\r\n]+", _tail(out[:-5] + ".progress", 600)) if ln.strip()]
         if kind != "simulation":
             # rCAD's own progress lines, not the modelling kernel's messages
             lines = [ln for ln in lines if ln.startswith("Building ")]
-        return (time.time() - t0 if t0 else 0), (lines[-1] if lines else "")
+        return (time.time() - b.t0 if b else 0), (lines[-1] if b and lines else "")
 
-    def _build(self, path, kind, index, page, key, out, sel, stderr_path=None, timeout=EXPORT_TIMEOUT):
-        with self.lock:
-            lk = self.export_locks.setdefault(key, threading.Lock())
-        with lk:
-            if os.path.isfile(out) and os.path.isfile(out[:-5] + ".tree.json"):
-                return out, None
+    def _build(self, path, kind, index, page, key, out, sel, b, again=False):
+        """Make a page with rCAD; an error, or None (then it is there, unless the document changed as
+        rCAD opened it: `STOPPED`). `b.wanted`: someone is waiting; if not, it runs on idle CPU time and
+        stops when the document moves on. `again`: make it even though it is there."""
+        if self._have(out) and not again:
+            return None
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        try:
+            with open(path) as f:
+                ws = json.load(f)
+        except (OSError, ValueError):
+            ws = {}
+        tmp = out + ".tmp.html"
+        if kind in SHARED_BUILD_KINDS:
+            page = ""
+        steps, finish = page_steps(kind, index, page, tmp, ws if isinstance(ws, dict) else {})
+        steps.insert(0, {"tool": "open_document", "args": {"path": path}})
+        seen = [os.stat(path).st_mtime_ns]
+
+        def moved_on():
             try:
-                with open(path) as f:
-                    ws = json.load(f)
+                now = os.stat(path).st_mtime_ns
+                if now == seen[0]:
+                    return False
+                if self._page_key(path, kind, index, page)[0] != key:
+                    return True
+                seen[0] = now
             except (OSError, ValueError):
-                ws = {}
-            tmp = out + ".tmp.html"
-            steps, finish = page_steps(kind, index, page, tmp, ws if isinstance(ws, dict) else {})
-            steps.insert(0, {"tool": "open_document", "args": {"path": path}})
-            results = []
-            err = self._run_script(self.rcad, steps, os.path.dirname(path), timeout, results, stderr_path)
-            by = {}
-            for v in results:
-                if isinstance(v.get("result"), dict):
-                    by[v["tool"]] = v["result"]
-            tree = finish(by, tmp)
-            if not os.path.isfile(tmp):
-                return None, err or "rcad wrote no page"
-            with open(out[:-5] + ".tree.json", "w") as f:
-                json.dump(tree, f)
-            for n in os.listdir(os.path.dirname(tmp)):
-                # other pages the same run wrote: <tmp>.<page>.html
-                pre = os.path.basename(tmp) + "."
-                if n.startswith(pre) and n.endswith(".html"):
-                    os.replace(os.path.join(os.path.dirname(tmp), n), out[:-5] + "." + n[len(pre):])
-            os.replace(tmp, out)
-            self._prune_cache(path, sel, out)
-        return out, None
+                return True
+            return False
+
+        def watch(tool):
+            # what rCAD read is what the key says only if that still held once it had read it; a page
+            # for nobody is dropped when it goes out of date, one someone waits for is finished
+            return moved_on() if tool == "open_document" or (tool is None and not b.wanted) else False
+        build = self.version.of(self.rcad)[1]
+        results = []
+        err = self._run_script(self.rcad, steps, os.path.dirname(path), BACKGROUND_TIMEOUT if kind in BACKGROUND_KINDS else EXPORT_TIMEOUT,
+                               results, out[:-5] + ".progress", low=not b.wanted, watch=watch)
+        if err == STOPPED:
+            self._remove_parts(tmp)
+            return err
+        by = {}
+        for v in results:
+            if isinstance(v.get("result"), dict):
+                by[v["tool"]] = v["result"]
+        tree = finish(by, tmp)
+        if not os.path.isfile(tmp):
+            self._remove_parts(tmp)
+            return err or "rcad wrote no page"
+        made = time.time()
+        with open(out[:-5] + ".tree.json.tmp", "w") as f:
+            json.dump(tree, f)
+        os.replace(out[:-5] + ".tree.json.tmp", out[:-5] + ".tree.json")
+        for n in os.listdir(CACHE_DIR):
+            # other pages the same run wrote: <tmp>.<page>.html
+            pre = os.path.basename(tmp) + "."
+            if n.startswith(pre) and n.endswith(".html"):
+                self._put_page(os.path.join(CACHE_DIR, n), out[:-5] + "." + n[len(pre):], key, made)
+        self._put_page(tmp, out, key, made)
+        self.slots.put(path, sel, kind=kind, index=index, page=page, key=key, made=int(made), secs=round(made - b.t0, 1), rcad=build)
+        self._prune_cache(key)
+        return None
+
+    @staticmethod
+    def _put_page(tmp, out, key, made):
+        """Put a page rCAD wrote in its place, with the script every page carries."""
+        with open(tmp, encoding="utf-8", errors="surrogateescape") as f:
+            html = f.read()
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(rcad_pages.with_script(html, key, made))
+        try:
+            os.unlink(out + ".gz")
+        except OSError:
+            pass
+        os.replace(tmp, out)
+
+    @staticmethod
+    def _remove_parts(tmp):
+        for n in os.listdir(os.path.dirname(tmp)):
+            if n.startswith(os.path.basename(tmp)):
+                try:
+                    os.unlink(os.path.join(os.path.dirname(tmp), n))
+                except OSError:
+                    pass
 
     def tree(self, did, kind="studio", index=0, page=""):
         """What the phone lists beside the page: see `view`."""
-        if kind in SHARED_BUILD_KINDS:
-            page = ""  # one tree for all the pages of the build
         out, err = self.view(did, kind, index, page)
         if err == "building":
             secs, line = self.progress(did, kind, index, page)
             return {"kind": kind, "building": True, "seconds": int(secs), "progress": line}, None
         if not out:
             return None, err
+        # one tree for all the pages of a build: <key>[.<page>].html, <key>.tree.json
+        key = os.path.basename(out).split(".", 1)[0]
         try:
-            with open(out[:-5] + ".tree.json") as f:
-                return json.load(f), None
+            with open(os.path.join(CACHE_DIR, key + ".tree.json")) as f:
+                t = json.load(f)
         except (OSError, ValueError) as e:
             return None, str(e)
+        path, index, page, err = self._check(did, kind, index, page)
+        if not err and self._page_key(path, kind, index, page)[0] != key and isinstance(t, dict):
+            t["stale"] = True
+        return t, None
 
-    def _prune_cache(self, path, sel, keep):
-        """Keep the cache small: pages older than a week go."""
-        cutoff = time.time() - 7 * 86400
-        for n in os.listdir(CACHE_DIR):
-            p = os.path.join(CACHE_DIR, n)
-            try:
-                if p != keep and os.path.getmtime(p) < cutoff:
-                    os.unlink(p)
-            except OSError:
-                pass
+    def _prune_cache(self, key):
+        """Keep the cache small: the pages used least recently go."""
+        with self.lock:
+            keep = {key, *self.building}
+        rcad_pages.prune(CACHE_DIR, keep)
+        self.slots.forget(time.time() - rcad_pages.CACHE_KEEP_DAYS * 86400, lambda k: bool(k) and os.path.isfile(os.path.join(CACHE_DIR, f"{k}.html")))
 
     # ---------------------------------------------------------------- chats
 
@@ -1179,6 +1382,9 @@ class Projects:
             if not (isinstance(at, list) and len(at) == 3 and all(isinstance(v, (int, float)) for v in at)):
                 return 400, {"error": "give at: [x, y, z]"}
             args["at"], args["normal"] = at, normal
+            # the page it was picked on (the app sends its key): a spot on an older model means nothing on this one
+            if body.get("view") and body["view"] != self._page_key(path, "studio", args["studio"], "")[0]:
+                return 409, {"error": "the model changed since that view was made: place the note on the new one"}
         else:
             if not isinstance(body.get("id"), int):
                 return 400, {"error": "give the note's id"}
@@ -2419,6 +2625,9 @@ def handle(h, method, p, projects, body=None):
             return True
         kind, index = next(((k, qi(k)) for k in TAB_KINDS if qi(k) is not None), ("studio", 0))
         page = (q.get("page") or [""])[0]
+        if method == "GET" and p[3:] == ["view", "state"]:
+            h.send_json(200, projects.state(did, kind, index, page, (q.get("have") or [""])[0], "retry" in q))
+            return True
         if method == "GET" and p[3:] == ["view"]:
             out, err = projects.view(did, kind, index, page)
             if err == "building":
@@ -2428,11 +2637,21 @@ def handle(h, method, p, projects, body=None):
             if not out:
                 h.send_json(404 if err in ("no such document", "no such tab") else 500, {"error": err})
                 return True
+            # (its key, and when it was made: the same tab can be made again by a newer rCAD)
+            tag = f"{os.path.basename(out)[:-5]}-{os.stat(out).st_mtime_ns:x}"
+            # not for the web view's own cache: it would keep the address, which has the token in it
+            heads = {"ETag": f'"{tag}"', "Cache-Control": "no-store"}
+            if _tag(h.headers.get("If-None-Match")) == tag:
+                h.send_response(304)
+                for k, v in heads.items():
+                    h.send_header(k, v)
+                h.end_headers()
+                return True
             gz = projects.gzipped(out) if "gzip" in (h.headers.get("Accept-Encoding") or "") else None
             if gz:
-                h.send_file(gz, "text/html; charset=utf-8", encoding="gzip")
+                h.send_file(gz, "text/html; charset=utf-8", encoding="gzip", headers=heads)
             else:
-                h.send_file(out, "text/html; charset=utf-8")
+                h.send_file(out, "text/html; charset=utf-8", headers=heads)
             return True
         if method == "GET" and p[3:] == ["tree"]:
             t, err = projects.tree(did, kind, index, page)

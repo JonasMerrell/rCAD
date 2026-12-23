@@ -26,7 +26,12 @@ STUB = textwrap.dedent('''\
     #!/usr/bin/env python3
     import json, os, sys, time
     a = sys.argv[1:]
+    here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    if a[0] == "--version":
+        print("rcad 9.9.9")
+        sys.exit(0)
     if a[0] == "run":
+        open(os.path.join(here, "runs.log"), "a").write("%d\\n" % os.getpid())
         steps = json.load(open(a[-1]))
         doc, cur = None, 0
         for s in steps:
@@ -38,6 +43,12 @@ STUB = textwrap.dedent('''\
             elif t == "save_document":
                 json.dump(doc, open(args["path"], "w"), indent=2)
             elif t == "export_web":
+                if os.path.exists(os.path.join(here, "slow")):  # until the test lets it go on
+                    while os.path.exists(os.path.join(here, "slow")):
+                        time.sleep(0.02)
+                if os.path.exists(os.path.join(here, "fail")):
+                    print(json.dumps({"tool": t, "error": "the kernel gave up"}))
+                    sys.exit(1)
                 if "assembly" in args and os.environ.get("STUB_SLOW_EXPORT"):
                     sys.stderr.write("Message_Alert: some kernel chatter\\n")
                     sys.stderr.write("Building Part Studio \u201cBody\u201d (1 of 2)\\n"); sys.stderr.flush()
@@ -427,7 +438,7 @@ class ProjectsTest(unittest.TestCase):
             if "Solving" not in page:
                 break
             time.sleep(0.2)
-        self.assertEqual(page, "<html>3D result</html>")
+        self.assertTrue(page.startswith("<html>3D result</html>"), page[:80])
         # the pictures come from the same solve: no new build
         st, page = self.req("GET", f"/api/doc/{did}/view?simulation=0&page=pictures", raw=True)
         self.assertIn('"label": "Stress"', page)
