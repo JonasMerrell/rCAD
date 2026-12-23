@@ -4,6 +4,9 @@
 // the last failure is available from ex_last_error().
 #pragma once
 #include "rust/cxx.h"
+#ifdef RCAD_ERROR_HANDLER
+#include "error_handler.hxx"
+#endif
 #include <memory>
 #include <string>
 

@@ -43,8 +43,6 @@ fn main() {
 
     let occt_config = OcctConfig::detect();
 
-    println!("cargo:rustc-link-search=native={}", occt_config.library_dir.to_str().unwrap());
-
     let lib_type = if occt_config.is_dynamic { "dylib" } else { "static" };
     for lib in OCCT_LIBS {
         println!("cargo:rustc-link-lib={lib_type}={lib}");
@@ -108,6 +106,19 @@ fn main() {
         build.define("OCC_CONVERT_SIGNALS", "TRUE");
     }
 
+    // OCCT's list of open try blocks, per thread instead of behind one lock (see include/error_handler.hxx)
+    if !is_windows && !occt_config.is_dynamic {
+        match without_error_handler(&occt_config, || build.get_archiver()) {
+            Ok(dir) => {
+                // searched before OCCT's own folder, which is only added below
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                build.define("RCAD_ERROR_HANDLER", "TRUE");
+            }
+            Err(e) => println!("cargo:warning=OCCT's own Standard_ErrorHandler is used, booleans are slower on many cores: {e}"),
+        }
+    }
+    println!("cargo:rustc-link-search=native={}", occt_config.library_dir.to_str().unwrap());
+
     if let "windows" = std::env::consts::OS {
         let current = std::env::current_dir().unwrap();
         build.include(current.parent().unwrap());
@@ -140,9 +151,31 @@ fn main() {
     for bridge in rust_bridges {
         println!("cargo:rerun-if-changed={bridge}");
     }
-    for header in ["include/extra.hxx"] {
+    for header in ["include/extra.hxx", "include/error_handler.hxx"] {
         println!("cargo:rerun-if-changed={header}");
     }
+}
+
+/// A folder with a copy of OCCT's libTKernel.a without Standard_ErrorHandler, which include/error_handler.hxx
+/// defines instead.
+fn without_error_handler(occt: &OcctConfig, archiver: impl Fn() -> std::process::Command) -> Result<std::path::PathBuf, String> {
+    let dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tkernel");
+    let lib = dir.join("libTKernel.a");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&lib);
+    std::fs::copy(occt.library_dir.join("libTKernel.a"), &lib).map_err(|e| format!("libTKernel.a: {e}"))?;
+    let member = "Standard_ErrorHandler.cxx.o";
+    let ar = |op: &str| {
+        let o = archiver().arg(op).arg(&lib).args((op == "d").then_some(member)).output().map_err(|e| format!("ar: {e}"))?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned()).ok_or_else(|| String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let has = |list: &str| list.lines().any(|l| l.trim() == member);
+    let ok = has(&ar("t")?) && ar("d").is_ok() && !has(&ar("t")?);
+    if !ok {
+        let _ = std::fs::remove_file(&lib);
+        return Err(format!("no {member} to leave out of libTKernel.a"));
+    }
+    Ok(dir)
 }
 
 struct OcctConfig {
