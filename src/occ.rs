@@ -18,7 +18,7 @@ fn take(p: UniquePtr<ffi::topo_ds::TopoDS_Shape>, what: &str) -> R<Shape> {
     Ok(Shape::from_shape(&p))
 }
 
-fn list<'a>(shapes: impl IntoIterator<Item = &'a ffi::topo_ds::TopoDS_Shape>) -> UniquePtr<ffi::top_tools::TopTools_ListOfShape> {
+pub(crate) fn list<'a>(shapes: impl IntoIterator<Item = &'a ffi::topo_ds::TopoDS_Shape>) -> UniquePtr<ffi::top_tools::TopTools_ListOfShape> {
     let mut l = ffi::top_tools::new_list_of_shape();
     for s in shapes {
         l.pin_mut().Append(s);
@@ -275,6 +275,11 @@ pub fn copy(s: &Shape) -> R<Shape> {
     take(ex::ex_copy(&s.inner), "copy")
 }
 
+/// Volume of the shape's closed shells.
+pub fn volume(s: &Shape) -> f64 {
+    ex::ex_volume(&s.inner)
+}
+
 pub fn is_valid(s: &Shape) -> bool {
     ex::ex_is_valid(&s.inner)
 }
@@ -340,7 +345,13 @@ pub struct FaceAt {
 }
 
 pub fn face_at(f: &Shape, p: DVec3) -> R<FaceAt> {
-    let v = ex::ex_face_at(&f.inner, p.x, p.y, p.z);
+    face_at_near(f, p, 0.0)
+}
+
+/// As `face_at`, for a point known to be about on the face: a nearest point found close by (within `near`) is
+/// taken without searching the whole of a free-form surface.
+pub fn face_at_near(f: &Shape, p: DVec3, near: f64) -> R<FaceAt> {
+    let v = ex::ex_face_at_near(&f.inner, p.x, p.y, p.z, near);
     if v.len() < 7 {
         return Err(last_err("face query"));
     }
@@ -381,6 +392,11 @@ pub fn distance(a: &Shape, b: &Shape) -> R<(f64, DVec3, DVec3)> {
     Ok((v[0], DVec3::new(v[1], v[2], v[3]), DVec3::new(v[4], v[5], v[6])))
 }
 
+/// Whether an ellipse between two faces is left in two pieces (OpenCascade doesn't join those).
+pub fn conic_split(s: &Shape) -> bool {
+    ex::ex_conic_split(&s.inner)
+}
+
 pub fn is_same(a: &Shape, b: &Shape) -> bool {
     ex::ex_is_same(&a.inner, &b.inner)
 }
@@ -390,11 +406,26 @@ pub fn bbox(s: &Shape, optimal: bool) -> Option<(DVec3, DVec3)> {
     (v.len() == 6).then(|| (DVec3::new(v[0], v[1], v[2]), DVec3::new(v[3], v[4], v[5])))
 }
 
+/// Whether `r` has the material the fuse (op 0) or cut (1) of `args` with `tools` should have, looked at
+/// beside a point of every face of the inputs.
+pub fn boolean_agrees(r: &Shape, args: &[&Shape], tools: &[&Shape], op: i32) -> bool {
+    ex::ex_boolean_agrees(&r.inner, &list(args.iter().map(|s| &*s.inner)), &list(tools.iter().map(|s| &*s.inner)), op)
+}
+
 /// op 0 fuse, 1 cut, 2 common of all `args` with all `tools`.
 pub fn boolean_n(args: &[&Shape], tools: &[&Shape], op: i32, fuzzy: f64, unify: bool) -> R<Shape> {
+    boolean_n_with(args, tools, op, fuzzy, unify, false)
+}
+
+/// `boolean_n`, not merged, as an attempt: the inputs stay exactly as they are, for doing it another way after.
+pub fn try_boolean_n(args: &[&Shape], tools: &[&Shape], op: i32, fuzzy: f64) -> R<Shape> {
+    boolean_n_with(args, tools, op, fuzzy, false, true)
+}
+
+fn boolean_n_with(args: &[&Shape], tools: &[&Shape], op: i32, fuzzy: f64, unify: bool, keep: bool) -> R<Shape> {
     let a = list(args.iter().map(|s| &*s.inner));
     let t = list(tools.iter().map(|s| &*s.inner));
-    take(ex::ex_boolean_n(&a, &t, op, fuzzy, unify), ["fuse", "cut", "common"][op.clamp(0, 2) as usize])
+    take(ex::ex_boolean_n(&a, &t, op, fuzzy, unify, keep), ["fuse", "cut", "common"][op.clamp(0, 2) as usize])
 }
 
 /// 2D offset of a planar face: a compound of faces (empty when it vanishes).

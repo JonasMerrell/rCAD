@@ -17,7 +17,7 @@
 use glam::{DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape};
 
-use super::{prof, face_distance, face_geom, face_tris, polyline_distance, unique_edges, unique_faces, v3, Model, R};
+use super::{prof, face_distance, face_geom, face_tris, mesh_faces, polyline_distance, unique_edges, unique_faces, v3, Model, R};
 use crate::doc::{FaceName, FeatId, Ref, RefUpdate, TopoName};
 use crate::occ;
 
@@ -67,32 +67,62 @@ pub struct Surf {
     /// A box around the face (its display triangles', grown a little).
     lo: DVec3,
     hi: DVec3,
+    /// How much the box was grown: more than the triangles can be off the face.
+    pad: f64,
 }
 
 fn tri_area(t: &[DVec3; 3]) -> f64 {
     (t[1] - t[0]).cross(t[2] - t[0]).length()
 }
 
+thread_local! {
+    /// `surf_of` of the faces seen lately (by `ex_shape_key`; the faces are held, so a key stays theirs): the
+    /// same faces are asked about for every reference a feature resolves and after every feature added.
+    static SURFS: std::cell::RefCell<std::collections::HashMap<u64, Vec<(Face, Option<Surf>)>>> = Default::default();
+}
+/// Shapes in `SURFS` before it starts again.
+const SURFS_MAX: usize = 20_000;
+
 pub fn surf_of(f: &Face) -> Option<Surf> {
+    use opencascade_sys::extra::{ex_is_equal, ex_shape_key};
+    let s = occ::face_shape(f);
+    let key = ex_shape_key(s);
+    let known = SURFS.with_borrow(|m| m.get(&key).and_then(|v| v.iter().find(|x| ex_is_equal(occ::face_shape(&x.0), s)).map(|x| x.1)));
+    known.unwrap_or_else(|| {
+        let surf = find_surf(f);
+        SURFS.with_borrow_mut(|m| {
+            if m.len() >= SURFS_MAX {
+                m.clear();
+            }
+            m.entry(key).or_default().push((Face::from_face(&f.inner), surf));
+        });
+        surf
+    })
+}
+
+fn find_surf(f: &Face) -> Option<Surf> {
     // the middle of the largest triangle is well inside the face
     let tris = face_tris(f);
     let t = tris.iter().max_by(|a, b| tri_area(a).total_cmp(&tri_area(b)))?;
     let c = (t[0] + t[1] + t[2]) / 3.0;
-    let q = occ::face_at(&Shape::from(f), c).ok()?;
+    // the triangle is the face's own: its surface is right there
+    let size = (t[1] - t[0]).length().max((t[2] - t[0]).length());
+    let q = occ::face_at_near(&Shape::from(f), c, size * 0.5).ok()?;
     let (mut lo, mut hi) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
     for p in tris.iter().flatten() {
         lo = lo.min(*p);
         hi = hi.max(*p);
     }
     // the triangles cut across curved faces: grow the box by more than they can be off
-    let pad = DVec3::splat(0.1 * (hi - lo).length() + 0.01);
-    Some(Surf { kind: q.kind, axis: q.axis, at: q.point, normal: q.normal, lo: lo - pad, hi: hi + pad })
+    let pad = 0.1 * (hi - lo).length() + 0.01;
+    Some(Surf { kind: q.kind, axis: q.axis, at: q.point, normal: q.normal, lo: lo - DVec3::splat(pad), hi: hi + DVec3::splat(pad), pad })
 }
 
 /// Whether `p` (on the face's surface) lies inside the face or on its boundary.
 fn contains(f: &Face, p: DVec3) -> bool {
     let s = occ::face_shape(f);
-    let uv = opencascade_sys::extra::ex_surface_uv(s, p.x, p.y, p.z);
+    // (`same_surface` has found `p` on the surface: a point of it that close is the nearest)
+    let uv = opencascade_sys::extra::ex_surface_uv_near(s, p.x, p.y, p.z, TOL * 10.0);
     uv.len() == 2 && opencascade_sys::extra::ex_face_has_uv(s, uv[0], uv[1], 1e-7)
 }
 
@@ -108,7 +138,7 @@ fn same_surface(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
         (SPHERE, Some((p1, _, r1)), Some((p2, _, r2))) => (p2 - p1).length() < TOL && (r1 - r2).abs() < TOL,
         _ => {
             // other surfaces: each face's inner point lies on the other's surface, with the same tangent plane
-            let on = |s: &Surf, f: &Face| occ::face_at(&Shape::from(f), s.at).map(|q| (q.point - s.at).length() < TOL * 10.0 && parallel(q.normal, s.normal)).unwrap_or(false);
+            let on = |s: &Surf, f: &Face| occ::face_at_near(&Shape::from(f), s.at, TOL * 10.0).map(|q| (q.point - s.at).length() < TOL * 10.0 && parallel(q.normal, s.normal)).unwrap_or(false);
             on(a, fb) && on(b, fa)
         }
     }
@@ -116,10 +146,21 @@ fn same_surface(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
 
 /// Whether two faces lie on the same surface and overlap there.
 fn overlap(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
+    let _p = prof::scope("overlap");
     // the boxes first: a Part Studio of many parts has many faces on one plane (all the bottoms on the
     // top plane), and asking the kernel about each of them made naming a new part's faces slow
     let inside = |s: &Surf, p: DVec3| p.cmpge(s.lo).all() && p.cmple(s.hi).all();
-    let (ab, ba) = (inside(b, a.at), inside(a, b.at));
+    let (mut ab, mut ba) = (inside(b, a.at), inside(a, b.at));
+    if a.kind != b.kind {
+        return false;
+    }
+    // a point on a face is no further from its triangles than they are off the face (well within the padding
+    // of its box); measuring that is far quicker than projecting onto a free-form surface
+    if !matches!(a.kind, PLANE | CYLINDER | SPHERE) {
+        let off = |s: &Surf, f: &Face, p: DVec3| face_distance(f, p) > s.pad;
+        ab = ab && !off(b, fb, a.at);
+        ba = ba && !off(a, fa, b.at);
+    }
     (ab || ba) && same_surface(a, fa, b, fb) && ((ab && contains(fb, a.at)) || (ba && contains(fa, b.at)))
 }
 
@@ -134,9 +175,43 @@ fn edge_distance(e: &Edge, p: DVec3) -> f64 {
     polyline_distance(&pts, p)
 }
 
-/// The sketch curve nearest a point of the sketch plane (not construction geometry).
-fn nearest_curve(sk: &crate::sketch::Sketch, p: DVec2) -> Option<u64> {
-    sk.curves.iter().filter(|c| !c.construction).map(|c| (sk.curve_distance(c, p), c.id)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1 as u64)
+/// Finds the sketch curve nearest a point of the sketch plane (not construction geometry).
+struct Curves<'a> {
+    sk: &'a crate::sketch::Sketch,
+    /// Each curve, with its points and their box where its distance is measured along them.
+    list: Vec<(&'a crate::sketch::Curve, Option<(Vec<DVec2>, DVec2, DVec2)>)>,
+}
+
+impl<'a> Curves<'a> {
+    fn new(sk: &'a crate::sketch::Sketch) -> Self {
+        use crate::sketch::Geom;
+        let list = sk.curves.iter().filter(|c| !c.construction).map(|c| {
+            let sampled = !matches!(c.geom, Geom::Line { .. } | Geom::Circle { .. } | Geom::Arc { .. });
+            (c, sampled.then(|| {
+                let pts = sk.tessellate(c, 0.5); // as Sketch::curve_distance
+                let lo = pts.iter().fold(DVec2::INFINITY, |a, p| a.min(*p));
+                let hi = pts.iter().fold(DVec2::NEG_INFINITY, |a, p| a.max(*p));
+                (pts, lo, hi)
+            }))
+        });
+        Curves { sk, list: list.collect() }
+    }
+
+    fn nearest(&self, p: DVec2) -> Option<u64> {
+        let mut best: Option<(f64, u64)> = None;
+        for (c, pts) in &self.list {
+            let d = match pts {
+                // no nearer than its box
+                Some((_, lo, hi)) if best.is_some_and(|b| (p - p.clamp(*lo, *hi)).length() > b.0) => continue,
+                Some((pts, ..)) => pts.windows(2).map(|w| crate::sketch::seg_dist(p, w[0], w[1])).fold(f64::INFINITY, f64::min),
+                None => self.sk.curve_distance(c, p),
+            };
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, c.id as u64));
+            }
+        }
+        best.map(|b| b.1)
+    }
 }
 
 fn fmt_point(p: DVec3) -> String {
@@ -155,13 +230,17 @@ impl Model<'_> {
     pub(super) fn name_prism(&mut self, fid: FeatId, tool: &Shape, dir: DVec3, sketch: Option<FeatId>) {
         let _p = prof::scope("naming");
         let sk = sketch.and_then(|id| self.sketch(id).ok().map(|(s, fr)| (s.clone(), fr)));
+        let curves = sk.as_ref().map(|(sk, _)| Curves::new(sk));
         let mut caps = vec![];
-        for f in unique_faces(tool) {
+        let faces = unique_faces(tool);
+        mesh_faces(&faces);
+        for f in faces {
             let Some(s) = surf_of(&f) else { continue };
             if s.kind == PLANE && s.normal.dot(dir).abs() > 1.0 - 1e-6 {
                 caps.push((s.at.dot(dir), f));
-            } else if let Some((sk, fr)) = &sk {
-                if let Some(c) = nearest_curve(sk, fr.to_local(s.at)) {
+            } else if let (Some((_, fr)), Some(curves)) = (&sk, &curves) {
+                let _p = prof::scope("nearest curve");
+                if let Some(c) = curves.nearest(fr.to_local(s.at)) {
                     self.add_named(fid, &f, "side", c);
                 }
             }
@@ -217,7 +296,9 @@ impl Model<'_> {
             d.min(std::f64::consts::TAU - d)
         };
         let mut caps = vec![];
-        for f in unique_faces(tool) {
+        let faces = unique_faces(tool);
+        mesh_faces(&faces);
+        for f in faces {
             let Some(s) = surf_of(&f) else { continue };
             if s.kind == PLANE && s.normal.dot(dir).abs() < 1e-6 && (s.at - o).dot(s.normal).abs() < TOL {
                 let v = s.at - o;
@@ -259,8 +340,11 @@ impl Model<'_> {
     /// (`edges` holds each edge's index in the feature's list).
     pub(super) fn name_edge_faces(&mut self, fid: FeatId, role: &str, before: &Shape, after: &Shape, edges: &[(usize, u64, Edge)]) {
         let _p = prof::scope("naming");
-        let old: Vec<(Surf, Face)> = unique_faces(before).into_iter().filter_map(|f| surf_of(&f).map(|s| (s, f))).collect();
-        for f in unique_faces(after) {
+        let (faces, new) = (unique_faces(before), unique_faces(after));
+        mesh_faces(&faces);
+        mesh_faces(&new);
+        let old: Vec<(Surf, Face)> = faces.into_iter().filter_map(|f| surf_of(&f).map(|s| (s, f))).collect();
+        for f in new {
             let Some(s) = surf_of(&f) else { continue };
             if old.iter().any(|(o, of)| same_surface(&s, &f, o, of)) {
                 continue;
@@ -302,7 +386,9 @@ impl Model<'_> {
         }
         let mut out = vec![];
         for (bi, b) in self.bodies.iter().enumerate() {
-            for (fi, f) in unique_faces(&b.shape).into_iter().enumerate() {
+            let faces = unique_faces(&b.shape);
+            mesh_faces(&faces);
+            for (fi, f) in faces.into_iter().enumerate() {
                 let Some(s) = surf_of(&f) else { continue };
                 if made.iter().any(|m| overlap(&s, &f, &m.surf, &m.face)) {
                     out.push((bi, fi, f));
@@ -325,6 +411,18 @@ impl Model<'_> {
     pub(super) fn face_name_since(&self, f: &Face, from: usize) -> Option<FaceName> {
         let s = surf_of(f)?;
         self.named.iter().skip(from).find(|m| overlap(&s, f, &m.surf, &m.face)).map(|m| m.name.clone())
+    }
+
+    /// Look for names for those of a body's faces that have none yet, among the faces named from `from` on.
+    pub(super) fn name_unnamed(&self, faces: &[Face], names: &mut [Option<FaceName>], from: usize) {
+        if self.named.len() > from && names.iter().any(|n| n.is_none()) {
+            mesh_faces(faces);
+        }
+        for (f, n) in faces.iter().zip(names) {
+            if n.is_none() {
+                *n = self.face_name_since(f, from);
+            }
+        }
     }
 
     /// How many faces have names.

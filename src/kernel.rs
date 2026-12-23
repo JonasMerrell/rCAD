@@ -289,6 +289,10 @@ pub struct Model<'a> {
     updates: std::cell::RefCell<Vec<crate::doc::RefUpdate>>,
     /// Names and colours of imported parts, from their files.
     file_props: HashMap<BodyId, FileProps>,
+    /// A part was made with several tools at once (`boolean_at_once`), which lists its faces in another order
+    /// than one tool at a time: from there on faces are merged whatever their order. Without one, everything
+    /// is built just as it always was.
+    at_once: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -340,6 +344,7 @@ impl<'a> Model<'a> {
             current: Default::default(),
             updates: Default::default(),
             file_props: HashMap::new(),
+            at_once: false,
         }
     }
 
@@ -355,6 +360,7 @@ impl<'a> Model<'a> {
             sheet: self.sheet.clone(),
             named: self.named.iter().map(|n| n.dup()).collect(),
             file_props: self.file_props.clone(),
+            at_once: self.at_once,
         }
     }
 
@@ -369,6 +375,7 @@ impl<'a> Model<'a> {
         m.sheet = s.sheet.clone();
         m.named = s.named.iter().map(|n| n.dup()).collect();
         m.file_props = s.file_props.clone();
+        m.at_once = s.at_once;
         m
     }
 
@@ -1461,15 +1468,24 @@ impl<'a> Model<'a> {
                 if tool_idx.is_empty() {
                     return Err("select tool bodies".into());
                 }
-                let mut shape = dup(&self.bodies[t].shape);
-                for &i in &tool_idx {
-                    let tool = &self.bodies[i].shape;
-                    shape = match kind {
-                        BooleanKind::Union => fuse_checked(&shape, tool)?,
-                        BooleanKind::Subtract => occ::cut(&shape, tool)?,
-                        BooleanKind::Intersect => occ::common(&shape, tool)?,
-                    };
-                }
+                let all: Vec<&Shape> = tool_idx.iter().map(|&i| &self.bodies[i].shape).collect();
+                let shape = match boolean_at_once(&self.bodies[t].shape, &all, *kind) {
+                    Some(s) => {
+                        self.at_once = true;
+                        s
+                    }
+                    None => {
+                        let mut shape = dup(&self.bodies[t].shape);
+                        for tool in all {
+                            shape = match kind {
+                                BooleanKind::Union => fuse_checked(&shape, tool)?,
+                                BooleanKind::Subtract => occ::cut(&shape, tool)?,
+                                BooleanKind::Intersect => occ::common(&shape, tool)?,
+                            };
+                        }
+                        shape
+                    }
+                };
                 // a subtraction or intersection that leaves nothing of the part is an error, not an empty part
                 if *kind != BooleanKind::Union && solids_of(&shape).is_empty() && !solids_of(&self.bodies[t].shape).is_empty() {
                     return Err(match kind {
@@ -2011,6 +2027,7 @@ struct Saved {
     sheet: HashMap<BodyId, SheetInfo>,
     named: Vec<naming::Named>,
     file_props: HashMap<BodyId, FileProps>,
+    at_once: bool,
 }
 
 /// One document's last rebuild, feature by feature, so the next rebuild of it carries on after the features
@@ -2263,7 +2280,10 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
             m.current.set(f.id);
             let e = {
                 let _p = prof::scope("other");
-                m.run(f.id).err()
+                ffi::extra::ex_merge_harder(m.at_once);
+                let e = m.run(f.id).err();
+                ffi::extra::ex_merge_harder(false);
+                e
             };
             m.current.set(0);
             prof::report(&format!("feature {} {}", f.id, f.op.kind()), t.elapsed(), c);
@@ -2309,23 +2329,42 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
         let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
         let mut checked = None;
         let was_kept = old.is_some();
-        let (mesh, valid, names) = match old {
+        // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
+        // only ever added to the names, so a face named before keeps its name and only the unnamed ones
+        // need looking for among those added since. (Before the part is meshed: the triangles the features
+        // made to name their faces are still there.)
+        let faces = unique_faces(&b.shape);
+        // (the triangles count towards the part's box, and that sets how finely it is meshed: as it is before)
+        let bb = old.is_none().then(|| opencascade::bounding_box::aabb(&b.shape)).map(|b| (b.min(), b.max()));
+        let names_now = (faces.len() <= 600).then(|| {
+            let _p = prof::scope("naming");
+            let kept = old.as_ref().and_then(|k| k.names.clone()).filter(|n| n.1 <= same_names);
+            let (mut names, from) = kept.unwrap_or_else(|| (vec![None; faces.len()], 0));
+            names.resize(faces.len(), None);
+            m.name_unnamed(&faces, &mut names, from);
+            (names, m.named_count())
+        });
+        let (mesh, valid) = match old {
             Some(k) => {
                 checked = Some(k.issues);
-                (Ok(k.mesh), k.valid, k.names)
+                (Ok(k.mesh), k.valid)
             }
             None => {
-                let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
-                let mesh = mesh_body(&b.shape).map(|mut m| {
+                let valid = faces.len() >= 1500 || occ::is_valid(&b.shape);
+                // the triangles stay with the faces, but these are finer: put back those the features read,
+                // so that what later features read off this shape is what they read off it in a rebuild from
+                // scratch (and needn't make again)
+                if resume && faces.len() < 1500 {
+                    ffi::extra::ex_tris_keep(&b.shape.inner);
+                }
+                let mesh = mesh_body_in(&b.shape, bb).map(|mut m| {
                     m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     m
                 });
-                // the triangles stay with the faces: drop them (as ex_mesh would), so that what later features
-                // read off this shape is what they read off it in a rebuild from scratch
-                if resume && unique_faces(&b.shape).len() < 1500 {
-                    ffi::extra::ex_clean_mesh(&b.shape.inner);
+                if resume && faces.len() < 1500 {
+                    ffi::extra::ex_tris_restore(&b.shape.inner);
                 }
-                (mesh, valid, None)
+                (mesh, valid)
             }
         };
         if let Ok(mut mesh) = mesh {
@@ -2342,24 +2381,10 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             };
             out.issues.extend(issues.iter().cloned());
             mesh.name = if mesh.surface { format!("Surface {}", i + 1) } else { format!("Part {}", i + 1) };
-            // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
-            // only ever added to the names, so a face named before keeps its name and only the unnamed ones
-            // need looking for among those added since
-            let mut names_now = None;
-            if mesh.faces.len() <= 600 {
-                let _p = prof::scope("naming");
-                let faces = unique_faces(&b.shape);
-                let (mut names, from) = names.filter(|n| n.1 <= same_names).unwrap_or_else(|| (vec![None; faces.len()], 0));
-                names.resize(faces.len(), None);
-                for (f, n) in faces.iter().zip(names.iter_mut()) {
-                    if n.is_none() {
-                        *n = m.face_name_since(f, from);
-                    }
-                }
-                for (info, n) in mesh.faces.iter_mut().zip(&names) {
+            if let Some((names, _)) = &names_now {
+                for (info, n) in mesh.faces.iter_mut().zip(names) {
                     info.name = n.clone();
                 }
-                names_now = Some((names, m.named_count()));
             }
             if resume {
                 let sent = if was_kept && STUB_KEPT.get() { mesh.stub_copy() } else { mesh.clone() };
@@ -2829,6 +2854,48 @@ fn fuse_all(mut tools: Vec<Shape>) -> R<Shape> {
     Ok(acc)
 }
 
+/// A union or subtraction of several tools as one operation: one tool at a time takes time quadratic in
+/// their number, as each step works through everything made so far. None when it has to be done one at a
+/// time after all: an intersection, a single tool, or a result that isn't plainly right. That is, it must be
+/// valid, its edges in one piece, its volume within what the inputs allow, a union must not leave more pieces than the target had,
+/// and beside every face of the inputs there must be material just where the inputs say so.
+fn boolean_at_once(target: &Shape, tools: &[&Shape], kind: BooleanKind) -> Option<Shape> {
+    let op = match kind {
+        BooleanKind::Union => 0,
+        BooleanKind::Subtract => 1,
+        BooleanKind::Intersect => return None,
+    };
+    if tools.len() < 2 {
+        return None;
+    }
+    let r = occ::try_boolean_n(&[target], tools, op, 1e-6).ok()?;
+    if !occ::is_valid(&r) {
+        return None;
+    }
+    let r = occ::unify(&r).ok()?;
+    if occ::conic_split(&r) {
+        return None;
+    }
+    let (vt, vr) = (volume(target), volume(&r));
+    let vs: Vec<f64> = tools.iter().map(|t| volume(t)).collect();
+    let sum: f64 = vs.iter().sum();
+    let tol = 1e-6 * (vt.abs() + sum.abs()) + 1e-9;
+    let (lo, hi) = match kind {
+        BooleanKind::Union => (vs.iter().fold(vt, |a, b| a.max(*b)), vt + sum),
+        _ => (vt - sum, vt),
+    };
+    let pieces = solids_of(&r).len();
+    let whole = match kind {
+        BooleanKind::Union => pieces <= solids_of(target).len(),
+        _ => pieces > 0,
+    };
+    let good = vr >= lo - tol && vr <= hi + tol && whole && occ::boolean_agrees(&r, &[target], tools, op);
+    if !good {
+        log::info!("{} tools at once: the result is not plainly right (volume {vr:.6} of {lo:.6} to {hi:.6}, {pieces} pieces), so one at a time", tools.len());
+    }
+    good.then_some(r)
+}
+
 /// A union checked for what OpenCascade gets wrong where faces nearly coincide (an end cap lying
 /// a few microns off the other part's side, two cylinders crossing at a fraction of a degree):
 /// it can leave overlapping parts apart or drop one of them. The result's volume must lie between
@@ -3032,9 +3099,7 @@ pub fn volume(s: &Shape) -> f64 {
     if faces.len() >= 1500 {
         return faces.iter().flat_map(face_tris).map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum();
     }
-    let mut props = ffi::g_prop::GProps_new();
-    ffi::b_rep_g_prop::BRepGProp::VolumeProperties(&s.inner, props.pin_mut(), true, false, false);
-    props.Mass()
+    occ::volume(s)
 }
 
 pub fn centroid(s: &Shape) -> DVec3 {
@@ -3170,13 +3235,24 @@ fn face_distance(f: &Face, p: DVec3) -> f64 {
     face_tris(f).iter().map(|t| point_triangle_distance(p, t[0], t[1], t[2])).fold(f64::INFINITY, f64::min)
 }
 
+/// How finely `face_tris` meshes a face that has no triangles (mm).
+const FACE_TOL: f64 = 0.05;
+
+/// Triangles for those of `faces` that have none, as `face_tris` makes them one face at a time, but on all
+/// the cores: a gear's flanks (extruded splines) take the better part of a tenth of a second each.
+fn mesh_faces(faces: &[Face]) {
+    let _p = prof::scope("mesh faces");
+    ffi::extra::ex_mesh_faces(&occ::list(faces.iter().map(occ::face_shape)), FACE_TOL);
+}
+
 /// Triangles of a face (meshing it first if needed), wound so the normal points out of the material.
 pub fn face_tris(face: &Face) -> Vec<[DVec3; 3]> {
     let mut loc = ffi::top_loc::Location_new();
     let mut th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
     if th.IsNull() {
+        let _p = prof::scope("mesh one face");
         let shape = ffi::topo_ds::cast_face_to_shape(&face.inner);
-        let _m = ffi::b_rep_mesh::IncrementalMesh_new(shape, 0.05);
+        let _m = ffi::b_rep_mesh::IncrementalMesh_new(shape, FACE_TOL);
         loc = ffi::top_loc::Location_new();
         th = ffi::b_rep::BRep_Tool_Triangulation(&face.inner, loc.pin_mut());
     }
@@ -3319,14 +3395,19 @@ fn circle_from_points(pts: &[DVec3]) -> Option<(DVec3, DVec3)> {
 /// Triangulate a body face by face, keeping the face index of each triangle,
 /// and collect its edges as polylines.
 pub fn mesh_body(shape: &Shape) -> R<BodyMesh> {
-    let m = mesh_body_level(shape, 0)?;
+    mesh_body_in(shape, None)
+}
+
+/// `mesh_body`, with the shape's box when it is known (it sets how finely it is meshed).
+fn mesh_body_in(shape: &Shape, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+    let m = mesh_body_level(shape, 0, bb)?;
     // a mesh that ran out of time (and fell back to a coarse one) would only take longer again
     if m.faces.len() >= 1500 || m.surface || ffi::extra::ex_mesh_timed_out() || mesh_open_edges(&m).is_empty() {
         return Ok(m);
     }
     // the mesher left gaps (it struggles with tiny edges): try more careful settings
     for level in 1..=3 {
-        if let Ok(m2) = mesh_body_level(shape, level) {
+        if let Ok(m2) = mesh_body_level(shape, level, None) {
             if mesh_open_edges(&m2).is_empty() {
                 return Ok(m2);
             }
@@ -3358,9 +3439,12 @@ pub fn mesh_open_edges(m: &BodyMesh) -> Vec<([f64; 3], [f64; 3])> {
     count.into_iter().filter(|(_, v)| *v > 0).map(|((a, b), _)| (f(a), f(b))).collect()
 }
 
-fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
-    let bb = opencascade::bounding_box::aabb(shape);
-    let diag = (bb.max() - bb.min()).length().max(1.0);
+fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+    let (lo, hi) = bb.unwrap_or_else(|| {
+        let b = opencascade::bounding_box::aabb(shape);
+        (b.min(), b.max())
+    });
+    let diag = (hi - lo).length().max(1.0);
     let tol = (diag * 0.0008).clamp(0.005, 0.5);
     // the angular limit keeps small and large curved faces smooth alike (~8.6°)
     let meshed = if level == 0 { ffi::extra::ex_mesh(&shape.inner, tol, 0.15) } else { ffi::extra::ex_mesh_careful(&shape.inner, tol, 0.15, level) };
@@ -3371,10 +3455,10 @@ fn mesh_body_level(shape: &Shape, level: i32) -> R<BodyMesh> {
     let faceted = nfaces >= 1500;
     // faceted shapes: mass properties come from the (exact) triangles below, much faster
     let mut out = if faceted {
-        BodyMesh { bbox: [bb.min().into(), bb.max().into()], ..Default::default() }
+        BodyMesh { bbox: [lo.into(), hi.into()], ..Default::default() }
     } else {
         let inertia = occ::mass_props(shape, 0).map(|m| m.2.to_cols_array()).unwrap_or_default();
-        BodyMesh { bbox: [bb.min().into(), bb.max().into()], volume: volume(shape), area: surface_area(shape), centroid: centroid(shape).into(), inertia, ..Default::default() }
+        BodyMesh { bbox: [lo.into(), hi.into()], volume: volume(shape), area: surface_area(shape), centroid: centroid(shape).into(), inertia, ..Default::default() }
     };
     for (fi, face) in unique_faces(shape).into_iter().enumerate() {
         let mut loc = ffi::top_loc::Location_new();
@@ -3876,6 +3960,44 @@ mod more_feature_tests {
 
     fn error_of(r: &RebuildResult, id: FeatId) -> String {
         r.features.iter().find(|f| f.id == id).and_then(|f| f.error.clone()).unwrap_or_default()
+    }
+
+    /// Several tools at once give what one at a time gives, and a result that isn't right is not taken.
+    #[test]
+    fn many_tools_at_once_make_the_same_part() {
+        let block = Shape::box_from_corners(DVec3::ZERO, DVec3::new(60.0, 20.0, 5.0));
+        // rods crossing the block, each running into the next
+        let rod = |x: f64, tilt: f64| {
+            let c = Shape::cylinder(DVec3::new(x, 10.0, -3.0), 3.0, DVec3::Z, 12.0);
+            occ::rotate(&c, DVec3::new(x, 10.0, 0.0), DVec3::Y, tilt).unwrap()
+        };
+        let rods: Vec<Shape> = (0..9).map(|i| rod(6.0 + 5.5 * i as f64, 0.0)).collect();
+        let tools: Vec<&Shape> = rods.iter().collect();
+        for kind in [BooleanKind::Union, BooleanKind::Subtract] {
+            let at_once = boolean_at_once(&block, &tools, kind).expect("nothing here is hard");
+            let mut one = dup(&block);
+            for t in &tools {
+                one = if kind == BooleanKind::Union { fuse_checked(&one, t).unwrap() } else { occ::cut(&one, t).unwrap() };
+            }
+            let count = |s: &Shape| (solids_of(s).len(), unique_faces(s).len(), unique_edges(s).len());
+            assert_eq!(count(&at_once), count(&one), "{kind:?}");
+            assert!((volume(&at_once) - volume(&one)).abs() < 1e-6, "{kind:?}: {} and {}", volume(&at_once), volume(&one));
+            let op = if kind == BooleanKind::Union { 0 } else { 1 };
+            assert!(occ::boolean_agrees(&one, &[&block], &tools, op));
+            // a tool forgotten, or the other operation's result: seen
+            let less = boolean_at_once(&block, &tools[..8], kind).unwrap();
+            assert!(!occ::boolean_agrees(&less, &[&block], &tools, op), "{kind:?}");
+            assert!(!occ::boolean_agrees(&one, &[&block], &tools, 1 - op), "{kind:?}");
+        }
+        // a tilted rod cuts ellipses, which can stay in two pieces: left to the one at a time then
+        let mut leaning: Vec<Shape> = rods.iter().map(dup).collect();
+        leaning[4] = rod(28.0, 0.3);
+        if let Some(r) = boolean_at_once(&block, &leaning.iter().collect::<Vec<_>>(), BooleanKind::Union) {
+            assert!(!occ::conic_split(&r));
+        }
+        // a tool that doesn't touch: left to the one at a time, which says so
+        let far = rod(100.0, 0.0);
+        assert!(boolean_at_once(&block, &[&rods[0], &far], BooleanKind::Union).is_none());
     }
 
     #[test]

@@ -293,9 +293,26 @@ fn seg_seg(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<DVec2> {
 fn intersections(p: &Prim, q: &Prim) -> Vec<DVec2> {
     if matches!(p, Prim::Poly { .. }) || matches!(q, Prim::Poly { .. }) {
         let (sp, sq) = (p.segments(), q.segments());
+        // only the segments that reach the other curve's box can cross it, and only those whose own boxes
+        // meet (grown by more than `seg_seg` looks past a segment's ends)
+        let bounds = |s: &[(DVec2, DVec2)]| {
+            let b = s.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), (a, b)| (lo.min(a.min(*b)), hi.max(a.max(*b))));
+            let pad = DVec2::splat(1e-8 * (b.1 - b.0).length() + 1e-12);
+            (b.0 - pad, b.1 + pad)
+        };
+        let meet = |x: &(DVec2, DVec2), y: &(DVec2, DVec2)| x.0.cmple(y.1).all() && y.0.cmple(x.1).all();
+        let (bp, bq) = (bounds(&sp), bounds(&sq));
+        if !meet(&bp, &bq) {
+            return vec![];
+        }
+        let near = |s: Vec<(DVec2, DVec2)>, other: &(DVec2, DVec2)| -> Vec<((DVec2, DVec2), (DVec2, DVec2))> { s.into_iter().map(|x| (bounds(&[x]), x)).filter(|(b, _)| meet(b, other)).collect() };
+        let (sp, sq) = (near(sp, &bq), near(sq, &bp));
         let mut out: Vec<DVec2> = vec![];
-        for (a, b) in &sp {
-            for (c, d) in &sq {
+        for (ba, (a, b)) in &sp {
+            for (bc, (c, d)) in &sq {
+                if !meet(ba, bc) {
+                    continue;
+                }
                 if let Some(x) = seg_seg(*a, *b, *c, *d) {
                     if !out.iter().any(|o| (*o - x).length() < TOL * 10.0) {
                         out.push(x);
