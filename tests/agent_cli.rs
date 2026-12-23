@@ -751,6 +751,9 @@ fn part_studios_are_not_built_again_for_the_assembly() {
     for k in 0..n {
         steps.push(json!({"tool": "assembly_insert", "args": {"assembly": 0, "studio": k, "body": [2, 0]}}));
     }
+    // neither the interference check nor the export builds them again
+    steps.push(json!({"tool": "assembly_info", "args": {"assembly": 0, "interference": true}}));
+    steps.push(json!({"tool": "export", "args": {"format": "step", "assembly": 0, "path": "asm.step"}}));
     steps.push(json!({"tool": "assembly_info", "args": {"assembly": 0}}));
     // the second Part Studio changes after it was built: that one is built again, and the assembly has
     // the longer part
@@ -766,15 +769,14 @@ fn part_studios_are_not_built_again_for_the_assembly() {
         let o = Command::new(exe()).arg("run").args(flags).arg(script).env("CAD_TIME", "1").current_dir(&dir).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         let last: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
-        (String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("(extrude)")).count(), last["result"]["bom"][1]["mass_g"].as_f64().unwrap())
+        (String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.starts_with("[time] feature") && l.contains(" extrude ")).count(), last["result"]["bom"][1]["mass_g"].as_f64().unwrap())
     };
     for flags in [vec![], vec!["--defer", "--no-parts"]] {
         let (runs, mass) = extrudes("asm.json", &flags);
         assert_eq!(runs, n, "{flags:?}: each Part Studio's extrude runs once");
-        // switching back to the Part Studio builds it (the kernel no longer has it) and the edit once
-        // more; deferred, that is one build
+        // the kernel still has the Part Studio switched back to: only the edit is built
         let (runs, longer) = extrudes("changed.json", &flags);
-        assert_eq!(runs, n + if flags.is_empty() { 2 } else { 1 }, "{flags:?}");
+        assert_eq!(runs, n + 1, "{flags:?}");
         assert!((longer / mass - 2.5).abs() < 1e-3, "{flags:?}: {mass} g, then {longer} g");
     }
 }

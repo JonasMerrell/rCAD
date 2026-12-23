@@ -11,6 +11,9 @@ mod inner {
         type TopTools_IndexedMapOfShape = crate::top_tools::TopTools_IndexedMapOfShape;
 
         pub fn ex_last_error() -> String;
+        pub fn ex_prof_push(what: &str);
+        pub fn ex_prof_pop();
+        pub fn ex_prof_take() -> String;
         pub fn ex_fixed(s: &TopoDS_Shape) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_unify(s: &TopoDS_Shape) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_mesh(s: &TopoDS_Shape, linear: f64, angular: f64) -> bool;

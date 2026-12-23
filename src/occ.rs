@@ -270,6 +270,11 @@ pub fn unify(s: &Shape) -> R<Shape> {
     take(ex::ex_unify(&s.inner), "unify")
 }
 
+/// A copy with geometry of its own (and no triangles).
+pub fn copy(s: &Shape) -> R<Shape> {
+    take(ex::ex_copy(&s.inner), "copy")
+}
+
 pub fn is_valid(s: &Shape) -> bool {
     ex::ex_is_valid(&s.inner)
 }
