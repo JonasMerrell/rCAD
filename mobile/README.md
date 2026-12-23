@@ -111,7 +111,7 @@ made of has changed (`rcad_pages.py`):
   first, and the service refuses a note whose page was made from another model (409).
 - **Building ahead.** About 12 s after a document stops being saved, the service rebuilds the tabs
   the phone looked at in the last 7 days (up to 3 per document), one at a time at the lowest
-  priority, and stops when it is saved again. Builds over 5 minutes wait until they are asked for.
+  priority, and stops when it is saved again. Builds over 15 minutes wait until they are asked for.
 - **On the phone**, the app (1.1) keeps the pages it has shown (up to 150 MB, in its cache folder)
   and opens them before it has even reached netdash; the service answers 304 when they are current.
   *Reload the 3D view* in the menu drops the copy. Unpairing or pairing again drops them all.

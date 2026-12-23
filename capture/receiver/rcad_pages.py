@@ -389,9 +389,10 @@ class Ahead(threading.Thread):
     TABS = 12
     TABS_PER_DOC = 3
     # a page that takes this long (an FEA solve, say) waits until someone asks
-    MAX_SECS = 300
-    # after a build, leave the tab alone for this many times as long as it took
+    MAX_SECS = 900
+    # after a build, leave the tab alone for this many times as long as it took, REST_MAX seconds at most
     REST = 3
+    REST_MAX = 600
 
     def __init__(self, projects):
         super().__init__(daemon=True, name="pages-ahead")
@@ -444,7 +445,7 @@ class Ahead(threading.Thread):
             due.append((s, build))
         for s, build in due + again:
             when, took = self.finished.get((s["path"], s["sel"]), (0, 0))
-            if max(took, s.get("secs") or 0) > self.MAX_SECS or now - when < self.REST * took:
+            if max(took, s.get("secs") or 0) > self.MAX_SECS or now - when < min(self.REST * took, self.REST_MAX):
                 continue
             if self.projects.someone_waits():
                 return False
