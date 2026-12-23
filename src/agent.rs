@@ -2218,38 +2218,23 @@ pub fn raster_look(
         cam.half_height = (e.y / 2.0).max(e.x / 2.0 / cam.aspect()) * 1.03;
     }
     let (wu, hu) = (w as usize, h as usize);
-    let bg = look.bg;
-    let mut px = vec![0u8; wu * hu * 3];
-    for c in px.chunks_mut(3) {
-        c.copy_from_slice(&bg);
-    }
-    let mut depth = vec![f32::INFINITY; wu * hu];
+    let mut canvas = crate::raster::Canvas::new(wu, hu, look.bg);
     let vp = cam.view_proj();
     let proj = |p: glam::Vec3| -> glam::Vec3 {
         let n = vp.project_point3(p);
         glam::Vec3::new((n.x + 1.0) * 0.5 * w as f32, (1.0 - n.y) * 0.5 * h as f32, n.z)
     };
     let light = (cam.back + glam::Vec3::new(0.25, 0.15, 0.45)).normalize();
-    for (b, pose, base) in items {
-        let at = |i: u32| pose.apply(DVec3::new(b.positions[3 * i as usize] as f64, b.positions[3 * i as usize + 1] as f64, b.positions[3 * i as usize + 2] as f64)).as_vec3();
-        for t in b.indices.chunks(3) {
-            let (a, bb, c) = (at(t[0]), at(t[1]), at(t[2]));
-            let mut n = (bb - a).cross(c - a).normalize_or_zero();
-            if n.dot(cam.back) < 0.0 {
-                n = -n;
-            }
-            let l = 0.42 + 0.38 * n.dot(light).max(0.0) + 0.25 * n.dot(cam.back).max(0.0).powi(6);
-            let col = [(base[0] as f32 * l).min(255.0) as u8, (base[1] as f32 * l).min(255.0) as u8, (base[2] as f32 * l).min(255.0) as u8];
-            raster_tri(&mut px, &mut depth, wu, hu, [proj(a), proj(bb), proj(c)], col);
-        }
-    }
+    canvas.meshes(items, proj, |n| {
+        let n = if n.dot(cam.back) < 0.0 { -n } else { n };
+        0.42 + 0.38 * n.dot(light).max(0.0) + 0.25 * n.dot(cam.back).max(0.0).powi(6)
+    });
     // edges, then sketches on top
+    let mut drawn: Vec<crate::raster::Line> = vec![];
     for (b, pose, _) in items {
         for e in &b.edges {
-            for s in e.pts.windows(2) {
-                let (p, q) = (pose.apply(DVec3::from(s[0].map(|v| v as f64))), pose.apply(DVec3::from(s[1].map(|v| v as f64))));
-                raster_line(&mut px, &depth, wu, hu, proj(p.as_vec3()), proj(q.as_vec3()), look.edge, true);
-            }
+            let pts: Vec<glam::Vec3> = e.pts.iter().map(|s| proj(pose.apply(DVec3::from(s.map(|v| v as f64))).as_vec3())).collect();
+            drawn.extend(pts.windows(2).map(|s| crate::raster::Line { a: s[0], b: s[1], col: look.edge, test: true }));
         }
     }
     let lift = cam.back * look.lift as f32;
@@ -2258,10 +2243,12 @@ pub fn raster_look(
             let (a, b) = (proj(s[0].as_vec3() + lift), proj(s[1].as_vec3() + lift));
             for k in 0..ss * ss {
                 let d = glam::Vec3::new((k % ss) as f32, (k / ss) as f32, 0.0);
-                raster_line(&mut px, &depth, wu, hu, a + d, b + d, *col, *test);
+                drawn.push(crate::raster::Line { a: a + d, b: b + d, col: *col, test: *test });
             }
         }
     }
+    canvas.lines(&drawn);
+    let mut px = canvas.px;
     let at: Vec<[f32; 2]> = anchors.iter().map(|p| proj(p.as_vec3())).map(|q| [q.x / w as f32, q.y / h as f32]).collect();
     if ss > 1 {
         // box filter down to the asked size
@@ -2337,53 +2324,6 @@ fn stl_binary(r: &RebuildResult) -> Vec<u8> {
         }
     }
     out
-}
-
-fn raster_tri(px: &mut [u8], depth: &mut [f32], w: usize, h: usize, p: [glam::Vec3; 3], col: [u8; 3]) {
-    let minx = p.iter().map(|q| q.x).fold(f32::INFINITY, f32::min).floor().max(0.0) as usize;
-    let maxx = p.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max).ceil().min(w as f32 - 1.0);
-    let miny = p.iter().map(|q| q.y).fold(f32::INFINITY, f32::min).floor().max(0.0) as usize;
-    let maxy = p.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max).ceil().min(h as f32 - 1.0);
-    if maxx < 0.0 || maxy < 0.0 {
-        return;
-    }
-    let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
-    if area.abs() < 1e-9 {
-        return;
-    }
-    for y in miny..=maxy as usize {
-        for x in minx..=maxx as usize {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let w0 = ((p[1].x - fx) * (p[2].y - fy) - (p[2].x - fx) * (p[1].y - fy)) / area;
-            let w1 = ((p[2].x - fx) * (p[0].y - fy) - (p[0].x - fx) * (p[2].y - fy)) / area;
-            let w2 = 1.0 - w0 - w1;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
-            let z = w0 * p[0].z + w1 * p[1].z + w2 * p[2].z;
-            let i = y * w + x;
-            if z < depth[i] {
-                depth[i] = z;
-                px[3 * i..3 * i + 3].copy_from_slice(&col);
-            }
-        }
-    }
-}
-
-fn raster_line(px: &mut [u8], depth: &[f32], w: usize, h: usize, a: glam::Vec3, b: glam::Vec3, col: [u8; 3], test: bool) {
-    let n = ((b.x - a.x).abs().max((b.y - a.y).abs()).ceil() as usize).clamp(1, 20000);
-    for k in 0..=n {
-        let t = k as f32 / n as f32;
-        let p = a.lerp(b, t);
-        let (x, y) = (p.x.round() as i64, p.y.round() as i64);
-        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-            continue;
-        }
-        let i = y as usize * w + x as usize;
-        if !test || p.z <= depth[i] + 2e-5 {
-            px[3 * i..3 * i + 3].copy_from_slice(&col);
-        }
-    }
 }
 
 // ---------------------------------------------------------------- tool catalogue

@@ -83,6 +83,7 @@ mod cam_stock;
 #[cfg(feature = "cam")]
 mod cam_ui;
 mod palette;
+mod raster;
 mod parasolid;
 mod camera;
 #[cfg(feature = "claude")]
