@@ -1623,14 +1623,14 @@ inline bool ex_uv_near(const TopoDS_Face &face, const gp_Pnt &p, double within, 
 /// A face at the point nearest (x, y, z): [surface type (GeomAbs_SurfaceType), normal xyz (outward,
 /// following the face's orientation), nearest point xyz, plus for planes/cylinders/cones/spheres the
 /// axis or plane: location xyz, direction xyz, radius].
-inline rust::Vec<double> ex_face_at_near(const TopoDS_Shape &f, double x, double y, double z, double near) {
+inline rust::Vec<double> ex_face_at_near(const TopoDS_Shape &f, double x, double y, double z, double tol) {
   rust::Vec<double> out;
   EX_QTRY
   const TopoDS_Face &face = TopoDS::Face(f);
   BRepAdaptor_Surface ad(face);
   Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
   gp_Pnt2d uv;
-  if (!ex_uv_near(face, gp_Pnt(x, y, z), near, uv)) {
+  if (!ex_uv_near(face, gp_Pnt(x, y, z), tol, uv)) {
     ExScope prof("projection");
     ShapeAnalysis_Surface sas(surf);
     uv = sas.ValueOfUV(gp_Pnt(x, y, z), 1e-7);
@@ -2247,11 +2247,11 @@ inline rust::Vec<double> ex_discretize(const TopoDS_Shape &e, int mode, double v
 }
 
 /// (u, v) of the point on the face's surface nearest p.
-inline rust::Vec<double> ex_surface_uv_near(const TopoDS_Shape &f, double x, double y, double z, double near) {
+inline rust::Vec<double> ex_surface_uv_near(const TopoDS_Shape &f, double x, double y, double z, double tol) {
   rust::Vec<double> out;
   EX_QTRY
   gp_Pnt2d uv;
-  if (ex_uv_near(TopoDS::Face(f), gp_Pnt(x, y, z), near, uv)) {
+  if (ex_uv_near(TopoDS::Face(f), gp_Pnt(x, y, z), tol, uv)) {
     out.push_back(uv.X());
     out.push_back(uv.Y());
     return out;
