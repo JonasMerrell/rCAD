@@ -641,7 +641,7 @@ impl Sketch {
         let mut dead: HashSet<Id> = ids.clone();
         // a text's outlines are regenerated from it: deleting one deletes the text (anchor and all outlines)
         for t in &self.texts {
-            if t.curves.iter().any(|c| ids.contains(c)) {
+            if ids.contains(&t.anchor) || t.curves.iter().any(|c| ids.contains(c)) {
                 dead.insert(t.anchor);
                 dead.extend(t.curves.iter().copied());
             }
