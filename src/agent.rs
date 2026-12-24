@@ -637,7 +637,11 @@ impl Session {
                     return Err(if v.name == name { format!("{name} = {expr}: {e}") } else { format!("{name} = {expr} breaks {} = {}: {e}", v.name, v.expr) });
                 }
                 self.rebuild()?;
-                self.status()
+                let mut v = self.status();
+                if let Some(c) = self.doc.active_config.and_then(|i| self.doc.configs.get(i)).filter(|c| c.values.contains_key(&name)) {
+                    v["note"] = json!(format!("the active configuration {:?} has its own value for {name}, so this one isn't used now", c.name));
+                }
+                v
             }
             "create_sketch" => {
                 let plane = parse_plane(a.get("plane").unwrap_or(&json!("top")))?;
@@ -716,7 +720,9 @@ impl Session {
                     crate::plugin::embed(&crate::plugin::Store::user(), &mut self.doc, name)?;
                     let def = self.doc.custom_features.iter().find(|d| d.name == *name).ok_or_else(|| format!("no custom feature named {name:?}; define it with define_custom_feature, or install the plugin that has it (plugins, plugin_install)"))?;
                     *select = def.selection.clone();
+                    check_custom_values(name, &self.doc, a.get("params").unwrap_or(&Value::Null))?;
                 }
+                let notes = unused_params(&op, a.get("params").unwrap_or(&Value::Null));
                 let auto = match &op {
                     Op::Custom { name, .. } => format!("{name} {}", self.doc.features.iter().filter(|f| matches!(&f.op, Op::Custom { name: n, .. } if n == name)).count() + 1),
                     _ => self.doc.next_name(&kind),
@@ -726,15 +732,24 @@ impl Session {
                 self.rebuild()?;
                 let mut v = self.status();
                 v["feature_id"] = json!(id);
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
                 v
             }
             "edit_feature" => {
                 let id = id_arg(a, "id")?;
                 let f = self.doc.feature(id).ok_or("no such feature")?;
                 let mut cur = serde_json::to_value(&f.op).map_err(|e| e.to_string())?;
-                merge(&mut cur, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
+                let given = custom_values_as_text(a.get("params").unwrap_or(&json!({})));
+                merge(&mut cur, &given, self)?;
+                check_modes(f.op.kind(), &given)?;
                 let op: Op = serde_json::from_value(cur).map_err(|e| format!("bad params: {e}"))?;
                 check_values(&op, &self.doc)?;
+                if let Op::Custom { name, .. } = &op {
+                    check_custom_values(name, &self.doc, &given)?;
+                }
+                let notes = unused_params(&op, &given);
                 let recolor = matches!((&f.op, &op), (Op::Wire { colors: a, .. }, Op::Wire { colors: b, .. }) if a != b);
                 if recolor {
                     self.doc.reset_wire_colors(id);
@@ -746,7 +761,11 @@ impl Session {
                     }
                 }
                 self.rebuild()?;
-                self.status()
+                let mut v = self.status();
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
+                v
             }
             "set_rollback" => {
                 // the editor's rollback bar: features at or after `at` are not built; no `at` (or
@@ -2130,10 +2149,79 @@ fn on_face(b: &crate::kernel::BodyMesh, i: usize) -> [f64; 3] {
     best.1.into()
 }
 
+/// The modes that are text in the document: a name the kernel doesn't know would silently mean
+/// another mode. Only what this call gives is checked, so an older document still edits.
+fn check_modes(kind: &str, params: &Value) -> R<()> {
+    let (key, allowed): (&str, &[&str]) = match kind {
+        "chamfer" => ("mode", &["equal", "two", "angle"]),
+        "revolve" => ("mode", &["full", "one", "symmetric"]),
+        "plane" => ("mode", &["offset", "angle", "threePoint", "normalToCurve", "midPlane"]),
+        "transform" => ("mode", &["translate", "rotate"]),
+        "linearPattern" | "circularPattern" | "curvePattern" | "pointPattern" | "mirror" => ("kind", &["part", "feature"]),
+        _ => return Ok(()),
+    };
+    match params.get(key).and_then(|v| v.as_str()) {
+        Some(m) if !allowed.contains(&m) => Err(format!("{kind} {key} is one of {}, not {m:?}{}", allowed.join(", "), schema::did_you_mean(m, allowed.iter().copied()))),
+        _ => Ok(()),
+    }
+}
+
+/// The values a call gives a custom feature must be parameters it has.
+fn check_custom_values(name: &str, doc: &Document, params: &Value) -> R<()> {
+    let (Some(def), Some(vals)) = (doc.custom_features.iter().find(|d| d.name == name), params.get("values").and_then(|v| v.as_object())) else { return Ok(()) };
+    match vals.keys().find(|k| !def.params.iter().any(|p| p.name == **k)) {
+        Some(k) => {
+            let names: Vec<&str> = def.params.iter().map(|p| p.name.as_str()).collect();
+            let takes = if names.is_empty() { "no values".to_string() } else { names.join(", ") };
+            Err(format!("{name} has no parameter {k:?}{}; it takes {takes}", schema::did_you_mean(k, names.iter().copied())))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Params this call gives that the feature doesn't use as it is set, each with what would make it.
+fn unused_params(op: &Op, params: &Value) -> Vec<String> {
+    let (Some(given), Ok(v)) = (params.as_object(), serde_json::to_value(op)) else { return vec![] };
+    let default = Op::new_default(op.kind()).and_then(|d| serde_json::to_value(d).ok()).unwrap_or_default();
+    let is = |k: &str, x: &str| v[k] == json!(x);
+    let on = |k: &str| v[k] == json!(true);
+    let mut rules: Vec<(&[&str], bool, &str)> = vec![];
+    match op {
+        Op::Revolve { .. } => rules.push((&["angle"], is("mode", "full"), "mode \"full\" turns 360°; give mode \"one\" or \"symmetric\"")),
+        Op::Hole { .. } => {
+            rules.push((&["depth"], on("through"), "the hole goes through; give through: false"));
+            rules.push((&["cb_diameter", "cb_depth"], !is("hole_type", "counterbore"), "give hole_type \"counterbore\""));
+            rules.push((&["cs_diameter", "cs_angle"], !is("hole_type", "countersink"), "give hole_type \"countersink\""));
+        }
+        Op::Extrude { .. } => {
+            rules.push((&["up_to"], !is("end", "up_to_face") && !is("end", "up_to_vertex"), "give end \"up_to_face\" or \"up_to_vertex\""));
+            rules.push((&["depth2"], !on("second"), "give second: true"));
+        }
+        Op::Chamfer { .. } => {
+            rules.push((&["distance2"], !is("mode", "two"), "give mode \"two\""));
+            rules.push((&["angle"], !is("mode", "angle"), "give mode \"angle\""));
+        }
+        Op::Fillet { .. } => rules.push((&["end_radius"], !on("variable"), "give variable: true")),
+        Op::Transform { .. } => {
+            rules.push((&["axis", "angle"], !is("mode", "rotate"), "give mode \"rotate\""));
+            rules.push((&["direction", "distance"], is("mode", "rotate"), "give mode \"translate\""));
+        }
+        _ => {}
+    }
+    let mut out = vec![];
+    for (keys, unused, fix) in rules {
+        for k in keys.iter().filter(|k| unused && given.contains_key(**k) && v[**k] != default[**k]) {
+            out.push(format!("{k} has no effect here: {fix}"));
+        }
+    }
+    out
+}
+
 fn build_op(kind: &str, params: &Value, s: &Session) -> R<Op> {
     let base = Op::new_default(kind).ok_or(format!("unknown feature kind {kind}"))?;
     let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
     merge(&mut v, params, s)?;
+    check_modes(kind, params)?;
     serde_json::from_value(v).map_err(|e| format!("bad params for {kind}: {e}"))
 }
 

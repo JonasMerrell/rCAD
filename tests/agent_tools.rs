@@ -167,6 +167,34 @@ fn a_save_that_fails_keeps_the_file() {
 }
 
 #[test]
+fn params_that_do_nothing_are_pointed_out() {
+    let mut m = Mcp::start("notes");
+    m.block(json!(true));
+    let axis = json!({"kind": "axis", "axis": 0});
+    let v = m.ok("add_feature", json!({"kind": "revolve", "params": {"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "op": "new"}}));
+    assert!(v["notes"][0].as_str().unwrap_or("").contains("angle has no effect"), "{v}");
+    let id = v["feature_id"].clone();
+    let v = m.ok("edit_feature", json!({"id": id, "params": {"mode": "one", "angle": 45}}));
+    assert!(v.get("notes").is_none(), "{v}");
+    // a mode there isn't
+    let edge = json!({"kind": "edge", "point": [20, 5, 5]});
+    let e = m.err("add_feature", json!({"kind": "chamfer", "params": {"edges": [edge], "distance": 1, "mode": "two_dist"}}));
+    assert!(e.contains("equal, two, angle"), "{e}");
+    let e = m.err("edit_feature", json!({"id": id, "params": {"mode": "half"}}));
+    assert!(e.contains("symmetric"), "{e}");
+}
+
+#[test]
+fn a_custom_feature_takes_only_its_own_values() {
+    let mut m = Mcp::start("values");
+    m.ok("define_custom_feature", json!({"name": "Box", "params": [{"name": "w", "default": 10}], "source": "cube(w, 5, 5)"}));
+    let e = m.err("add_feature", json!({"kind": "custom", "params": {"name": "Box", "values": {"width": 30}}}));
+    assert!(e.contains("width") && e.contains("it takes w"), "{e}");
+    m.ok("add_feature", json!({"kind": "custom", "params": {"name": "Box", "values": {"w": 30}}}));
+    m.err("define_custom_feature", json!({"name": "", "source": "cube(1, 1, 1)"}));
+}
+
+#[test]
 fn a_batch_that_went_wrong_is_an_error() {
     let mut m = Mcp::start("batch");
     m.block(json!(true));

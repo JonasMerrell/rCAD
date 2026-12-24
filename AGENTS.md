@@ -106,6 +106,8 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   earlier shape).
   A `batch` that stopped at a failing call (`stopped_at`) counts as failed; the
   calls before it stay.
+- `notes` in the result of `add_feature` or `edit_feature` names params that
+  have no effect as the feature is set, e.g. a revolve's `angle` with mode `full`.
 - Output paths are relative to the working directory, and missing folders are
   created. Input files (`import_file`, `open_document`, images) given as
   relative paths are looked for in the working directory and then, for `run`,
