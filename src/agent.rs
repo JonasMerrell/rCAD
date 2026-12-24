@@ -602,7 +602,7 @@ impl Session {
                     let sent = if force { crate::remote::push(&c, &file, Some("*")) } else { crate::remote::push_seen(&c, &file, &seen) };
                     match sent {
                         Ok(p) => {
-                            seen.etag = p.etag.clone();
+                            seen.synced(&p.etag);
                             self.seen = Some(seen);
                             v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats, "cache_entries_sent": p.cache_sent});
                         }
