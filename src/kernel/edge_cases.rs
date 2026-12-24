@@ -178,3 +178,19 @@ fn plate(doc: &mut Document, x: f64, t: &str) -> FeatId {
     let s = sketch(doc, top(), &[[x, 0.0, x + 40.0, 20.0]], &[]);
     add(doc, "sheetMetal", json!({"profile": [region(s, x + 20.0, 10.0)], "thickness": t, "op": "new"}))
 }
+
+/// A tab is as thick as the sheet metal part it touches (it was as thick as any one of them).
+#[test]
+fn a_tab_takes_the_thickness_of_its_own_part() {
+    // several times: which part it took changed from run to run
+    for _ in 0..6 {
+        let mut doc = Document::default();
+        plate(&mut doc, 0.0, "1");
+        plate(&mut doc, 100.0, "4");
+        let s = sketch(&mut doc, top(), &[[140.0, 5.0, 150.0, 15.0]], &[]);
+        add(&mut doc, "tab", json!({"profiles": [region(s, 145.0, 10.0)]}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        near(volumes(&r).iter().sum(), 800.0 + 3200.0 + 400.0);
+    }
+}

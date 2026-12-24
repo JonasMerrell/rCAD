@@ -1310,7 +1310,14 @@ impl<'a> Model<'a> {
                 let mut tools = vec![];
                 for (face, fr) in &faces {
                     // thickness from the sheet metal part the tab touches
-                    let info = self.sheet.values().next().copied().ok_or("there is no sheet metal part")?;
+                    let fs = Shape::from(face);
+                    let info = self
+                        .bodies
+                        .iter()
+                        .filter_map(|b| self.sheet.get(&b.id).map(|i| (occ::distance(&b.shape, &fs).map_or(f64::INFINITY, |d| d.0), *i)))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .ok_or("there is no sheet metal part")?
+                        .1;
                     let s = occ::prism(&Shape::from(face), -fr.normal() * info.t)?;
                     let s2 = occ::prism(&Shape::from(face), fr.normal() * info.t)?;
                     // go into the material: whichever side overlaps the part more
