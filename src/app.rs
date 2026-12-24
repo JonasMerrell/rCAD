@@ -1821,12 +1821,24 @@ impl App {
             });
             return;
         }
-        Frame::new().fill(theme::panel_2()).corner_radius(theme::radius() + 2).inner_margin(Margin::symmetric(3, 1)).show(ui, |ui| {
+        // a chip isn't broken over two rows, so one too wide for what is left of this row (going by
+        // its width in the last frame) starts the next instead of running off the window
+        let id = ui.next_auto_id().with("group-width");
+        let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+        if ui.layout().main_wrap() && width > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
+        let r = Frame::new().fill(theme::panel_2()).corner_radius(theme::radius() + 2).inner_margin(Margin::symmetric(3, 1)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 add(ui);
             });
         });
+        let now = r.response.rect.width();
+        if (now - width).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, now));
+            ui.ctx().request_repaint();
+        }
         ui.spacing_mut().item_spacing.x = 1.0;
     }
 
@@ -4996,6 +5008,27 @@ mod key_tests {
         assert!(!same_drag(last, a, None, 4));
         assert!(!same_drag(last, b, Some(2.5), 4));
         assert!(!same_drag(last, a, Some(2.5), 3));
+    }
+
+    #[test]
+    fn toolbar_groups_wrap_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+        let mut rects = vec![];
+        for _ in 0..3 {
+            rects.clear();
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for _ in 0..5 {
+                        App::group(ui, |ui| rects.push(ui.allocate_space(egui::vec2(150.0, 20.0)).1));
+                    }
+                });
+            });
+        }
+        assert!(rects.iter().all(|r| r.right() <= 400.0), "{rects:?}");
+        // two to a row
+        let row = |i: usize| (rects[i].top() / 24.0) as i32;
+        assert_eq!([0, 1, 2, 3, 4].map(row), [0, 0, 1, 1, 2], "{rects:?}");
     }
 
     #[test]
