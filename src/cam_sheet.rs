@@ -1023,6 +1023,13 @@ impl Load {
                     if !l.setups.contains(si) {
                         l.setups.push(*si);
                     }
+                    // one load, but another setup was simulated with it out further or less far
+                    if (l.tool.stickout - t.stickout).abs() > 0.5 {
+                        let f = format!("set to {} mm stick-out in {}", fmt_mm(t.stickout), setup_name(*si));
+                        if !l.flags.contains(&f) {
+                            l.flags.push(f);
+                        }
+                    }
                 }
                 None => {
                     let order = load.tools.len() + 1;
@@ -1372,6 +1379,17 @@ mod tests {
         let j = l.json();
         assert_eq!(j["one_load"], false);
         assert!(j["tools"][1]["flags"][0].as_str().unwrap().contains("also wanted"));
+    }
+
+    #[test]
+    fn load_flags_one_tool_at_two_stick_outs() {
+        let mut long = tool(ToolKind::Flat, 6.0, 1);
+        long.stickout = 40.0;
+        let names = || vec!["Op 1".to_string(), "Op 2".to_string()];
+        let l = Load::new(&atc(0), names(), &[(0, tool(ToolKind::Flat, 6.0, 1)), (1, long.clone())], None);
+        assert_eq!(l.tools[0].flags, vec!["set to 40 mm stick-out in Op 2".to_string()]);
+        assert!(!l.one_load() && l.html().contains("set to 40 mm stick-out in Op 2"));
+        assert!(Load::new(&atc(0), names(), &[(0, long.clone()), (1, long)], None).one_load());
     }
 
     /// Tools missing from the machine's tool table, or with another tool in their pocket there, and more tools than pockets.
