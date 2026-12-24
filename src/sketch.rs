@@ -1241,12 +1241,13 @@ impl System {
         }
         let side = |v: f64| match keep_sides {
             None => 0.0,
-            _ if v < 0.0 => -1.0,
+            // (on the line give or take the solver's own rounding is neither side)
+            _ if v < -2e-5 => -1.0,
             _ => 1.0,
         };
         // a size below zero has no side to be on
         let dist_side = |v: f64, d: f64| if d < 0.0 { 0.0 } else { side(v) };
-        let off_line = |p: usize, a: usize, b: usize| (p2(&x0, b) - p2(&x0, a)).perp_dot(p2(&x0, p) - p2(&x0, a));
+        let off_line = |p: usize, a: usize, b: usize| (p2(&x0, b) - p2(&x0, a)).normalize_or_zero().perp_dot(p2(&x0, p) - p2(&x0, a));
         // the angle from line p-q to line r-t now
         let angle_now = |p: usize, q: usize, r: usize, t: usize| (p2(&x0, q) - p2(&x0, p)).angle_to(p2(&x0, t) - p2(&x0, r));
         // that angle or its opposite, whichever is nearer
@@ -1960,6 +1961,12 @@ mod tests {
         s.constraints.push(Constraint::PointLineDistance { p, l, dim: Dim::new("5", [0.0; 2]) });
         assert!(solve_mm(&mut s).ok);
         assert!((s.pv(p) - DVec2::new(8.0, 5.0)).length() < 1e-4);
+        // down to nothing and up again comes back on the same side
+        for want in ["0", "8"] {
+            s.constraints.last_mut().unwrap().dim_mut().unwrap().expr = want.into();
+            assert!(solve_mm(&mut s).ok);
+        }
+        assert!((s.pv(p) - DVec2::new(8.0, 8.0)).length() < 1e-4, "{}", s.pv(p));
 
         for (to, perpendicular) in [(DVec2::new(15.0, 0.0), true), (DVec2::new(0.0, 15.0), false)] {
             let mut s = Sketch::default();
