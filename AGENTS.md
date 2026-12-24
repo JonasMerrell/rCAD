@@ -106,8 +106,14 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   earlier shape).
   A `batch` that stopped at a failing call (`stopped_at`) counts as failed; the
   calls before it stay.
-- `notes` in the result of `add_feature` or `edit_feature` names params that
-  have no effect as the feature is set, e.g. a revolve's `angle` with mode `full`.
+- A param that only counts in another mode sets that mode when the call gives none: a
+  revolve's `angle` makes it mode `one`, a hole's `depth` blind (`through` false), `cb_*` or
+  `cs_*` a counterbore or countersink, an extrude's `up_to` ends it there and `depth2` adds
+  the second direction, a chamfer's `distance2` or `angle` its mode, a fillet's `end_radius`
+  makes it variable, a plane's or transform's `angle` its mode. `notes` in the result says so.
+  A mode you give is never changed, nor one an existing feature was already set to by
+  `edit_feature`: `notes` then names the params that have no effect, e.g. a revolve's `angle`
+  with mode `full`.
 - Output paths are relative to the working directory, and missing folders are
   created. Input files (`import_file`, `open_document`, images) given as
   relative paths are looked for in the working directory and then, for `run`,
@@ -179,6 +185,8 @@ https://github.com/JonasMerrell/rcad-plugins (Gridfinity, Honeycomb Storage Wall
 
 - A plugin provides nothing until it is trusted. Pass `trust: true` only when the user agreed to
   the permissions it asks for (`files`, `network`, `process`); feature-only plugins ask for none.
+  Installed or updated from another source than the trusted copy came from, it has to be trusted
+  again: the result's `note` names both sources, and it is the user's decision again.
 - A plugin feature is used like any custom feature, by name; the document gets its own copy of the
   script (with the plugin's id and version), so it rebuilds where the plugin isn't installed.
   `plugins` lists `document_updates` when the installed plugin's copy differs;

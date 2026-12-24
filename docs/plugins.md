@@ -31,6 +31,13 @@ A plugin provides nothing until the user trusts it: the editor asks on first loa
 adds and the permissions it wants. A plugin asking for more permissions after an update is asked
 about again.
 
+The trust is for the source the plugin was installed from (`source` in plugins.json): the plugin
+index by its address, a git repository or ZIP address (with its `#folder`), or a folder or ZIP file by
+its path. An update from the same source stays trusted. A copy of the same id from anywhere else, the
+index included, provides nothing and none of it runs until the user trusts it again; the question names
+both sources. A plugin trusted by an rCAD that didn't keep the source yet goes on working; the next
+install of it asks once, unless it brings the very same files.
+
 | | features | commands and exporters |
 |---|---|---|
 | shapes, booleans, queries, numbers | yes | yes |

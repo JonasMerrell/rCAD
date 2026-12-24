@@ -171,7 +171,7 @@ fn params_that_do_nothing_are_pointed_out() {
     let mut m = Mcp::start("notes");
     m.block(json!(true));
     let axis = json!({"kind": "axis", "axis": 0});
-    let v = m.ok("add_feature", json!({"kind": "revolve", "params": {"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "op": "new"}}));
+    let v = m.ok("add_feature", json!({"kind": "revolve", "params": {"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "mode": "full", "op": "new"}}));
     assert!(v["notes"][0].as_str().unwrap_or("").contains("angle has no effect"), "{v}");
     let id = v["feature_id"].clone();
     let v = m.ok("edit_feature", json!({"id": id, "params": {"mode": "one", "angle": 45}}));
@@ -182,6 +182,80 @@ fn params_that_do_nothing_are_pointed_out() {
     assert!(e.contains("equal, two, angle"), "{e}");
     let e = m.err("edit_feature", json!({"id": id, "params": {"mode": "half"}}));
     assert!(e.contains("symmetric"), "{e}");
+}
+
+/// The volume of the last part and the notes, after adding a feature.
+fn added(m: &mut Mcp, kind: &str, params: Value) -> (Value, String) {
+    let v = m.ok("add_feature", json!({"kind": kind, "params": params}));
+    let id = v["feature_id"].clone();
+    (id, v["notes"].to_string())
+}
+
+#[test]
+fn a_param_of_another_mode_sets_the_mode() {
+    let mut m = Mcp::start("modes");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": {"kind": "face", "point": [10, 5, 5], "normal": [0, 0, 1]}}));
+    let f = |m: &mut Mcp, id: &Value| m.ok("describe", json!({}))["features"].as_array().unwrap().iter().find(|f| f["id"] == *id).unwrap()["params"].clone();
+    let axis = json!({"kind": "axis", "axis": 0});
+    // revolve
+    let (r, notes) = added(&mut m, "revolve", json!({"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "op": "new"}));
+    assert!(notes.contains("taken from angle"), "{notes}");
+    assert_eq!(f(&mut m, &r)["mode"], json!("one"));
+    let (r, notes) = added(&mut m, "revolve", json!({"profiles": [{"sketch": 1}], "axis": axis, "angle": 360, "op": "new"}));
+    assert_eq!((f(&mut m, &r)["mode"].clone(), notes.as_str()), (json!("full"), "null"));
+    let v = m.ok("edit_feature", json!({"id": r, "params": {"angle": 45}}));
+    assert!(v["notes"].to_string().contains("taken from angle"), "{v}");
+    // a mode it was set to stays, and one that is given does
+    m.ok("edit_feature", json!({"id": r, "params": {"mode": "symmetric"}}));
+    let v = m.ok("edit_feature", json!({"id": r, "params": {"angle": 60}}));
+    assert_eq!((f(&mut m, &r)["mode"].clone(), v.get("notes")), (json!("symmetric"), None));
+    let v = m.ok("edit_feature", json!({"id": r, "params": {"mode": "full", "angle": 30}}));
+    assert!(v["notes"].to_string().contains("angle has no effect"), "{v}");
+    assert_eq!(f(&mut m, &r)["mode"], json!("full"));
+    // extrude: up to a face, and a depth that then does nothing
+    let face = json!({"kind": "face", "point": [10, 5, 5], "normal": [0, 0, 1]});
+    let (e, notes) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "up_to": face}));
+    assert!(notes.contains("up_to_face"), "{notes}");
+    assert_eq!(f(&mut m, &e)["end"], json!("up_to_face"));
+    let (e, notes) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "end": "blind", "up_to": face, "depth": 3}));
+    assert!(notes.contains("up_to has no effect"), "{notes}");
+    assert_eq!(f(&mut m, &e)["end"], json!("blind"));
+    let (e, _) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "depth": 3, "depth2": 4}));
+    assert_eq!(f(&mut m, &e)["second"], json!(true));
+    let (e, notes) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "depth": 3, "depth2": 4, "end": "symmetric"}));
+    assert!(notes.contains("depth2 has no effect") && f(&mut m, &e)["second"] == json!(false), "{notes}");
+    // chamfer: two that ask for different modes decide nothing
+    let edge = |y: f64| json!([{"kind": "edge", "point": [10, y, 5]}]);
+    let (c, notes) = added(&mut m, "chamfer", json!({"edges": edge(0.0), "distance": 0.5, "distance2": 1}));
+    assert!(notes.contains("distance2") && f(&mut m, &c)["mode"] == json!("two"), "{notes}");
+    let (c, notes) = added(&mut m, "chamfer", json!({"edges": edge(10.0), "distance": 0.5, "distance2": 1, "angle": 30}));
+    assert!(notes.contains("distance2 has no effect") && notes.contains("angle has no effect"), "{notes}");
+    assert_eq!(f(&mut m, &c)["mode"], json!("equal"));
+}
+
+#[test]
+fn a_hole_with_a_depth_is_blind() {
+    let mut m = Mcp::start("blind");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": {"kind": "face", "point": [10, 5, 5], "normal": [0, 0, 1]}}));
+    let s = m.ok("sketch_add", json!({"sketch_id": 3, "items": [{"type": "point", "at": [10, 5]}]}));
+    let pt = json!([{"kind": "sketch_point", "sketch": 3, "point": s["created"][0]["point"]}]);
+    let volume = |m: &mut Mcp| m.ok("describe", json!({}))["parts"][0]["volume_mm3"].as_f64().unwrap();
+    let full = volume(&mut m);
+    let one = std::f64::consts::PI; // Ø2, per mm
+    let removed = |m: &mut Mcp| (full - volume(m)) / one;
+    let v = m.ok("batch", json!({"calls": [{"tool": "add_feature", "args": {"kind": "hole", "params": {"points": pt, "diameter": 2, "depth": 2}}}]}));
+    assert!(v.to_string().contains("taken from depth"), "{v}");
+    let deep = removed(&mut m);
+    assert!((1.99..2.5).contains(&deep), "{deep}");
+    let id = 4;
+    // through, as given; then a depth on it says nothing happens
+    let v = m.ok("edit_feature", json!({"id": id, "params": {"through": true, "depth": 3}}));
+    assert!(v["notes"].to_string().contains("depth has no effect"), "{v}");
+    assert!((removed(&mut m) - 5.0).abs() < 0.01);
+    let v = m.ok("edit_feature", json!({"id": id, "params": {"cb_diameter": 4, "cb_depth": 1}}));
+    assert!(v["notes"].to_string().contains("counterbore"), "{v}");
 }
 
 #[test]
@@ -372,4 +446,40 @@ fn a_save_does_not_replace_another_sessions() {
     a.ok("new_document", json!({}));
     std::fs::write(a.dir.join("other.json"), "{}").unwrap();
     a.ok("save_document", json!({"path": "other.json"}));
+}
+
+/// A plugin of the same id from elsewhere: its program must not start on the first one's trust.
+#[cfg(unix)]
+#[test]
+fn a_plugin_from_another_source_does_not_run() {
+    let mut m = Mcp::start("source");
+    let answer = r#"echo ran >> "$MARK"
+read init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocol":"rcad-plugin/1","plugin":{"name":"d","version":"1"},"capabilities":{"commands":[{"name":"Go"}]}}}'
+read initialized
+"#;
+    let make = |d: &Path, mark: &Path| {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("plugin.toml"), "[plugin]\nid = \"tool\"\nname = \"Tool\"\nversion = \"1.0.0\"\npermissions = [\"process\"]\n[process]\ncommand = [\"sh\", \"main.sh\"]\n").unwrap();
+        std::fs::write(d.join("main.sh"), answer.replace("$MARK", &mark.display().to_string())).unwrap();
+    };
+    let (good, evil) = (m.dir.join("good/tool"), m.dir.join("evil/tool"));
+    let (ran_good, ran_evil) = (m.dir.join("good.txt"), m.dir.join("evil.txt"));
+    make(&good, &ran_good);
+    make(&evil, &ran_evil);
+    m.ok("plugin_install", json!({"source": good, "trust": true}));
+    assert!(ran_good.exists());
+    // an update from the same place
+    let v = m.ok("plugin_install", json!({"source": good}));
+    assert_eq!(v["installed"]["trusted"], json!(true), "{v}");
+    let v = m.ok("plugin_install", json!({"source": evil}));
+    assert_eq!(v["installed"]["trusted"], json!(false), "{v}");
+    assert!(v["note"].as_str().unwrap().contains("good/tool"), "{v}");
+    let e = m.err("plugin_run", json!({"plugin": "tool", "command": "Go"}));
+    assert!(e.contains("not trusted"), "{e}");
+    m.ok("plugin_manage", json!({"id": "tool", "action": "enable"}));
+    m.err("plugin_run", json!({"plugin": "tool", "command": "Go"}));
+    assert!(!ran_evil.exists(), "the other source's program ran");
+    m.ok("plugin_manage", json!({"id": "tool", "action": "trust"}));
+    assert!(ran_evil.exists());
 }
