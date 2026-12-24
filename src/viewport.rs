@@ -180,7 +180,7 @@ pub fn paint_background(painter: &egui::Painter, rect: egui::Rect, realistic: bo
 /// lists, windows) keeps the wheel to itself, but for the small strips of buttons and labels,
 /// which have no use for it.
 fn wheel_reaches(ctx: &egui::Context, layer: egui::LayerId, p: Pos2) -> bool {
-    const STRIPS: [&str; 7] = ["view-cube", "view-tools", "section-offset", "isolation-banner", "command-bar", "pencil-bar", "toast"];
+    const STRIPS: [&str; 6] = ["view-cube", "section-offset", "isolation-banner", "command-bar", "pencil-bar", "toast"];
     ctx.layer_id_at(p).is_none_or(|l| l == layer || l.order == egui::Order::Background || STRIPS.iter().any(|s| l.id == egui::Id::new(*s)))
 }
 
@@ -1155,6 +1155,8 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
         });
     }
     egui::Area::new(egui::Id::new("view-tools")).order(egui::Order::Middle).fixed_pos(pos).show(ui.ctx(), |ui| {
+        // an area is otherwise no higher than 400 at first, and then than it was in the last frame
+        ui.set_max_height(rect.height() - 16.0);
         egui::Frame::new()
             .fill(pal.panel)
             .stroke(Stroke::new(1.0, pal.border))
@@ -1163,7 +1165,8 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
             .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.vertical(|ui| {
+                // the strip scrolls where even the whole height of the viewport is too low for it
+                egui::ScrollArea::vertical().max_height((rect.height() - 26.0).max(64.0)).show(ui, |ui| {
                     let btn = |ui: &mut Ui, icon: &str, tip: &str, on: bool| {
                         let fg = if on { pal.active_text } else { pal.text };
                         let mut b = egui::Button::image(crate::icons::image(icon, 18.0).tint(fg)).min_size(egui::vec2(28.0, 28.0));
@@ -1604,7 +1607,7 @@ mod tests {
         for _ in 0..3 {
             let _ = ctx.run_ui(Default::default(), |ui| {
                 layer = ui.layer_id();
-                for (id, x) in [("some-list", 100.0), ("view-tools", 300.0)] {
+                for (id, x) in [("some-list", 100.0), ("view-cube", 300.0)] {
                     egui::Area::new(egui::Id::new(id)).fixed_pos(Pos2::new(x, 100.0)).show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(50.0, 50.0)));
                 }
             });
