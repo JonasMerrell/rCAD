@@ -23,7 +23,7 @@ to the same small service the rCAD Capture app uploads photos to.
   for an assembly, its instances and mates. Tap a feature to ask Claude about it, suppress it or
   delete it (Claude does the edit on netdash).
 - **Viewer**: rCAD's own interactive web page of the document (the page *File → Export web
-  viewer* writes), built on netdash with `export_web` and cached until the document changes. Pick
+  viewer* writes), built on netdash with `export_web` and kept until something in that tab changes (*Views are kept*, below). Pick
   any Part Studio or Assembly; assemblies keep their mate sliders and animations.
 - **Manufacture tabs**: the toolpath playback page (`export_cam_simulation`: stock being cut,
   tool, fixtures, time line) with a chip for the setup sheet. The tray lists the simulation's
@@ -38,7 +38,7 @@ to the same small service the rCAD Capture app uploads photos to.
   swinging for a modal study, the response playing over time for a transient one, and tap to read
   a value. A Pictures chip shows rCAD's colour-map pictures from the same solve (and the response
   over time as a chart). The tray lists the results,
-  supports and loads, material and mesh. Results are cached until the document changes.
+  supports and loads, material and mesh. Results are kept until the simulation or its part changes.
 - **PCB tabs**: the board's top and bottom copper, the schematic and, when the board has a circuit
   simulation set up, its probes' waveforms; a 3D chip shows the board with its parts in 3D
   (`pcb_3d`, not saved to the document). The tray lists unrouted connections, the probes'
@@ -92,6 +92,34 @@ them to its web view itself, so the viewer doesn't wait for the internet or need
 *How long the view took* shows where the time went the last time a tab was opened (netdash, the
 scripts, the first frame); the same goes to logcat under `rcad-view`.
 
+## Views are kept
+
+Opening a tab shows the last page made of it at once, and rCAD only runs when something that tab is
+made of has changed (`rcad_pages.py`):
+
+- **What a page is made of.** Each page is filed under a hash of the tab and every tab it uses (an
+  assembly's Part Studios and sub-assemblies, a drawing's model, a setup's machine and the setups
+  before it…), not the whole file. Saving another tab, a note or the active tab doesn't touch it.
+  What a new version of rCAD adds to the file, and this doesn't know, counts for every tab, and a
+  file it can't read this way is hashed whole. rCAD's version counts too; another build of the same
+  version only refreshes the page in the background.
+- **When it has changed**, the last page is shown with an amber line, *Updating · view from 14:05*,
+  while the new one is built, and is swapped for it with the camera where it was. A page
+  you have been looking at isn't pulled away: the line says *Changed since* and a tap swaps it. If
+  the rebuild fails the line is red and gives rCAD's error; without a connection it says that the
+  view may be out of date. A note can't be placed on an old page: the button brings the new one in
+  first, and the service refuses a note whose page was made from another model (409).
+- **Building ahead.** About 12 s after a document stops being saved, the service rebuilds the tabs
+  the phone looked at in the last 7 days (up to 3 per document), one at a time at the lowest
+  priority, and stops when it is saved again. Builds over 15 minutes wait until they are asked for.
+- **On the phone**, the app (1.1) keeps the pages it has shown (up to 150 MB, in its cache folder)
+  and opens them before it has even reached netdash; the service answers 304 when they are current.
+  *Reload the 3D view* in the menu drops the copy. Unpairing or pairing again drops them all.
+
+On netdash they are in `~/.cache/rcad-mobile` (up to 1 GB, the least recently opened go first), which
+can be deleted at any time. KiCad's 3D models (downloaded once) are not part of a page's hash.
+The app logs how long each view took as `adb logcat -s rcad-view`.
+
 ## Setup on netdash
 
 1. Build rCAD (`cargo build --release`) or unpack a release, so `rcad` is on the PATH, at
@@ -101,7 +129,7 @@ scripts, the first frame); the same goes to logcat under `rcad-view`.
 3. Install or update the service (it is the rCAD Capture receiver, which now also serves this app):
 
    ```sh
-   cp capture/receiver/rcad_capture_receiver.py capture/receiver/rcad_projects.py capture/receiver/rcad_print.py ~/.local/share/rcad-capture/
+   cp capture/receiver/rcad_{capture_receiver,projects,pages,print}.py ~/.local/share/rcad-capture/
    cp capture/receiver/rcad-capture-receiver.service ~/.config/systemd/user/
    cp mobile/android/app/build/outputs/apk/release/app-release.apk ~/.local/share/rcad-capture/rcad.apk
    systemctl --user daemon-reload && systemctl --user restart rcad-capture-receiver
@@ -141,13 +169,15 @@ All on the receiver's port and token (see `capture/receiver/rcad_projects.py`):
     GET  /api/project/<pid>/file/<path>    one of a project's other files
     GET  /api/doc/<id>                     tabs, saved chats, running request
     GET  /api/doc/<id>/view?studio=N|assembly=N|cam=N|drawing=N|simulation=N|pcb=N[&page=P]&t=<token>
+    GET  /api/doc/<id>/view/state?studio=N|…&have=<key>[&retry=1]   is the page with that key current?
+                                           {"state": "current"|"ready"|"building"|"failed"|"gone", …}
     GET  /api/doc/<id>/tree?studio=N|assembly=N|cam=N|drawing=N|simulation=N|pcb=N   feature tree, variables, parts / instances, mates /
                                                     for other tabs: summary, pages and sections of rows
     GET  /api/doc/<id>/chats/<chat>
     POST /api/doc/<id>/chat {"text", "chat_id"?, "studio"?, "model"?, "effort"?, "images"?: [base64 JPEG/PNG]}  → {"job"}
     GET  /api/jobs/<job>?after=N           events (long poll)
     POST /api/jobs/<job>/stop
-    POST /api/doc/<id>/note {"action": "add"|"edit"|"delete", "studio", "at", "normal", "text", "id"}
+    POST /api/doc/<id>/note {"action": "add"|"edit"|"delete", "studio", "at", "normal", "text", "id", "view"?}   "view": the key of the page tapped
     POST /api/doc/<id>/sync                commit and sync with GitHub
     POST /api/doc/<id>/resolve {"keep": "mine"|"theirs"}
     GET  /api/github                       account
