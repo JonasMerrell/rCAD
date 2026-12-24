@@ -123,6 +123,10 @@ fn revisions(doc: &Document) -> String {
     if doc.features.iter().any(|f| drafted(&f.op)) {
         out += "\ndraft 1";
     }
+    // 1: a shell that makes invalid geometry is an error
+    if doc.features.iter().any(|f| matches!(f.op, Op::Shell { .. })) {
+        out += "\nshell 1";
+    }
     out
 }
 
@@ -542,6 +546,7 @@ mod tests {
             with("extrude", &[("op", "remove".into())]),
             with("revolve", &[("op", "intersect".into())]),
             with("hole", &[]),
+            with("shell", &[]),
             with("extrude", &[("draft", "3".into()), ("end", "symmetric".into())]),
             with("extrude", &[("draft", "3".into()), ("second", true.into())]),
         ];

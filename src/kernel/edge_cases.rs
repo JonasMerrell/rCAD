@@ -415,3 +415,34 @@ fn draft_on_every_extrude_that_can_have_it() {
     }
     assert!(last_error(&boss(json!({"end": "symmetric", "depth": "60", "draft": "45"}))).unwrap().contains("sides meet"));
 }
+
+/// A shell can come out broken (faces that don't close, a fraction of the volume): that is an error and the part
+/// stays as it was. It was only a warning, and the broken part went on to the next feature.
+#[test]
+fn a_shell_that_breaks_the_part_is_an_error() {
+    let shelled = |faces: Value, t: &str| {
+        let mut doc = Document::default();
+        let s = sketch(&mut doc, top(), &[[0.0, 0.0, 60.0, 40.0]], &[]);
+        add(&mut doc, "extrude", json!({"profiles": [region(s, 5.0, 5.0)], "depth": "20", "op": "new"}));
+        let mut sk = Sketch::default();
+        let pts: Vec<_> = [[10.0, 10.0], [50.0, 30.0]].iter().map(|p| sk.add_point(DVec2::from(*p))).collect();
+        let on = serde_json::from_value(face([30.0, 20.0, 20.0], [0.0, 0.0, 1.0])).unwrap();
+        let s = doc.insert("Sketch".into(), Op::Sketch { plane: on, sketch: sk, frame: Frame::TOP });
+        let pts: Vec<Value> = pts.iter().map(|p| json!({"kind": "sketch_point", "sketch": s, "point": p})).collect();
+        add(&mut doc, "hole", json!({"points": pts, "diameter": "5", "through": true, "hole_type": "counterbore", "cb_diameter": "9", "cb_depth": "5"}));
+        let whole = build(&doc).bodies[0].volume;
+        add(&mut doc, "shell", json!({"faces": [faces], "thickness": t}));
+        (whole, build(&doc))
+    };
+    let (t, b) = (face([30.0, 20.0, 20.0], [0.0, 0.0, 1.0]), face([30.0, 20.0, 0.0], [0.0, 0.0, -1.0]));
+    for (f, d) in [(&t, "4"), (&b, "3"), (&b, "4")] {
+        let (whole, r) = shelled(f.clone(), d);
+        assert!(last_error(&r).is_some_and(|e| e.contains("the shell produced")), "{d}: {:?}", r.features);
+        assert_eq!(volumes(&r), vec![whole]);
+        assert!(r.issues.is_empty(), "{:?}", r.issues);
+    }
+    // one that comes out right is what it was
+    let (_, r) = shelled(t, "2");
+    assert_eq!(last_error(&r), None);
+    assert!((volumes(&r)[0] - 13744.6104).abs() < 1e-3, "{:?}", volumes(&r));
+}

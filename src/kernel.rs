@@ -1058,7 +1058,9 @@ impl<'a> Model<'a> {
                     if unique_faces(&s).len() == unique_faces(shape).len() && (volume(&s) - volume(shape)).abs() <= 1e-9 * volume(shape).abs() {
                         return Err(format!("the shell changed nothing (is {:.3} mm too thick for the part?)", t.abs()));
                     }
-                    Ok(s)
+                    // a part the kernel finds broken is an error, as it is for fillets and sweeps
+                    let hint = if occ::is_valid(shape) { " (walls too thick, or a face it can't follow? Try another thickness, or shell before the holes and fillets)" } else { " (the part was already broken before it)" };
+                    occ::checked(s, "the shell", hint)
                 })
             }
             Op::Draft { faces, neutral, angle } => {
