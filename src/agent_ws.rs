@@ -1346,11 +1346,12 @@ fn standard_views(d: &mut Drawing, studio: usize, bodies: &[BodyMesh]) {
         ("front", front),
         ("top", [front[0], front[1] + fh / 2.0 + 25.0 + size.y * scale / 2.0]),
         ("right", [front[0] + fw / 2.0 + 25.0 + size.y * scale / 2.0, front[1]]),
-        ("iso", [sheet[0] - 30.0 - (size.x + size.y) * scale * 0.45, sheet[1] - 30.0 - (size.z + size.y) * scale * 0.45]),
+        ("iso", drawing_ui::iso_corner(sheet, size, scale)),
     ] {
         d.next_id += 1;
         d.views.push(DrawView { id: d.next_id, studio, dir: dir.into(), pos, scale, ..Default::default() });
     }
+    drawing_ui::clear_iso(d, size);
 }
 
 /// A view's 2D x and y axes in model space.

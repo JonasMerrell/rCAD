@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, Margin, Pos2, RichText, Sense, Stroke, Ui};
-use glam::DVec2;
+use glam::{DVec2, DVec3};
 
 use crate::app::{App, ToastKind};
 use crate::asm_ui::checkpoint;
@@ -287,7 +287,7 @@ pub fn add_standard_views(app: &mut App) {
         ("front", front),
         ("top", [front[0], front[1] + fh / 2.0 + gap + size.y * scale / 2.0]),
         ("right", [front[0] + fw / 2.0 + gap + size.y * scale / 2.0, front[1]]),
-        ("iso", [sheet[0] - 30.0 - (size.x + size.y) * scale * 0.45, sheet[1] - 30.0 - (size.z + size.y) * scale * 0.45]),
+        ("iso", iso_corner(sheet, size, scale)),
     ] {
         d.next_id += 1;
         let id = d.next_id;
@@ -296,7 +296,60 @@ pub fn add_standard_views(app: &mut App) {
     if d.title.first_angle {
         mirror_projection(d);
     }
+    clear_iso(d, size);
     app.dwg.fitted = false;
+}
+
+/// Where a new drawing's isometric view goes: the top right corner of the sheet.
+pub fn iso_corner(sheet: [f64; 2], size: DVec3, scale: f64) -> [f64; 2] {
+    [sheet[0] - 30.0 - (size.x + size.y) * scale * 0.45, sheet[1] - 30.0 - (size.z + size.y) * scale * 0.45]
+}
+
+/// The isometric view just added last, after the front, top and right views of a part of `size`: when
+/// it would land on one of them (a wide, flat part) it goes to the nearest free place, at a smaller
+/// scale if the sheet has none for it at the others'.
+pub fn clear_iso(d: &mut Drawing, size: DVec3) {
+    let n = d.views.len();
+    if n < 4 || d.views[n - 1].dir != "iso" {
+        return;
+    }
+    let sheet = sheet_size(&d.sheet);
+    // half the paper size of a view, and the strip under it that its label takes
+    let half = |dir: &str, s: f64| {
+        let (w, h) = match dir {
+            "front" => (size.x, size.z),
+            "top" => (size.x, size.y),
+            "right" => (size.y, size.z),
+            _ => ((size.x + size.y) * 0.5f64.sqrt(), (size.x + size.y) / 6f64.sqrt() + size.z * (2.0f64 / 3.0).sqrt()),
+        };
+        [w * s / 2.0, h * s / 2.0]
+    };
+    const LABEL: f64 = 8.0;
+    let mut taken: Vec<([f64; 2], [f64; 2])> = d.views[n - 4..n - 1]
+        .iter()
+        .map(|v| {
+            let [w, h] = half(&v.dir, v.scale);
+            ([v.pos[0] - w, v.pos[1] - h - LABEL], [v.pos[0] + w, v.pos[1] + h])
+        })
+        .collect();
+    taken.push(title_rect(d));
+    let free = |[x, y]: [f64; 2], s: f64| {
+        let [w, h] = half("iso", s);
+        let (lo, hi) = ([x - w, y - h - LABEL], [x + w, y + h]);
+        lo[0] >= 10.0 && lo[1] >= 10.0 && hi[0] <= sheet[0] - 10.0 && hi[1] <= sheet[1] - 10.0 && taken.iter().all(|(a, b)| lo[0] >= b[0] || hi[0] <= a[0] || lo[1] >= b[1] || hi[1] <= a[1])
+    };
+    let v = &mut d.views[n - 1];
+    let mut s = v.scale;
+    while s >= v.scale / 5.0 && s > 0.005 {
+        let at = iso_corner(sheet, size, s);
+        let spots = (0..(sheet[0] / 5.0) as usize).flat_map(|i| (0..(sheet[1] / 5.0) as usize).map(move |j| [i as f64 * 5.0, j as f64 * 5.0]));
+        let near = |p: &[f64; 2]| DVec2::from(*p).distance(at.into());
+        if let Some(p) = std::iter::once(at).chain(spots).filter(|p| free(*p, s)).min_by(|a, b| near(a).total_cmp(&near(b))) {
+            (v.pos, v.scale) = (p, s);
+            return;
+        }
+        s = nice_scale(s * 0.99);
+    }
 }
 
 /// Switch a drawing's orthographic views between third-angle and first-angle placement: around each
@@ -2678,6 +2731,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let cur = app.dwg.cur_sheet;
     let prims = sheet_prims(app, &d, cur);
     let stroke_of = |w: f64, color: &[u8; 3]| Stroke::new((w as f32 * zoom * 0.6).clamp(0.6, 4.0), Color32::from_rgb(color[0], color[1], color[2]));
+    // where each dimension's number is on the screen, to grab it by (they are drawn in this order)
+    let mut dims_drawn = d.dims.iter().filter(|dm| d.views.iter().any(|v| v.id == dm.view && v.sheet == cur));
+    let mut in_dim: Option<u64> = None;
+    let mut numbers: Vec<(u64, egui::Rect)> = vec![];
     for p in &prims {
         match p {
             Prim::Line { a, b, w, dashed, color } => {
@@ -2709,11 +2766,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     2 => egui::Align2::RIGHT_BOTTOM,
                     _ => egui::Align2::LEFT_BOTTOM,
                 };
-                painter.text(to_screen(*at), al, text, egui::FontId::proportional((*size as f32 * zoom * 1.2).max(4.0)), Color32::from_rgb(color[0], color[1], color[2]));
+                let r = painter.text(to_screen(*at), al, text, egui::FontId::proportional((*size as f32 * zoom * 1.2).max(4.0)), Color32::from_rgb(color[0], color[1], color[2]));
+                numbers.extend(in_dim.map(|id| (id, r.expand(3.0))));
             }
-            Prim::Dim(_) | Prim::End => {}
+            Prim::Dim(_) => in_dim = dims_drawn.next().map(|dm| dm.id),
+            Prim::End => in_dim = None,
         }
     }
+
+    let number_at = |p: Pos2| numbers.iter().rev().find(|(_, r)| r.contains(p)).map(|(id, _)| DSel::Dim(*id));
 
     // selection highlight
     let view_rect = |app: &App, v: &DrawView| -> Option<egui::Rect> {
@@ -2896,6 +2957,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             }
                         }
                     }
+                    if let Some(s) = number_at(p) {
+                        app.dwg.sel = Some(s);
+                    }
                 }
                 DTool::Dimension => {
                     if let Some((vid, q)) = app.dwg.hover_pt {
@@ -2987,6 +3051,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // dragging views, notes and dimension offsets
     if app.dwg.tool == DTool::Select {
         if resp.drag_started_by(egui::PointerButton::Primary) {
+            // a dimension's number is taken hold of straight away, whatever was selected (its view, often)
+            if let Some(s) = ui.input(|i| i.pointer.press_origin()).and_then(number_at) {
+                app.dwg.sel = Some(s);
+            }
             if let (Some(sel), Some(p)) = (app.dwg.sel, ui.input(|i| i.pointer.press_origin())) {
                 let orig = match sel {
                     DSel::View(id) => d.views.iter().find(|v| v.id == id).map(|v| v.pos),
@@ -3180,6 +3248,44 @@ mod tests {
             // third-angle: the end view to the right, where the cone points; first-angle: to the left
             assert_eq!(circles > narrow, !first, "first angle {first}");
             assert_eq!(circles < wide, first, "first angle {first}");
+        }
+    }
+
+    /// A new drawing's 3D view lies clear of the others (90 x 45 x 15 mm: it covered the top view).
+    #[test]
+    fn a_new_isometric_view_covers_no_other() {
+        for (x, y, z) in [(90.0, 45.0, 15.0), (60.0, 40.0, 8.0), (15.0, 45.0, 90.0), (200.0, 200.0, 200.0), (300.0, 20.0, 20.0), (10.0, 10.0, 10.0)] {
+            for first_angle in [false, true] {
+                let mut d = Drawing::default();
+                d.title.first_angle = first_angle;
+                let [w, h] = sheet_size(&d.sheet);
+                let s = nice_scale(((w - 60.0) / (x + y * 1.8)).min((h - 80.0) / (z + y * 1.6)));
+                let front = [40.0 + x * s / 2.0, 60.0 + z * s / 2.0];
+                let size = DVec3::new(x, y, z);
+                let corner = iso_corner([w, h], size, s);
+                for (dir, pos) in [
+                    ("front", front),
+                    ("top", [front[0], front[1] + z * s / 2.0 + 25.0 + y * s / 2.0]),
+                    ("right", [front[0] + x * s / 2.0 + 25.0 + y * s / 2.0, front[1]]),
+                    ("iso", corner),
+                ] {
+                    d.views.push(DrawView { dir: dir.into(), pos, scale: s, ..Default::default() });
+                }
+                if first_angle {
+                    mirror_projection(&mut d);
+                }
+                clear_iso(&mut d, size);
+                let v = &d.views[3];
+                let k = v.scale / 2.0;
+                let (iw, ih) = ((x + y) * 0.7071 * k, ((x + y) * 0.4082 + z * 0.8165) * k);
+                for (o, (ow, oh)) in d.views.iter().zip([(x, z), (x, y), (y, z)]) {
+                    let clear = (v.pos[0] - o.pos[0]).abs() >= iw + ow * s / 2.0 - 0.01 || (v.pos[1] - o.pos[1]).abs() >= ih + oh * s / 2.0 - 0.01;
+                    assert!(clear, "{x} x {y} x {z}, first angle {first_angle}: {v:?} on {o:?}");
+                }
+                if (x, y, z) == (10.0, 10.0, 10.0) && !first_angle {
+                    assert_eq!((v.pos, v.scale), (corner, s), "one that was clear stays where it was");
+                }
+            }
         }
     }
 
