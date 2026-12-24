@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use super::{R, Session, round};
 use crate::cam::{self, Cam, OpKind, Operation, Tool, ToolKind};
 use crate::cam_paths::{self, Move, Part, Toolpath};
+use crate::cam_export::{problem_text, setup_problem};
 use crate::cam_sim::Sim;
 use crate::cam_stock::StockMap;
 use crate::drawing_ui::DocCtx;
@@ -471,21 +472,7 @@ impl Session {
             return Ok((part, paths, sim.clone(), left));
         }
         let c = &self.ws.cams[ci];
-        let stock = cam_paths::stock_box(c, &part);
-        let mut sim = Sim::new(c, &part, stock, &paths, resolution);
-        if let Some(m) = &left {
-            sim.start_from(m);
-        }
-        if !c.machine.model.is_empty() {
-            let l = crate::cam_vise::machine_for(&c)?;
-            let placed = std::sync::Arc::new(Sim::place_machine(c, &part, stock, l));
-            sim.set_machine(c, &part, placed);
-        }
-        // simulated before, in this session or an earlier one: the run kept on disk, or picked up from where the
-        // toolpaths it shares with an earlier run end
-        crate::cam_sim_saves::keep_ops(&mut sim, c, &paths, 0);
-        let disk = crate::cam_sim_cache::key(c, &part, stock, &paths, left.as_ref(), resolution, 0);
-        crate::cam_sim_cache::run(&self.sim_dirs(), disk, &mut sim);
+        let sim = crate::cam_export::simulate(c, &part, &paths, left.as_ref(), resolution, &self.sim_dirs(), &|_, _| true)?.ok_or("the simulation was stopped")?;
         self.sim_cache.insert(key, (c.clone(), part.clone(), paths.clone(), sim.clone()));
         Ok((part, paths, sim, left))
     }
@@ -1599,14 +1586,11 @@ impl Session {
                 }
                 let (part, paths, sim, left) = self.cam_sim_left(ci, res)?;
                 let c = &self.ws.cams[ci];
-                let mut problems = self.sim_problems(ci, &part, &sim);
-                problems.extend(crate::cam_verify::tool_problems(&[(c, &paths)]).into_iter().map(setup_problem));
                 let found = Self::found_outline(c, &part, left.as_ref());
-                let hash = crate::cam_verify::toolpath_hash(&paths);
+                let program = crate::cam_export::Program::new(c, &part, &paths, &sim, found);
                 let allow = a.get("allow_problems").and_then(|v| v.as_bool()).unwrap_or(false);
-                let first: Vec<String> = problems.iter().take(5).map(problem_text).collect();
-                let (path, line) = crate::cam_verify::gate(problems.len(), &first, allow, &path, hash)?;
-                let text = crate::cam_verify::stamped(&crate::cam_ui::gcode_found(c, &part, &paths, found), &line);
+                let (path, text) = program.file(&path, allow)?;
+                let crate::cam_export::Program { problems, hash, .. } = program;
                 super::write_out(&path, &text)?;
                 let warnings: Vec<String> =
                     paths.iter().flat_map(|p| p.warnings.iter().map(move |w| format!("{}: {w}", c.op(p.op).map(|o| o.name.as_str()).unwrap_or("?")))).collect();
@@ -1815,13 +1799,7 @@ impl Session {
     }
 
     fn sim_problems(&self, ci: usize, part: &Part, sim: &Sim) -> Vec<Value> {
-        let c = &self.ws.cams[ci];
-        let o = cam_paths::work_origin(c, part);
-        let names = |id: u64| c.op(id).map(|o| o.name.clone()).unwrap_or_default();
-        sim.events
-            .iter()
-            .map(|e| json!({"kind": e.kind.key(), "what": if e.what.is_empty() { e.kind.label() } else { e.what.as_str() }, "operation": names(e.op), "op_id": e.op, "at": [round(e.at[0] - o.x), round(e.at[1] - o.y), round(e.at[2] - o.z)], "depth": round(e.depth)}))
-            .collect()
+        crate::cam_export::sim_problems(&self.ws.cams[ci], part, sim)
     }
 
     fn render_sim(&self, sim: &Sim, a: &Value) -> R<Vec<u8>> {
@@ -1945,20 +1923,6 @@ fn job_report(j: &crate::cam_job::Job, v: &mut Value) {
     v["job"] = json!({"stations": stations, "tool_changes": j.tool_changes(), "cycle_time_s": round(j.cycle_time().round())});
 }
 
-/// Something wrong with a program or its setup that isn't at one place of the simulation, as a problem of it.
-fn setup_problem(what: String) -> Value {
-    json!({"kind": "program", "what": what, "operation": "", "depth": 0.0})
-}
-
-/// A problem in a line: what, in which operation, where and how deep.
-fn problem_text(p: &Value) -> String {
-    let what = p["what"].as_str().unwrap_or("");
-    match p.get("at") {
-        Some(at) => format!("{what} in '{}' at {at} ({} mm)", p["operation"].as_str().unwrap_or(""), p["depth"]),
-        None => what.to_string(),
-    }
-}
-
 /// The height (setup Z) a program's moves to the machine's top are read as: over the stock, the part and the
 /// fixtures.
 fn program_top(c: &cam::Cam, part: &Part) -> f64 {
@@ -1995,4 +1959,115 @@ struct VerifyRun {
     lines: Vec<usize>,
     /// What is wrong with the program besides what the simulation finds, with the line where there is one.
     wrong: Vec<(Option<usize>, String)>,
+}
+
+/// The window's *G-code* button against `export_gcode`: the same toolpaths, the same verdict, the same file.
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A session with a 60 x 40 x 12 plate (unit tests have no modelling kernel to build it with), and a scratch
+    /// folder of its own.
+    fn session(name: &str) -> (Session, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rcad-window-gcode-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::with_kernel(crate::worker::KernelClient::unstarted());
+        s.path = Some(dir.join("plate.json").to_string_lossy().into_owned());
+        let mut m = crate::kernel::BodyMesh { bbox: [[0.0; 3], [60.0, 40.0, 12.0]], ..Default::default() };
+        for k in 0..8 {
+            m.positions.extend([[0.0, 60.0][k & 1], [0.0, 40.0][(k >> 1) & 1], [0.0, 12.0][k >> 2]]);
+        }
+        m.indices = [[0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5]].concat();
+        s.result.bodies = vec![m];
+        (s, dir)
+    }
+
+    /// The setup as the window builds and checks it when *G-code* is pressed.
+    fn window(s: &Session, ci: usize) -> crate::cam_save_ui::Ask {
+        let cams = s.ws.cams.clone();
+        let studio = cams[ci].studio;
+        let input = |k: usize| {
+            let i = crate::cam_ui::part_input(s.bodies(studio), s.studio_doc(studio), &crate::cam_jaws::input_bodies(&cams, k));
+            crate::cam_jaws::input_for(&cams, k, i).unwrap()
+        };
+        let inputs: HashMap<usize, _> = cam_paths::setup_chain(&cams, ci).unwrap().into_iter().map(|k| (k, input(k))).collect();
+        let (_, part, paths, left, carried, _, err) = crate::cam_ui::make(cams.clone(), ci, 0, input(ci), inputs, None, None);
+        assert_eq!(err, None);
+        let mut cam = cams[ci].clone();
+        cam.stock.carried = carried;
+        crate::cam_save_ui::Ask { cam, part, paths, left, dirs: vec![] }
+    }
+
+    fn text(p: &std::path::Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn the_window_refuses_and_writes_what_export_gcode_does() {
+        let (mut s, dir) = session("gate");
+        for (tool, args) in [
+            ("create_cam", json!({"name": "Plate", "stock": {"side": 3, "top": 1, "bottom": 0, "material": "Aluminium"}, "post": "grbl"})),
+            ("cam_tool", json!({"cam": 0, "preset": "Ø6 flat"})),
+            ("cam_tool", json!({"cam": 0, "preset": "Ø6 90° chamfer"})),
+            ("cam_op", json!({"cam": 0, "kind": "face", "tool": 1})),
+            ("cam_op", json!({"cam": 0, "kind": "adaptive", "tool": 1})),
+            ("cam_op", json!({"cam": 0, "kind": "contour", "tool": 1})),
+            ("cam_op", json!({"cam": 0, "kind": "chamfer", "tool": 2, "chamfer": 0.4})),
+        ] {
+            s.call(tool, &args).unwrap();
+        }
+        let (agent, win) = (dir.join("agent.nc"), dir.join("window.nc"));
+        for post in ["grbl", "linuxcnc", "fanuc", "mach3", "rcnc"] {
+            s.call("edit_cam", &json!({"cam": 0, "post": post})).unwrap();
+            s.call("export_gcode", &json!({"cam": 0, "path": agent})).unwrap();
+            let p = crate::cam_save_ui::check(&window(&s, 0), &|_, _| true).unwrap().unwrap();
+            let (path, t) = p.file(win.to_str().unwrap(), false).unwrap();
+            assert_eq!(path, win.to_str().unwrap());
+            assert!(t.contains("(SIM OK: 0 problems"), "{t}");
+            assert_eq!(t, text(&agent), "{post}");
+        }
+        std::fs::remove_file(&agent).unwrap();
+        // the chamfer without the contour before it cuts too much at once, and both tools are T1: neither writes
+        // it, for the same reasons; both can write the marked copy
+        let (contour, chamfer) = (s.ws.cams[0].ops[2].id, s.ws.cams[0].tools[1].id);
+        s.call("cam_op", &json!({"cam": 0, "id": contour, "suppressed": true})).unwrap();
+        s.call("cam_tool", &json!({"cam": 0, "id": chamfer, "number": 1})).unwrap();
+        let e = s.call("export_gcode", &json!({"cam": 0, "path": agent})).unwrap_err();
+        let p = crate::cam_save_ui::check(&window(&s, 0), &|_, _| true).unwrap().unwrap();
+        let we = p.file(win.to_str().unwrap(), false).unwrap_err();
+        assert_eq!(e, we);
+        assert!(we.contains("chamfer cut wider") && we.contains("in 'Chamfer 1' at [") && we.contains("T1"), "the reasons are named: {we}");
+        assert!(!agent.exists());
+        s.call("export_gcode", &json!({"cam": 0, "path": agent, "allow_problems": true})).unwrap();
+        let (path, t) = p.file(win.to_str().unwrap(), true).unwrap();
+        assert_eq!(path, dir.join("window.UNSAFE.nc").to_str().unwrap());
+        assert!(t.lines().take(3).any(|l| l.starts_with("(UNSAFE:")), "{t}");
+        assert_eq!(t, text(&dir.join("agent.UNSAFE.nc")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_check_that_is_stopped_or_cannot_run_gives_no_program() {
+        let (mut s, dir) = session("stop");
+        for (tool, args) in [
+            ("create_cam", json!({"name": "Plate", "stock": {"side": 3, "top": 1, "bottom": 0, "material": "Aluminium"}})),
+            ("cam_tool", json!({"cam": 0, "preset": "Ø3 flat"})),
+            ("cam_op", json!({"cam": 0, "kind": "adaptive", "tool": 1})),
+        ] {
+            s.call(tool, &args).unwrap();
+        }
+        let mut a = window(&s, 0);
+        assert!(crate::cam_save_ui::check(&a, &|_, _| false).unwrap().is_none());
+        // the machine it was set up on can't be read: the crash check with it can't be done
+        a.cam.machine.model = dir.join("gone.rcadmachine").to_string_lossy().into_owned();
+        assert!(crate::cam_save_ui::check(&a, &|_, _| true).is_err());
+        // a setup that follows one that is gone has no toolpaths of its own to trust
+        let mut c = a.cam.clone();
+        c.machine.model.clear();
+        c.follows = "Gone".into();
+        let i = crate::cam_ui::part_input(s.bodies(c.studio), s.studio_doc(c.studio), &[]);
+        assert!(crate::cam_ui::make(vec![c], 0, 0, i, HashMap::new(), None, None).6.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
