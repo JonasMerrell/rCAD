@@ -131,6 +131,15 @@ pub(crate) struct CamBuild {
 
 type R<T> = Result<T, String>;
 
+/// The document and what goes with it (see `Session::snapshot`).
+struct Snapshot {
+    ws: crate::workspace::Workspace,
+    cur: usize,
+    path: Option<String>,
+    saved_keys: std::collections::HashSet<u64>,
+    rebuilds: u64,
+}
+
 impl Session {
     pub fn new() -> Session {
         Session::with_kernel(KernelClient::new_headless())
@@ -427,7 +436,13 @@ impl Session {
             self.flushed = self.flush()?;
         }
         if !schema::MODELLING_TOOLS.contains(&name) {
-            return self.call_guarded(name, a);
+            // these change the document in several steps, any of which can fail
+            let before = ["plugin_run", "insert_standard_part", "assembly_group"].contains(&name).then(|| self.snapshot());
+            let r = self.call_guarded(name, a);
+            if let (Err(_), Some(b)) = (&r, before) {
+                self.put_back(b)?;
+            }
+            return r;
         }
         let (cur, doc, rebuilds) = (self.cur, self.doc.clone(), self.rebuilds);
         let old = self.errors_now();
@@ -455,6 +470,29 @@ impl Session {
             v["new_errors"] = json!(new);
         }
         Ok((v, img))
+    }
+
+    /// The whole document as it is now, for `put_back`.
+    fn snapshot(&mut self) -> Snapshot {
+        self.sync();
+        Snapshot { ws: self.ws.clone(), cur: self.cur, path: self.path.clone(), saved_keys: self.saved_keys.clone(), rebuilds: self.rebuilds }
+    }
+
+    /// Go back to the document of a snapshot, dropping what changed since.
+    fn put_back(&mut self, b: Snapshot) -> R<()> {
+        if b.path != self.path {
+            let path = b.path.as_deref().map(std::path::Path::new);
+            self.kernel.cache_dirs = crate::build_cache::dirs_for(path);
+            #[cfg(feature = "cam")]
+            crate::cam_sim_saves::set_doc(path);
+        }
+        self.doc = b.ws.studios.get(b.cur).map(|s| s.doc.clone()).unwrap_or_default();
+        (self.ws, self.cur, self.path, self.saved_keys) = (b.ws, b.cur, b.path, b.saved_keys);
+        // (what is built of the other Part Studios may be of the changed ones)
+        self.others.clear();
+        self.built.clear();
+        self.proj.clear();
+        if self.rebuilds != b.rebuilds { self.rebuild() } else { Ok(()) }
     }
 
     /// `call_tool`, with a panic turned into an error (and `crashed` set) so a server keeps

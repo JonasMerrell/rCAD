@@ -185,6 +185,15 @@ fn a_batch_that_went_wrong_is_an_error() {
 }
 
 #[test]
+fn a_call_that_fails_leaves_the_assembly_alone() {
+    let mut m = Mcp::start("assembly");
+    m.block(json!(true));
+    m.err("insert_standard_part", json!({"standard": "ISO 4762", "size": "M5", "assembly": 7}));
+    let v = m.ok("describe", json!({}));
+    assert!(!v.to_string().contains("Standard parts"), "{v}");
+}
+
+#[test]
 fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
     let mut m = Mcp::start("grants");
     m.block(json!(true));
@@ -202,4 +211,16 @@ fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
     m.install("peek", COMMAND, &[("go.rhai", image)]);
     let e = m.err("plugin_run", json!({"plugin": "peek", "command": "Go"}));
     assert!(e.contains("permission"), "{e}");
+}
+
+#[test]
+fn a_plugin_command_that_fails_changes_nothing() {
+    let mut m = Mcp::start("undo");
+    m.block(json!(true));
+    let go = r#"doc.variable("left", 1); doc.sketch("top"); throw "no";"#;
+    m.install("half", COMMAND, &[("go.rhai", go)]);
+    m.err("plugin_run", json!({"plugin": "half", "command": "Go"}));
+    let v = m.ok("describe", json!({}));
+    assert_eq!(v["features"].as_array().unwrap().len(), 2);
+    assert!(!v["variables"].to_string().contains("left"), "{}", v["variables"]);
 }

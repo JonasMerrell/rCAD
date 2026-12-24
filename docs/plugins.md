@@ -40,7 +40,7 @@ about again.
 
 Feature scripts run on every rebuild, wherever the document goes, so they never get files or the
 network, whatever the plugin asks for. Commands and exporters run in a child process
-(`rcad plugin run`) on a copy of the document.
+(`rcad plugin run`) on a copy of the document. A command that fails changes nothing in it.
 
 ## Making one
 
