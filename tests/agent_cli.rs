@@ -1066,3 +1066,28 @@ fn a_simulation_follows_the_studio_its_parts_come_from() {
     assert!(r[11]["error"].as_str().is_some_and(|e| e.contains("points nowhere")), "{}", r[11]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A save replaces the document in one step: the old file is never cut short and written over
+/// (a full disk or a crash half way would leave neither the old document nor the new one).
+#[cfg(unix)]
+#[test]
+fn saving_never_writes_into_the_old_file() {
+    let dir = scratch("save");
+    let run = |name: &str| {
+        let script = json!([
+            {"tool": "new_document", "args": {}},
+            {"tool": "set_variable", "args": {"name": name, "expr": "1"}},
+            {"tool": "save_document", "args": {"path": "part.json"}}
+        ]);
+        std::fs::write(dir.join("s.json"), script.to_string()).unwrap();
+        assert!(Command::new(exe()).args(["run", "s.json"]).current_dir(&dir).output().unwrap().status.success());
+    };
+    run("first");
+    // a second name for the same file sees anything written into it
+    std::fs::hard_link(dir.join("part.json"), dir.join("before.json")).unwrap();
+    let before = std::fs::read(dir.join("before.json")).unwrap();
+    run("second");
+    assert_eq!(std::fs::read(dir.join("before.json")).unwrap(), before);
+    assert!(std::fs::read_to_string(dir.join("part.json")).unwrap().contains("second"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -501,6 +501,16 @@ pub struct Link {
     pub files: BTreeMap<String, String>,
 }
 
+/// When a working copy's link was last written (it was opened, or a save of it went over).
+pub fn link_written(doc: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(link_file(doc)).and_then(|m| m.modified()).ok()
+}
+
+/// Whether a working copy has a save that never reached the other computer.
+pub fn unsent(doc: &Path) -> bool {
+    link_for(doc).is_some_and(|l| std::fs::read(doc).is_ok_and(|b| sha256_hex(&b) != l.synced))
+}
+
 fn link_file(doc: &Path) -> PathBuf {
     let name = doc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     doc.with_file_name(format!(".{name}.rcad-remote"))
@@ -513,6 +523,82 @@ pub fn link_for(doc: &Path) -> Option<Link> {
 
 pub fn write_link(doc: &Path, l: &Link) -> Result<(), String> {
     crate::session::write_atomic(&link_file(doc), serde_json::to_string_pretty(l).unwrap().as_bytes()).map_err(|e| e.to_string())
+}
+
+/// What one session (an editor window, an agent) holds of a working copy. Sessions on the same
+/// computer that open the same remote document share the working copy and its link file, so the
+/// link's etag may be another session's save: each remembers for itself what its content was made from.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Seen {
+    /// The etag of the remote copy this session's content was made from.
+    pub etag: String,
+    /// The sha256 (a remote copy's etag) of each content this session opened or saved: any of them
+    /// on the other computer is this session's own, not someone else's change.
+    pub ours: Vec<String>,
+}
+
+impl Seen {
+    /// Content just read from a working copy with this link (read before the content: another
+    /// session's save in between then counts as a change).
+    pub fn new(link: Link, content: &[u8]) -> Seen {
+        Seen { etag: link.etag, ours: vec![sha256_hex(content)] }
+    }
+
+    /// The working copy `local` as it is on disk now; None when it isn't one.
+    pub fn of(local: &Path) -> Option<Seen> {
+        let l = link_for(local)?;
+        Some(Seen { etag: l.etag, ours: std::fs::read(local).map(|b| sha256_hex(&b)).into_iter().collect() })
+    }
+
+    /// Before this session writes `local`: a save another session here made that never reached the
+    /// other computer would be lost with it, so it is kept beside. Where, if there was one.
+    pub fn keep_others_unsent(&self, local: &Path) -> Option<PathBuf> {
+        let there = std::fs::read(local).ok()?;
+        let h = sha256_hex(&there);
+        if self.ours.contains(&h) || link_for(local)?.synced == h {
+            return None;
+        }
+        keep_beside(local, &there).ok()
+    }
+
+    /// After this session wrote `local`: the content is its own, and the link says which remote
+    /// copy it was made from (not the one another session here saved since).
+    pub fn wrote(&mut self, local: &Path) {
+        if let Ok(b) = std::fs::read(local) {
+            let h = sha256_hex(&b);
+            if !self.ours.contains(&h) {
+                self.ours.push(h);
+            }
+        }
+        if let Some(mut l) = link_for(local).filter(|l| l.etag != self.etag) {
+            l.etag = self.etag.clone();
+            let _ = write_link(local, &l);
+        }
+    }
+}
+
+/// Keep `bytes` in a new file beside the working copy: `<name> (unsent).json`, `(unsent 2)`, …
+fn keep_beside(local: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let stem = local.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut n = 1;
+    let to = loop {
+        let p = local.with_file_name(if n == 1 { format!("{stem} (unsent).json") } else { format!("{stem} (unsent {n}).json") });
+        if !p.exists() {
+            break p;
+        }
+        n += 1;
+    };
+    crate::session::write_atomic(&to, bytes).map_err(|e| format!("can't write {}: {e}", to.display()))?;
+    Ok(to)
+}
+
+/// A save of the working copy was refused because the remote one changed: move this version beside
+/// it, so opening the document again gives the remote one instead of this. Where it was moved.
+pub fn set_aside(local: &Path) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(local).map_err(|e| format!("can't read {}: {e}", local.display()))?;
+    let to = keep_beside(local, &bytes)?;
+    std::fs::remove_file(local).map_err(|e| e.to_string())?;
+    Ok(to)
 }
 
 /// The folder working copies of `host`'s documents go in.
@@ -593,7 +679,9 @@ pub fn open(c: &Client, doc: &RemoteDoc) -> Result<Opened, String> {
     };
     let files = pull_files(c, &local, &mut link).unwrap_or(0);
     crate::session::write_atomic(&local, &bytes).map_err(|e| format!("can't write {}: {e}", local.display()))?;
-    write_link(&local, &link)?;
+    if link_for(&local).as_ref() != Some(&link) {
+        write_link(&local, &link)?;
+    }
     // the working copy's folder keeps its caches, as the document's folder over there does, so what is
     // worked out here can go back
     let _ = std::fs::create_dir_all(local.parent().unwrap().join(crate::cache_sync::DIR));
@@ -696,9 +784,20 @@ pub fn push_cache(c: &Client, local: &Path) -> Result<usize, String> {
 /// Send a saved working copy back. `base` overrides the etag it was made from (`"*"`: replace
 /// whatever is there, after the user chose to keep theirs). The link is updated on success.
 pub fn push(c: &Client, local: &Path, base: Option<&str>) -> Result<Pushed, SaveError> {
+    let etag = link_for(local).map(|l| l.etag).unwrap_or_default();
+    push_seen(c, local, &Seen { etag: base.map(String::from).unwrap_or(etag), ours: vec![] })
+}
+
+/// `push`, made from what this session has `seen`.
+pub fn push_seen(c: &Client, local: &Path, seen: &Seen) -> Result<Pushed, SaveError> {
     let mut link = link_for(local).ok_or_else(|| SaveError::Other("this isn't a copy of a remote document".into()))?;
     let bytes = std::fs::read(local).map_err(|e| SaveError::Other(format!("can't read {}: {e}", local.display())))?;
-    let etag = c.put(&link.id, None, &bytes, base.unwrap_or(&link.etag))?;
+    let etag = match c.put(&link.id, None, &bytes, &seen.etag) {
+        // the remote copy is one this session sent: that save got there, but its answer didn't get back
+        Err(SaveError::Stale(Some(t))) if t == sha256_hex(&bytes) => t,
+        Err(SaveError::Stale(Some(t))) if seen.ours.contains(&t) => c.put(&link.id, None, &bytes, &t)?,
+        r => r?,
+    };
     link.etag = etag.clone();
     link.synced = sha256_hex(&bytes);
     let mut out = Pushed { etag, ..Default::default() };
@@ -770,7 +869,15 @@ pub fn push_copy(c: &Client, local: &Path, name: &str) -> Result<PathBuf, String
 
 /// Whether the remote document changed from the copy this was made from: its bytes and etag then.
 pub fn check(c: &Client, link: &Link) -> Result<Option<String>, String> {
-    Ok(c.content(&link.id, Some(&link.etag))?.map(|(_, t)| t))
+    let r = c.req("GET", &format!("/api/doc/{}/content", link.id)).set("If-None-Match", &format!("\"{}\"", link.etag)).call().map_err(http_error)?;
+    if r.status() == 304 {
+        return Ok(None);
+    }
+    // the etag is enough: the document itself (big, and asked about every few seconds) isn't read
+    match r.header("ETag").map(|t| t.trim_matches('"').to_string()).filter(|t| !t.is_empty()) {
+        Some(t) => Ok(Some(t)),
+        None => Ok(c.content(&link.id, None)?.map(|(_, t)| t)),
+    }
 }
 
 /// Find a remote document by its id, its path over there, or `<project>/<file>` as listed.

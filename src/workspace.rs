@@ -379,12 +379,21 @@ impl Workspace {
 
     /// Load a workspace, or a single Part Studio document saved by older versions.
     pub fn from_json(s: &str) -> Result<Workspace, String> {
-        if let Ok(w) = serde_json::from_str::<Workspace>(s) {
-            if w.format.starts_with("cad-rust-app/workspace") {
+        match serde_json::from_str::<Workspace>(s) {
+            Ok(w) if w.format.starts_with("cad-rust-app/workspace") => {
                 #[cfg(feature = "cam")]
                 crate::machine_file::register(&w.machines);
                 return Ok(w);
             }
+            // a workspace that doesn't read isn't an old single document: say what is wrong with it
+            Err(e) if crate::vcs::is_document(s) => {
+                let e = e.to_string();
+                return Err(match e.split_once(", expected") {
+                    Some((what, _)) if what.starts_with("unknown variant") => format!("{what}: it was probably saved by a newer rCAD, update this one to open it"),
+                    _ => e,
+                });
+            }
+            _ => {}
         }
         let doc = Document::from_json(s)?;
         Ok(Workspace { studios: vec![Studio { name: "Part Studio 1".into(), doc }], ..Default::default() })
@@ -405,6 +414,18 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document that doesn't read says why, not what an old single-part file would lack.
+    #[test]
+    fn a_newer_document_says_so() {
+        let mut v = serde_json::to_value(Workspace::default()).unwrap();
+        v["studios"][0]["doc"]["features"] = serde_json::json!([{"id": 1, "name": "X", "suppressed": false, "op": {"type": "FutureThing"}}]);
+        let e = Workspace::from_json(&v.to_string()).unwrap_err();
+        assert!(e.contains("FutureThing") && e.contains("newer rCAD") && e.len() < 200, "{e}");
+        let whole = Workspace::default().to_json();
+        let e = Workspace::from_json(&whole[..whole.len() / 2]).unwrap_err();
+        assert!(e.contains("EOF"), "{e}");
+    }
 
     #[test]
     fn versions_and_old_files() {

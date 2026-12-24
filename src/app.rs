@@ -1122,6 +1122,7 @@ impl App {
         #[cfg(feature = "cam")]
         self.ws.refresh_machines();
         let json = serde_json::to_string_pretty(&self.ws).map_err(|e| e.to_string());
+        let others = crate::remote_ui::before_save(self, &p);
         match json.and_then(|j| crate::session::write_atomic(&p, j.as_bytes()).map_err(|e| e.to_string())) {
             Ok(()) => {
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&p));
@@ -1130,6 +1131,9 @@ impl App {
                 crate::build_cache::saved(self, &p);
                 let mut committed = crate::vcs_ui::after_save(self, &p);
                 committed += &crate::remote_ui::after_save(self, &p);
+                if let Some(o) = others {
+                    committed += &format!(" · another rCAD here had a save of it that was never sent: kept in {}", o.display());
+                }
                 let secs = if committed.is_empty() { 2 } else { 4 };
                 self.flash_info(format!("Saved {}{committed}", crate::remote_ui::shown_path(&p)), Some(Duration::from_secs(secs)));
                 self.path = Some(p.clone());
