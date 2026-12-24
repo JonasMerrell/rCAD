@@ -104,13 +104,14 @@ impl Grid {
     /// Keep new vias' centres `r` from a drilled hole, whatever its net: holes too close to each
     /// other break into one another. (A cell right on `at` stays as it is: the net may use the
     /// via that is there.)
-    fn wall_drill(&mut self, at: P, r: f64) {
+    /// Wall off vias within `r` of a hole: from `a` to `b` for a slot, the same point for a round one.
+    fn wall_drill(&mut self, a: P, b: P, r: f64) {
         let maps: Vec<usize> = (0..self.maps.len()).filter(|&i| self.maps[i].via).collect();
-        let cells = |v: f64, lo: f64, n: usize| (((v - r - lo) / self.g).floor().max(0.0) as usize, (((v + r - lo) / self.g).ceil().max(0.0) as usize).min(n));
-        let ((x0, x1), (y0, y1)) = (cells(at[0], self.lo[0], self.nx), cells(at[1], self.lo[1], self.ny));
+        let cells = |v: f64, w: f64, lo: f64, n: usize| (((v.min(w) - r - lo) / self.g).floor().max(0.0) as usize, (((v.max(w) + r - lo) / self.g).ceil().max(0.0) as usize).min(n));
+        let ((x0, x1), (y0, y1)) = (cells(a[0], b[0], self.lo[0], self.nx), cells(a[1], b[1], self.lo[1], self.ny));
         for y in y0..y1 {
             for x in x0..x1 {
-                if (1e-6..r).contains(&pcb::dist(self.centre(x, y), at)) {
+                if (1e-6..r).contains(&pcb::seg_point(a, b, self.centre(x, y))) {
                     for &mi in &maps {
                         for m in &mut self.maps[mi].m {
                             m[y * self.nx + x] = WALL;
@@ -161,9 +162,9 @@ pub fn autoroute(p: &mut Pcb, only: Option<&str>) -> Outcome {
         let mut grid = build_in(p, &nl, &base, &[], None, region(p, &base));
         let ids: HashMap<String, i32> = nl.nets.iter().enumerate().map(|(i, n)| (n.name.clone(), i as i32)).collect();
         let (gap, vd) = (p.board.rules.hole_gap, via_drill(p, &nl));
-        let drilled = pads.iter().filter(|x| x.drill > 0.0).map(|x| (x.at, x.drill));
-        for (at, d) in drilled.chain(p.board.vias.iter().map(|v| (v.at, v.drill))).chain(p.board.holes.iter().map(|h| (h.at, h.d))) {
-            grid.wall_drill(at, (d + vd) / 2.0 + gap);
+        let drilled = pads.iter().filter(|x| x.drill > 0.0).map(|x| (x.hole_ends(), x.drill));
+        for ((a, b), d) in drilled.chain(p.board.vias.iter().map(|v| ((v.at, v.at), v.drill))).chain(p.bare_holes().iter().map(|h| ((h.a, h.b), h.d))) {
+            grid.wall_drill(a, b, (d + vd) / 2.0 + gap);
         }
         for a in &air {
             tried.push(key(a));
@@ -202,7 +203,7 @@ pub fn autoroute(p: &mut Pcb, only: Option<&str>) -> Outcome {
             vias.retain(|v| !p.board.vias.iter().any(|x| x.net == v.net && x.kind() == "through" && pcb::dist(x.at, v.at) < 1e-6));
             for v in &vias {
                 grid.mark(&Cu::Seg { a: v.at, b: v.at, r: v.d / 2.0 }, None, net, nr.clearance);
-                grid.wall_drill(v.at, (v.drill + vd) / 2.0 + gap);
+                grid.wall_drill(v.at, v.at, (v.drill + vd) / 2.0 + gap);
             }
             out.routed += 1;
             out.tracks += tracks.len();
@@ -433,8 +434,8 @@ fn build_layers(p: &Pcb, nl: &pcb::Netlist, base: &[Item], extra: &[(f64, f64, b
         let c = *cl.entry(it.net.as_str()).or_insert_with(|| p.net_rules(nl, &it.net).clearance);
         grid.mark_on(&it.cu, &|l| it.on(l), net, c);
     }
-    for h in &p.board.holes {
-        grid.mark(&Cu::Seg { a: h.at, b: h.at, r: h.d / 2.0 }, None, WALL, r.clearance);
+    for h in &p.bare_holes() {
+        grid.mark(&h.cu(), None, WALL, r.clearance);
     }
     let vias: Vec<usize> = (0..grid.maps.len()).filter(|&i| grid.maps[i].via).collect();
     let tracks: Vec<usize> = (0..grid.maps.len()).filter(|&i| !grid.maps[i].via).collect();

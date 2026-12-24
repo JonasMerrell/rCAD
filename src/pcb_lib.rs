@@ -372,6 +372,87 @@ pub struct Pad {
     pub shape: PadShape,
     /// Plated hole diameter; 0 for surface mount pads.
     pub drill: f64,
+    /// A slotted hole's overall size along the footprint's x and y (None: a round hole). `drill`
+    /// is its width, the smaller of the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<P>,
+    /// The hole isn't plated: just a hole, with no copper and no net.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub npth: bool,
+    /// Solder paste on the part's side (None: over the whole of a surface mount pad, and none on a
+    /// pad with a hole).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<Paste>,
+}
+
+/// Where a pad's solder paste goes, when that isn't the whole pad.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Paste {
+    /// No paste.
+    Off,
+    /// The stencil's opening is larger than the pad by this much on each side in x and y (mm;
+    /// negative: smaller).
+    Margin(P),
+    /// These openings.
+    Windows(Vec<Window>),
+}
+
+/// A stencil opening, in footprint coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub at: P,
+    pub size: P,
+    pub shape: PadShape,
+}
+
+impl Pad {
+    /// The hole: from the pad's centre to the middle of the slot's rounded end (0, 0 for a round
+    /// hole), and its width. None for a surface mount pad.
+    pub fn hole(&self) -> Option<(P, f64)> {
+        if !(self.drill > 0.0) {
+            return None;
+        }
+        match self.slot {
+            Some([w, h]) if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() => {
+                let d = w.min(h);
+                Some(([(w - d) / 2.0, (h - d) / 2.0], d))
+            }
+            _ => Some(([0.0; 2], self.drill)),
+        }
+    }
+    /// A hole without plating: no copper, not a pin.
+    pub fn unplated(&self) -> bool {
+        self.npth && self.drill > 0.0
+    }
+    /// Set the hole: round (one diameter) or a slot (its overall size).
+    pub fn set_hole(&mut self, w: f64, h: f64) {
+        self.drill = w.min(h);
+        self.slot = ((w - h).abs() > 1e-6).then_some([w, h]);
+    }
+    /// Err when the hole or paste settings make no sense.
+    pub fn check(&self) -> Result<(), String> {
+        let ok = |v: f64| v.is_finite() && v > 0.0 && v <= 100.0;
+        if !(self.drill >= 0.0 && self.drill <= 100.0) || self.slot.is_some_and(|s| !ok(s[0]) || !ok(s[1])) {
+            return Err("a hole's size is more than 0 and at most 100 mm".into());
+        }
+        if self.slot.is_some() && self.drill <= 0.0 {
+            return Err("a slot needs a hole (drill)".into());
+        }
+        if self.npth && self.drill <= 0.0 {
+            return Err("only a hole can be non-plated: give it a drill or slot".into());
+        }
+        match &self.paste {
+            Some(_) if self.unplated() => return Err("a hole without plating takes no paste".into()),
+            Some(Paste::Margin(m)) if !m.iter().all(|v| v.is_finite() && v.abs() <= 10.0) => return Err("the paste margin is at most 10 mm".into()),
+            Some(Paste::Margin(m)) if self.size[0] + 2.0 * m[0] <= 0.0 || self.size[1] + 2.0 * m[1] <= 0.0 => return Err("that paste margin leaves no opening: turn the paste off instead".into()),
+            Some(Paste::Windows(w)) if w.is_empty() || w.iter().any(|w| !ok(w.size[0]) || !ok(w.size[1]) || !w.at.iter().all(|v| v.is_finite())) => {
+                return Err("paste windows need a position and a size of more than 0 mm each".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// A 3D body: a box or an upright cylinder, in footprint coordinates (z up from the board).
@@ -421,7 +502,7 @@ impl Footprint {
     /// Pad numbers in order, each once.
     pub fn pin_numbers(&self) -> Vec<String> {
         let mut v: Vec<String> = vec![];
-        for p in &self.pads {
+        for p in self.copper_pads() {
             if !v.contains(&p.num) {
                 v.push(p.num.clone());
             }
@@ -429,17 +510,21 @@ impl Footprint {
         v
     }
     pub fn tht(&self) -> bool {
-        self.pads.iter().any(|p| p.drill > 0.0)
+        self.copper_pads().any(|p| p.drill > 0.0)
+    }
+    /// The pads with copper (all but the non-plated holes).
+    pub fn copper_pads(&self) -> impl Iterator<Item = &Pad> {
+        self.pads.iter().filter(|p| !p.unplated())
     }
 }
 
 fn smd(num: &str, at: P, size: P) -> Pad {
-    Pad { num: num.into(), at, size, shape: PadShape::RoundRect, drill: 0.0 }
+    Pad { num: num.into(), at, size, shape: PadShape::RoundRect, drill: 0.0, slot: None, npth: false, paste: None }
 }
 
 fn tht(num: usize, at: P, d: f64, drill: f64) -> Pad {
     let shape = if num == 1 { PadShape::Rect } else { PadShape::Round };
-    Pad { num: num.to_string(), at, size: [d, d], shape, drill }
+    Pad { num: num.to_string(), at, size: [d, d], shape, drill, slot: None, npth: false, paste: None }
 }
 
 fn rect_silk(w: f64, h: f64) -> Vec<G> {
@@ -624,14 +709,14 @@ fn generated(name: &str) -> Option<Footprint> {
                 body_rect = ([-d / 2.0, -d / 2.0], [d / 2.0, d / 2.0]);
             }
             "TO-92" => {
-                f.pads = (0..3).map(|i| Pad { num: (i + 1).to_string(), at: [(i as f64 - 1.0) * 1.27, 0.0], size: [1.05, 1.5], shape: PadShape::Oval, drill: 0.75 }).collect();
+                f.pads = (0..3).map(|i| Pad { num: (i + 1).to_string(), at: [(i as f64 - 1.0) * 1.27, 0.0], size: [1.05, 1.5], shape: PadShape::Oval, drill: 0.75, slot: None, npth: false, paste: None }).collect();
                 f.pads[0].shape = PadShape::Rect;
                 f.silk = vec![G::Line([-2.4, -1.6], [2.4, -1.6])];
                 f.body = vec![Solid::Cyl { c: [0.0, 0.0], r: 2.4, z0: 0.0, h: 4.8 }];
                 body_rect = ([-2.4, -2.4], [2.4, 2.4]);
             }
             "TO-220" => {
-                f.pads = (0..3).map(|i| Pad { num: (i + 1).to_string(), at: [(i as f64 - 1.0) * 2.54, 0.0], size: [1.9, 2.5], shape: PadShape::Oval, drill: 1.1 }).collect();
+                f.pads = (0..3).map(|i| Pad { num: (i + 1).to_string(), at: [(i as f64 - 1.0) * 2.54, 0.0], size: [1.9, 2.5], shape: PadShape::Oval, drill: 1.1, slot: None, npth: false, paste: None }).collect();
                 f.pads[0].shape = PadShape::Rect;
                 f.silk = vec![G::Rect([-5.2, -1.5], [5.2, 3.3]), G::Line([-5.2, 2.0], [5.2, 2.0])];
                 f.body = vec![Solid::Box { lo: [-5.0, -1.0, 0.0], hi: [5.0, 3.5, 15.0] }];
@@ -892,7 +977,8 @@ pub fn symbol(key: &str, pins: &[String], names: &[String]) -> Symbol {
             let half = ((label_w * 2.0 + 3.0) / 2.0 / GRID).ceil().max(2.0) * GRID;
             let rows = left.max(right);
             let top = ((rows - 1) as f64 / 2.0).floor() * GRID;
-            for i in 0..n {
+            // (a footprint of nothing but holes has no pins)
+            for i in 0..pins.len() {
                 let (x, y, dir) = if i < left { (-half - GRID, top - i as f64 * GRID, [1.0, 0.0]) } else { (half + GRID, top - (rows - 1 - (i - left)) as f64 * GRID, [-1.0, 0.0]) };
                 s.pins.push(pin(&pins[i], names.get(i).map(|x| x.as_str()).unwrap_or(""), [x, y], dir, GRID));
             }

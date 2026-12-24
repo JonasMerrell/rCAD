@@ -165,7 +165,7 @@ fn chip_size(s: &str) -> Option<(f64, f64, f64, f64)> {
 }
 
 fn pad(num: impl ToString, at: P, size: P, shape: PadShape) -> Pad {
-    Pad { num: num.to_string(), at: [r2(at[0] * 10.0) / 10.0, r2(at[1] * 10.0) / 10.0], size, shape, drill: 0.0 }
+    Pad { num: num.to_string(), at: [r2(at[0] * 10.0) / 10.0, r2(at[1] * 10.0) / 10.0], size, shape, drill: 0.0, slot: None, npth: false, paste: None }
 }
 
 /// BGA row letters, skipping I, O, Q, S, X and Z (JEDEC).

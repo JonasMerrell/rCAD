@@ -96,6 +96,7 @@ fn clear(p: &Pcb, nl: &Netlist, pads: &[pcb::WPad], segs: &[(P, P)], w: f64, lay
     let its = pcb::items(p, nl, pads, &[]);
     let r = &p.board.rules;
     let c = p.net_rules(nl, net).clearance;
+    let holes = p.bare_holes();
     for (a, b) in segs {
         let cu = Cu::Seg { a: *a, b: *b, r: w / 2.0 };
         for it in &its {
@@ -107,8 +108,8 @@ fn clear(p: &Pcb, nl: &Netlist, pads: &[pcb::WPad], segs: &[(P, P)], w: f64, lay
                 return false;
             }
         }
-        for h in &p.board.holes {
-            if cu.gap(&Cu::Seg { a: h.at, b: h.at, r: h.d / 2.0 }) < c {
+        for h in &holes {
+            if cu.gap(&h.cu()) < c {
                 return false;
             }
         }

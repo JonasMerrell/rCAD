@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::pcb::{self, Pcb};
-use crate::pcb_lib::{self, Footprint, LibPin, LibSymbol, Pad, PadShape, Solid, G, P};
+use crate::pcb_lib::{self, Footprint, LibPin, LibSymbol, Pad, PadShape, Paste, Solid, G, P};
 
 // ---------------------------------------------------------------- s-expressions
 
@@ -243,13 +243,13 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
     let mut f = Footprint { name: name.clone(), pads: vec![], silk: vec![], court: ([0.0; 2], [0.0; 2]), body: vec![], color: [40, 40, 44], model: None, source: String::new() };
     let mut court: Option<(P, P)> = None;
     let mut fab: Option<(P, P)> = None;
-    let mut skipped_holes = 0;
+    let mut rings = 0;
     let mut odd_angles = 0;
     let mut custom = 0;
-    let mut slots = 0;
     let mut offsets = 0;
     let mut bottom_only = 0;
-    let mut no_paste = 0;
+    // stencil openings given as pads of their own, with their pad's number
+    let mut windows: Vec<(String, pcb_lib::Window)> = vec![];
     for x in root.items() {
         let Some(h) = x.head() else { continue };
         if h.starts_with("fp_") {
@@ -271,60 +271,118 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
         let shape = x.str(3).unwrap_or("rect");
         let at = x.get("at").ok_or_else(|| format!("{name}: pad {num} has no position"))?;
         let mut pos = [at.num(1).unwrap_or(0.0), -at.num(2).unwrap_or(0.0)];
-        if kind != "thru_hole" {
+        if kind != "thru_hole" && kind != "np_thru_hole" {
             // (drill (offset x y)) moves a surface pad's copper off its position, turned with it
             if let Some(o) = x.get("drill").and_then(|d| d.get("offset")) {
                 pos = pcb::add(pos, pcb::rot_deg([o.num(1).unwrap_or(0.0), -o.num(2).unwrap_or(0.0)], at.num(3).unwrap_or(0.0)));
             }
         }
+        let slotted = x.get("drill").is_some_and(|d| d.items().iter().any(|i| i.atom() == Some("oval")));
         let rot = at.num(3).unwrap_or(0.0).rem_euclid(180.0);
         let sz = x.get("size").ok_or_else(|| format!("{name}: pad {num} has no size"))?;
         let mut size = [sz.num(1).unwrap_or(1.0), sz.num(2).unwrap_or(1.0)];
         if (rot - 90.0).abs() < 0.5 {
             size = [size[1], size[0]];
-        } else if rot.abs() > 0.5 && shape != "circle" {
+        } else if rot.abs() > 0.5 && shape != "circle" && (kind != "np_thru_hole" || slotted) {
             odd_angles += 1;
         }
-        let drill = x.get("drill").map(|d| {
-            // (drill d) or (drill oval w h): an oval slot keeps its smaller width
-            let v: Vec<f64> = d.items().iter().filter_map(|i| i.atom()?.parse().ok()).collect();
-            v.iter().cloned().fold(f64::INFINITY, f64::min)
-        }).filter(|d| d.is_finite()).unwrap_or(0.0);
-        if kind == "np_thru_hole" {
-            skipped_holes += 1;
-            continue;
-        }
+        // (drill d) or (drill oval w h), a slot turned with the pad
+        let hole = x.get("drill").and_then(|d| {
+            let v: Vec<f64> = d.items().iter().filter_map(|i| i.atom()?.parse().ok()).filter(|v| *v > 0.0).collect();
+            let (w, h) = (*v.first()?, *v.get(1).unwrap_or(v.first()?));
+            Some(if (rot - 90.0).abs() < 0.5 { [h, w] } else { [w, h] })
+        });
         if kind == "thru_hole" {
             if let Some(d) = x.get("drill") {
-                // rCAD drills round holes: a slot keeps its width, an offset hole goes to the centre
-                slots += d.items().iter().any(|i| i.atom() == Some("oval")) as usize;
+                // an offset hole goes to the pad's centre
                 offsets += d.get("offset").is_some_and(|o| o.num(1).unwrap_or(0.0).abs() > 1e-9 || o.num(2).unwrap_or(0.0).abs() > 1e-9) as usize;
             }
         }
         let layers: Vec<&str> = x.get("layers").map(|l| l.items().iter().skip(1).filter_map(|i| i.atom()).collect()).unwrap_or_default();
-        if kind != "thru_hole" && !layers.iter().any(|l| *l == "F.Cu" || *l == "*.Cu") {
-            // paste-only or bottom-only aperture pads have nothing to place on the top copper
-            bottom_only += layers.iter().any(|l| *l == "B.Cu") as usize;
-            continue;
-        }
-        no_paste += (kind != "thru_hole" && !layers.iter().any(|l| *l == "F.Paste" || *l == "*.Paste")) as usize;
+        let on = |name: &str| layers.iter().any(|l| *l == name || l.strip_prefix('*').is_some_and(|k| !k.is_empty() && name.ends_with(k)));
+        // KiCad's stencil margins, the pad's own before the footprint's: an absolute one and one
+        // by the opening's size, each per side
+        let given = |names: [&str; 2]| [x, root].iter().find_map(|s| names.iter().find_map(|n| s.get(n)?.num(1)));
+        let (abs, ratio) = (given(["solder_paste_margin"; 2]).unwrap_or(0.0), given(["solder_paste_margin_ratio", "solder_paste_ratio"]).unwrap_or(0.0));
+        let margin = size.map(|s| ((abs + ratio * s) * 1e6).round() / 1e6);
+        let printed = [size[0] + 2.0 * margin[0], size[1] + 2.0 * margin[1]];
+        let prints = printed[0] > 1e-6 && printed[1] > 1e-6;
         let shape = match shape {
             "circle" => PadShape::Round,
             "oval" => PadShape::Oval,
             "roundrect" => PadShape::RoundRect,
             "rect" | "trapezoid" => PadShape::Rect,
             _ => {
-                custom += 1;
+                custom += (on("F.Cu") && kind != "np_thru_hole" || kind == "thru_hole" || on("F.Paste")) as usize;
                 PadShape::Rect
             }
         };
-        f.pads.push(Pad { num, at: pos, size, shape, drill: if kind == "thru_hole" { drill } else { 0.0 } });
+        let mut pad = Pad { num, at: pos, size, shape, drill: 0.0, slot: None, npth: false, paste: None };
+        if kind == "np_thru_hole" {
+            let Some([w, h]) = hole else { continue };
+            pad.set_hole(w, h);
+            pad.npth = true;
+            // (rCAD keeps copper off such a hole)
+            rings += (layers.iter().any(|l| l.ends_with(".Cu")) && (size[0] > w + 1e-3 || size[1] > h + 1e-3)) as usize;
+            f.pads.push(pad);
+            continue;
+        }
+        if kind != "thru_hole" && !on("F.Cu") {
+            if on("F.Paste") && prints {
+                windows.push((pad.num, pcb_lib::Window { at: pos, size: printed, shape }));
+                continue;
+            }
+            // paste-only or bottom-only aperture pads have nothing to place on the top copper
+            bottom_only += layers.iter().any(|l| *l == "B.Cu") as usize;
+            continue;
+        }
+        if kind == "thru_hole" {
+            if let Some([w, h]) = hole {
+                pad.set_hole(w, h);
+            }
+            // (soldered with paste in the hole: said outright, since holes get none by default)
+            pad.paste = (on("F.Paste") && prints).then_some(Paste::Margin(margin));
+        } else if !on("F.Paste") || !prints {
+            pad.paste = Some(Paste::Off);
+        } else if margin != [0.0; 2] {
+            pad.paste = Some(Paste::Margin(margin));
+        }
+        f.pads.push(pad);
     }
     if f.pads.is_empty() {
         return Err(format!("{name} has no copper pads"));
     }
-    if skipped_holes > 0 {
-        notes.push(format!("{name}: {skipped_holes} non-plated hole(s) left out (add them as board holes)"));
+    // each opening goes with the pad it is on, else the one it is numbered for,
+    // else the nearest
+    let mut lost = 0;
+    for (num, w) in windows {
+        let inside = |p: &Pad| (0..2).all(|k| (p.at[k] - w.at[k]).abs() <= p.size[k] / 2.0 + 1e-6);
+        let key = |p: &Pad| match (inside(p), !num.is_empty() && p.num == num) {
+            (true, _) => (0, p.size[0] * p.size[1]),
+            (_, true) => (1, pcb::dist(p.at, w.at)),
+            _ => (2, pcb::dist(p.at, w.at)),
+        };
+        let best = f.pads.iter_mut().filter(|p| !p.unplated()).min_by(|a, b| {
+            let (a, b) = (key(a), key(b));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        });
+        let Some(p) = best else {
+            lost += 1;
+            continue;
+        };
+        // (a pad with paste of its own keeps it too)
+        let mut all = match p.paste.take() {
+            None if p.drill > 0.0 => vec![],
+            None => vec![pcb_lib::Window { at: p.at, size: p.size, shape: p.shape }],
+            Some(Paste::Margin(m)) => vec![pcb_lib::Window { at: p.at, size: [p.size[0] + 2.0 * m[0], p.size[1] + 2.0 * m[1]], shape: p.shape }],
+            Some(Paste::Off) => vec![],
+            Some(Paste::Windows(v)) => v,
+        };
+        all.push(w);
+        p.paste = Some(Paste::Windows(all));
+    }
+    if rings > 0 {
+        notes.push(format!("{name}: {rings} non-plated hole(s) with copper round them imported without it"));
     }
     if odd_angles > 0 {
         notes.push(format!("{name}: {odd_angles} pad(s) at an angle other than 90° kept square to the footprint"));
@@ -332,17 +390,14 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
     if custom > 0 {
         notes.push(format!("{name}: {custom} custom-shaped pad(s) imported as rectangles"));
     }
-    if slots > 0 {
-        notes.push(format!("{name}: {slots} slotted hole(s) drilled round at the slot's width; check the drill files before fabrication"));
-    }
     if offsets > 0 {
         notes.push(format!("{name}: {offsets} hole(s) offset in their pad drilled at the pad's centre"));
     }
     if bottom_only > 0 {
         notes.push(format!("{name}: {bottom_only} pad(s) on the bottom copper only left out"));
     }
-    if no_paste > 0 {
-        notes.push(format!("{name}: {no_paste} pad(s) with no solder paste, or paste in windows, get paste all over: have the stencil's opening reduced there"));
+    if lost > 0 {
+        notes.push(format!("{name}: {lost} solder paste opening(s) left out: there is no pad for them"));
     }
     let mut pads_bb = None;
     for p in &f.pads {
@@ -353,7 +408,7 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
     f.court = court.unwrap_or(([pads_bb.0[0] - 0.25, pads_bb.0[1] - 0.25], [pads_bb.1[0] + 0.25, pads_bb.1[1] + 0.25]));
     // a body box over the fab outline (or inside the courtyard), as high as the name says
     let (lo, hi) = fab.unwrap_or(([f.court.0[0] + 0.25, f.court.0[1] + 0.25], [f.court.1[0] - 0.25, f.court.1[1] - 0.25]));
-    let tht = f.pads.iter().any(|p| p.drill > 0.0);
+    let tht = f.tht();
     let h = height_from_name(&name).unwrap_or(if tht { 2.5 } else { 1.0 });
     f.body = vec![Solid::Box { lo: [lo[0], lo[1], 0.0], hi: [hi[0], hi[1], h] }];
     f.model = model_of(root);
@@ -831,7 +886,9 @@ pub(crate) mod tests {
     fn reads_a_kicad_footprint() {
         let mut notes = vec![];
         let f = footprint(&parse(SOIC8).unwrap(), &mut notes).unwrap();
-        assert_eq!(f.pads.len(), 8);
+        // eight pads and a hole without plating, which is no pin
+        assert_eq!((f.pads.len(), f.pin_numbers().len(), f.tht()), (9, 8, false));
+        assert!(f.pads[8].unplated() && f.pads[8].drill > 0.0, "{:?}", f.pads[8]);
         // KiCad's y points down: pin 1 ends up top left, as rCAD draws it
         let p1 = &f.pads[0];
         assert!(p1.at[0] < 0.0 && p1.at[1] > 0.0 && (p1.at[1] - 1.905).abs() < 1e-9, "{:?}", p1.at);
@@ -839,7 +896,7 @@ pub(crate) mod tests {
         assert_eq!(p1.shape, PadShape::RoundRect);
         assert_eq!(f.court, ([-3.7, -2.7], [3.7, 2.7]));
         assert_eq!(f.silk.len(), 3);
-        assert!(notes.iter().any(|n| n.contains("non-plated")), "{notes:?}");
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
@@ -855,7 +912,55 @@ pub(crate) mod tests {
         assert_eq!(f.pads.len(), 2);
         assert!((f.pads[0].at[0] - 2.0).abs() < 1e-9 && (f.pads[0].at[1] - 1.0).abs() < 1e-9, "{:?}", f.pads[0].at);
         assert_eq!(f.pads[0].size, [1.0, 3.0]);
-        assert!(notes.iter().any(|n| n.contains("1 pad(s) with no solder paste")), "{notes:?}");
+        // the bare pad's paste is the one opening on it
+        assert_eq!(f.pads[0].paste, None);
+        assert_eq!(f.pads[1].paste, Some(Paste::Windows(vec![pcb_lib::Window { at: [9.0, 0.0], size: [1.0, 1.0], shape: PadShape::Rect }])));
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn reads_slots_bare_holes_and_paste_settings() {
+        let fp = r#"(footprint "USB" (layer "F.Cu") (solder_paste_margin -0.05)
+  (pad "S1" thru_hole oval (at 0 0 90) (size 2.1 1) (drill oval 1.7 0.6) (layers "*.Cu" "*.Mask"))
+  (pad "" np_thru_hole circle (at 3 1) (size 0.65 0.65) (drill 0.65) (layers "*.Cu" "*.Mask"))
+  (pad "" np_thru_hole oval (at -3 1) (size 1.4 0.8) (drill oval 1.2 0.6) (layers "*.Cu" "*.Mask"))
+  (pad "1" smd rect (at 5 0) (size 0.3 1) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "2" smd rect (at 6 0 90) (size 1 0.4) (layers "F.Cu" "F.Paste" "F.Mask") (solder_paste_margin 0) (solder_paste_margin_ratio -0.1))
+  (pad "3" smd rect (at 9 0) (size 3 3) (layers "F.Cu" "F.Mask"))
+  (pad "" smd roundrect (at 8.2 0.7) (size 1 1.1) (layers "F.Paste") (solder_paste_margin 0))
+  (pad "" smd roundrect (at 9.8 0.7) (size 1 1.1) (layers "F.Paste") (solder_paste_margin 0))
+  (pad "4" smd rect (at 12 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+  (pad "SH" thru_hole oval (at 16 0) (size 1 2) (drill oval 0.6 1.6) (layers "*.Cu" "*.Mask" "F.Paste") (solder_paste_margin 0))
+  (pad "5" smd rect (at 14 0) (size 0.1 1) (layers "F.Cu" "F.Paste" "F.Mask"))
+)"#;
+        let mut notes = vec![];
+        let f = footprint(&parse(fp).unwrap(), &mut notes).unwrap();
+        assert_eq!(f.pads.len(), 9);
+        // turned a quarter: the slot runs along y
+        assert_eq!((f.pads[0].size, f.pads[0].drill, f.pads[0].slot), ([1.0, 2.1], 0.6, Some([0.6, 1.7])));
+        assert_eq!(f.pads[0].hole().map(|h| (h.0.map(|v| (v * 1e6).round() / 1e6), h.1)), Some(([0.0, 0.55], 0.6)));
+        assert!(f.pads[1].unplated() && f.pads[1].slot.is_none() && f.pads[1].drill == 0.65);
+        assert!(f.pads[2].unplated() && f.pads[2].slot == Some([1.2, 0.6]));
+        assert_eq!(f.pin_numbers(), ["S1", "1", "2", "3", "4", "SH", "5"]);
+        assert_eq!(f.pads[3].paste, Some(Paste::Margin([-0.05, -0.05])));
+        // the pad's own margin counts, not the footprint's, and the ratio goes by each side
+        assert_eq!(f.pads[4].paste, Some(Paste::Margin([-0.04, -0.1])));
+        let w = |x: f64| pcb_lib::Window { at: [x, -0.7], size: [1.0, 1.1], shape: PadShape::RoundRect };
+        assert_eq!(f.pads[5].paste, Some(Paste::Windows(vec![w(8.2), w(9.8)])));
+        // no paste layer, and a margin that leaves nothing
+        assert_eq!((&f.pads[6].paste, &f.pads[8].paste), (&Some(Paste::Off), &Some(Paste::Off)));
+        // paste in a plated hole only where the footprint asks for it
+        assert_eq!((&f.pads[0].paste, &f.pads[7].paste), (&None, &Some(Paste::Margin([0.0, 0.0]))));
+        assert!(notes.len() == 1 && notes[0].contains("copper round them"), "{notes:?}");
+        assert!(f.pads.iter().all(|p| p.check().is_ok()));
+        // a mounting hole: a part with a hole and no pins
+        let fp = r#"(footprint "MountingHole_3.2mm" (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))"#;
+        let mut p = Pcb::new("H");
+        add_to(&mut p, Imported { footprints: vec![footprint(&parse(fp).unwrap(), &mut vec![]).unwrap()], ..Default::default() });
+        for sym in ["U", "J"] {
+            p.add_part(sym, Some("MountingHole_3.2mm"), None, [0.0, 0.0]).unwrap();
+        }
+        assert_eq!((p.sch_pins().len(), p.pads(&p.netlist()).len(), p.bare_holes().len()), (0, 0, 2));
     }
 
     #[test]
@@ -868,8 +973,9 @@ pub(crate) mod tests {
         let mut notes = vec![];
         let f = footprint(&parse(fp).unwrap(), &mut notes).unwrap();
         assert_eq!(f.pads.len(), 2);
-        assert_eq!(f.pads[0].drill, 1.0);
-        for want in ["slotted", "offset", "bottom copper"] {
+        assert_eq!((f.pads[0].drill, f.pads[0].slot), (1.0, Some([1.0, 2.5])));
+        assert!(!notes.iter().any(|n| n.contains("slot")), "{notes:?}");
+        for want in ["offset", "bottom copper"] {
             assert!(notes.iter().any(|n| n.contains(want)), "{want}: {notes:?}");
         }
         assert_eq!(height_from_name("Relay_Horizontal_H10.5mm"), Some(10.5));
@@ -881,7 +987,7 @@ pub(crate) mod tests {
         let mut p = crate::pcb::tests::led_board();
         let notes = add_to(&mut p, Imported { footprints: vec![sot], ..Default::default() });
         assert!(p.footprints.iter().any(|f| f.name == "SOT-23_KiCad") && notes.iter().any(|n| n.contains("built-in")), "{notes:?}");
-        assert_eq!(pcb_lib::footprint("SOT-23_KiCad").unwrap().pads.len(), 8);
+        assert_eq!(pcb_lib::footprint("SOT-23_KiCad").unwrap().pin_numbers().len(), 8);
     }
 
     #[test]
