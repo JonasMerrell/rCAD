@@ -560,6 +560,164 @@ pub struct Hole {
     pub through: bool,
 }
 
+/// The holding tabs of one loop of a contour (see `tab_places`).
+#[derive(Clone, Debug)]
+pub(crate) struct Tabs {
+    /// The middles of the tabs, on the loop.
+    pub at: Vec<DVec2>,
+    pub width: f64,
+    /// The height of the tabs' top.
+    pub top: f64,
+    /// False on the levels above the tabs: they are cut straight through, and only the start keeps clear of them.
+    pub raise: bool,
+}
+
+impl Tabs {
+    /// How far along the loop from a tab's middle the tool has to be to leave it whole.
+    fn half(&self, tool: &Tool) -> f64 {
+        (self.width + tool.diameter) / 2.0
+    }
+
+    /// The tabs' middles as lengths along the closed loop `pts`, sorted.
+    fn along(&self, pts: &[P2]) -> Vec<f64> {
+        let mut v: Vec<f64> = self.at.iter().map(|q| nearest_on(pts, *q).1).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    }
+
+    /// The stretches of a loop `per` long between tabs (their middles at `along`), each tab taking `half` to
+    /// both sides; they may start below 0 or end past `per`.
+    fn gaps(along: &[f64], per: f64, half: f64) -> Vec<(f64, f64)> {
+        (0..along.len())
+            .map(|k| (along[k] + half, if k + 1 < along.len() { along[k + 1] } else { along[0] + per } - half))
+            .filter(|g| g.1 > g.0 + 1e-6)
+            .collect()
+    }
+}
+
+/// The point of the closed loop `c` nearest `p`: its distance, and how far along the loop it is.
+fn nearest_on(c: &[P2], p: DVec2) -> (f64, f64) {
+    let (mut best, mut s) = ((f64::INFINITY, 0.0), 0.0);
+    for i in 0..c.len() {
+        let (a, b) = (DVec2::from(c[i]), DVec2::from(c[(i + 1) % c.len()]));
+        let len = a.distance(b);
+        let t = if len > 1e-12 { ((p - a).dot(b - a) / (len * len)).clamp(0.0, 1.0) } else { 0.0 };
+        let d = p.distance(a.lerp(b, t));
+        if d < best.0 - 1e-9 {
+            best = (d, s + t * len);
+        }
+        s += len;
+    }
+    best
+}
+
+/// The point `s` along the closed loop `c`, and the index of the side it is on.
+fn point_along(c: &[P2], s: f64) -> (DVec2, usize) {
+    let mut left = s.rem_euclid(perimeter(c).max(1e-9));
+    for i in 0..c.len() {
+        let (a, b) = (DVec2::from(c[i]), DVec2::from(c[(i + 1) % c.len()]));
+        let len = a.distance(b);
+        if left <= len {
+            return (a.lerp(b, left / len.max(1e-12)), i);
+        }
+        left -= len;
+    }
+    (DVec2::from(c[0]), 0)
+}
+
+/// `n` places evenly round the outline `c`, turned so that they keep as far from its corners as they can (up to
+/// `room`): a tab across a corner is thin, and the tool doesn't get into an inside one.
+fn spread(c: &[P2], n: u32, room: f64) -> Vec<DVec2> {
+    let (m, per) = (c.len(), perimeter(c));
+    if n == 0 || per < 1e-9 {
+        return vec![];
+    }
+    let mut corners = vec![];
+    let mut s = 0.0;
+    for i in 0..m {
+        let (a, b, d) = (DVec2::from(c[(i + m - 1) % m]), DVec2::from(c[i]), DVec2::from(c[(i + 1) % m]));
+        if (b - a).angle_to(d - b).abs() > 20f64.to_radians() {
+            corners.push(s);
+        }
+        s += b.distance(d);
+    }
+    let step = per / n as f64;
+    let turns = 180;
+    let score = |t: usize| {
+        (0..n)
+            .map(|i| step * (i as f64 + t as f64 / turns as f64))
+            .map(|x| corners.iter().map(|k| (x - k).rem_euclid(per)).map(|d| d.min(per - d)).fold(room, f64::min))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut best = (f64::NEG_INFINITY, 0);
+    for t in 0..turns {
+        let q = score(t);
+        if q > best.0 + 1e-6 {
+            best = (q, t);
+        }
+    }
+    (0..n).map(|i| point_along(c, step * (i as f64 + best.1 as f64 / turns as f64)).0).collect()
+}
+
+/// Whether `op` is a contour that leaves holding tabs.
+pub(crate) fn has_tabs(cam: &Cam, op: &Operation) -> bool {
+    op.kind == OpKind::Contour && op.tabs > 0 && !op.suppressed && cam.tool_for(op).is_some_and(|t| !matches!(t.kind, ToolKind::Slot | ToolKind::Dovetail))
+}
+
+/// Where the holding tabs of `op` go, on the outlines of the part at height `z`: the same places for every
+/// contour of the setup with tabs, so that what a roughing pass leaves standing the finishing pass leaves too.
+/// An outline gets as many as the operation with the most of them asks for, or as many as fit for all of them
+/// where it is too short for that; the second result counts the outlines with fewer than `op` asks for (and the
+/// fewest any has).
+fn tab_places(ctx: &Ctx, op: &Operation, z: f64) -> (Vec<(bool, Vec<DVec2>)>, Option<(usize, u32)>) {
+    let mut ops: Vec<&Operation> = ctx.cam.ops.iter().filter(|o| has_tabs(ctx.cam, o) && o.id != op.id).collect();
+    ops.push(op);
+    let mut out = vec![];
+    let mut short: Option<(usize, u32)> = None;
+    for sh in ctx.geo.shadow(z) {
+        for (i, c) in sh.iter().enumerate() {
+            let outer = i == 0;
+            let on = |o: &Operation| match o.side {
+                Side::Outside => outer,
+                Side::Inside => !outer,
+                Side::Both => true,
+            };
+            if !on(op) {
+                continue;
+            }
+            let mut n = 0;
+            let mut fit = u32::MAX;
+            let mut room = 0.0f64;
+            for o in ops.iter().filter(|o| on(o)) {
+                let Some(t) = ctx.cam.tool_for(o) else { continue };
+                n = n.max(o.tabs);
+                let need = o.tab_width.max(0.0) + t.diameter;
+                room = room.max(need / 2.0);
+                let mut one = c.clone();
+                if !outer {
+                    one.reverse();
+                }
+                let d = t.radius() + o.leave;
+                let path = offset(&vec![vec![one]], if outer { d } else { -d });
+                if let Some(per) = path.iter().filter_map(|s| s.first()).map(|c| perimeter(c)).max_by(f64::total_cmp) {
+                    // room for the tabs and a little to come down in between them
+                    fit = fit.min(((per / (need + 0.1 * t.diameter)) + 1e-9).floor() as u32);
+                }
+            }
+            if fit == u32::MAX {
+                continue; // the tools don't go in there
+            }
+            let got = n.min(fit);
+            if got < op.tabs {
+                let s = short.get_or_insert((0, u32::MAX));
+                *s = (s.0 + 1, s.1.min(got));
+            }
+            out.push((outer, spread(c, got, room)));
+        }
+    }
+    (out, short)
+}
+
 /// Cutting levels from just below `top` down to `bottom`, including the given floors in between.
 pub(crate) fn levels(top: f64, bottom: f64, stepdown: f64, floors: &[f64]) -> Vec<f64> {
     if top <= bottom + 1e-6 {
@@ -589,29 +747,11 @@ pub(crate) struct Pb<'a> {
     pub ramp: f64,
     pub feed: f64,
     pub plunge: f64,
-    /// Where loops with holding tabs start, from the first level that has tabs: the tabs are placed from there, so
-    /// every level leaves the same ones.
-    pub tabs_at: Vec<DVec2>,
+    /// Where the lead-ins of contour passes came down, and to what depth: the stock there is gone down to it.
+    pub leads: Vec<(DVec2, f64)>,
 }
 
 impl<'a> Pb<'a> {
-    /// Where the loop `c` started on the level above, if it is one with tabs: its side and the point on it.
-    fn tab_start(&self, c: &[P2]) -> Option<(usize, DVec2)> {
-        let mut best: Option<(f64, usize, DVec2)> = None;
-        for at in &self.tabs_at {
-            for i in 0..c.len() {
-                let (a, b) = (DVec2::from(c[i]), DVec2::from(c[(i + 1) % c.len()]));
-                let l = (b - a).length_squared();
-                let q = if l > 0.0 { a + (b - a) * ((*at - a).dot(b - a) / l).clamp(0.0, 1.0) } else { a };
-                let d = q.distance(*at);
-                if d < self.tool.radius() && best.is_none_or(|b| d < b.0 - 1e-9) {
-                    best = Some((d, i, q));
-                }
-            }
-        }
-        best.map(|b| (b.1, b.2))
-    }
-
     pub(crate) fn rapid(&mut self, p: DVec3) {
         if self.pos.map(|q| q.distance(p) > 1e-6).unwrap_or(true) {
             self.moves.push(Move::Rapid(p.to_array()));
@@ -644,30 +784,33 @@ impl<'a> Pb<'a> {
     /// Cut a closed loop at `z`, entering by a ramp along it from `z_from`.
     /// When the tool is within `link` of the start at `z_from` it feeds straight over instead of retracting
     /// (if `region` is given the link must stay inside it).
-    /// `tabs`: (count, width, top) raises the cut over holding tabs.
-    pub(crate) fn cut_loop(&mut self, c: &[P2], z: f64, z_from: f64, link: f64, region: Option<&Shapes>, tabs: Option<(u32, f64, f64)>) {
+    /// `tabs` raises the cut over holding tabs.
+    pub(crate) fn cut_loop(&mut self, c: &[P2], z: f64, z_from: f64, link: f64, region: Option<&Shapes>, tabs: Option<&Tabs>) {
         if c.len() < 2 {
             return;
         }
-        // with tabs, start where the level above did (the tabs are placed from there)
-        let mut from_tabs: Vec<P2> = vec![];
-        if let (Some(_), Some((i, q))) = (tabs, self.tab_start(c)) {
-            let n = c.len();
-            from_tabs.push([q.x, q.y]);
-            from_tabs.extend((1..=n).map(|k| c[(i + k) % n]).filter(|p| DVec2::from(*p).distance(q) > 1e-3));
+        // with tabs, start in the middle of the widest gap between them, unless the loop starts clear of them
+        let mut from_gap: Vec<P2> = vec![];
+        if let Some(t) = tabs {
+            let (per, along) = (perimeter(c), t.along(c));
+            let gaps = Tabs::gaps(&along, per, t.half(self.tool));
+            if !gaps.iter().any(|g| g.0 <= 0.0 && g.1 >= 0.0 || g.0 <= per && g.1 >= per) {
+                if let Some(g) = gaps.iter().copied().reduce(|a, b| if b.1 - b.0 > a.1 - a.0 + 1e-6 { b } else { a }) {
+                    let (q, i) = point_along(c, (g.0 + g.1) / 2.0);
+                    let n = c.len();
+                    from_gap.push(q.to_array());
+                    from_gap.extend((1..=n).map(|k| c[(i + k) % n]).filter(|p| DVec2::from(*p).distance(q) > 1e-3));
+                }
+            }
         }
-        let c = if from_tabs.len() > 2 { &from_tabs[..] } else { c };
+        let c = if from_gap.len() > 2 { &from_gap[..] } else { c };
         let n = c.len();
-        // start nearest the tool; with tabs, start in the middle of a gap (tabs are placed from there)
+        // start nearest the tool
         let start = match self.pos {
-            _ if !from_tabs.is_empty() => 0,
-            Some(p) => (0..n).min_by(|a, b| DVec2::from(c[*a]).distance_squared(p.truncate()).partial_cmp(&DVec2::from(c[*b]).distance_squared(p.truncate())).unwrap()).unwrap(),
-            None => 0,
+            Some(p) if tabs.is_none() => (0..n).min_by(|a, b| DVec2::from(c[*a]).distance_squared(p.truncate()).partial_cmp(&DVec2::from(c[*b]).distance_squared(p.truncate())).unwrap()).unwrap(),
+            _ => 0,
         };
         let pts: Vec<P2> = (0..n).map(|i| c[(start + i) % n]).collect();
-        if tabs.is_some() && from_tabs.is_empty() {
-            self.tabs_at.push(DVec2::from(pts[0]));
-        }
         let per = perimeter(&pts);
         let s0 = DVec3::new(pts[0][0], pts[0][1], z_from);
         let linked = match self.pos {
@@ -701,18 +844,16 @@ impl<'a> Pb<'a> {
         }
         let total = ramp_len + per;
         let z_at = |s: f64| if s < ramp_len { z_from - dz * s / ramp_len } else { z };
-        // tab intervals on [0, per)
-        let tab_iv: Vec<(f64, f64)> = match tabs {
-            Some((count, w, _)) if count > 0 && per > (w + self.tool.diameter) * count as f64 => {
-                let half = (w + self.tool.diameter) / 2.0;
-                (0..count).map(|i| per * (i as f64 + 0.5) / count as f64).map(|m| (m - half, m + half)).collect()
-            }
-            _ => vec![],
-        };
-        let tab_top = tabs.map(|t| t.2).unwrap_or(f64::NEG_INFINITY);
+        // the tabs, by their middles along the loop
+        let tabs = tabs.filter(|t| t.raise);
+        let half = tabs.map(|t| t.half(self.tool)).unwrap_or(0.0);
+        let mids = tabs.map(|t| t.along(&pts)).unwrap_or_default();
+        let tab_top = tabs.map(|t| t.top).unwrap_or(f64::NEG_INFINITY);
         let in_tab = |s: f64| {
-            let m = s.rem_euclid(per.max(1e-9));
-            tab_iv.iter().any(|(a, b)| m > *a + 1e-9 && m < *b - 1e-9)
+            mids.iter().any(|m| {
+                let d = (s - m).rem_euclid(per.max(1e-9));
+                d.min(per - d) < half - 1e-9
+            })
         };
         let zz = |s: f64, inside_tab: bool| if inside_tab { z_at(s).max(tab_top) } else { z_at(s) };
         // walk the loop, with breakpoints at the ramp end and the tab edges
@@ -720,10 +861,10 @@ impl<'a> Pb<'a> {
         let mut i = 0usize;
         let mut cuts: Vec<f64> = vec![ramp_len];
         let laps = (total / per.max(1e-9)).ceil() as i64 + 1;
-        for lap in 0..laps {
-            for (a, b) in &tab_iv {
-                cuts.push(a + lap as f64 * per);
-                cuts.push(b + lap as f64 * per);
+        for lap in -1..=laps {
+            for m in &mids {
+                cuts.push(m - half + lap as f64 * per);
+                cuts.push(m + half + lap as f64 * per);
             }
         }
         cuts.retain(|c| *c > 1e-9 && *c < total - 1e-9);
@@ -1074,7 +1215,7 @@ fn memo_path(key: u64) -> Option<Toolpath> {
         })
     });
     got.or_else(|| {
-        let (mut p, _) = crate::cam_build_cache::load(&disk_dirs(), disk_key("path 2", key))?;
+        let (mut p, _) = crate::cam_build_cache::load(&disk_dirs(), disk_key("path 3", key))?;
         let tp = (p.len() == 1).then(|| p.remove(0))?;
         memo(|m| {
             m.paths.insert(key, (m.tick, tp.clone()));
@@ -1093,7 +1234,7 @@ fn memo_stock(key: u64) -> Option<StockMap> {
         })
     });
     got.or_else(|| {
-        let (p, s) = crate::cam_build_cache::load(&disk_dirs(), disk_key("stock 2", key))?;
+        let (p, s) = crate::cam_build_cache::load(&disk_dirs(), disk_key("stock 3", key))?;
         (p.is_empty() && s.nx > 0).then_some(())?;
         memo(|m| {
             m.stocks.insert(key, (m.tick, s.clone()));
@@ -1115,7 +1256,7 @@ fn keep_path(key: u64, tp: &Toolpath) {
         m.paths.insert(key, (m.tick, tp.clone()));
         evict(&mut m.paths, MEMO_PATHS);
     });
-    crate::cam_build_cache::store(&disk_dirs(), disk_key("path 2", key), std::slice::from_ref(tp), &no_stock());
+    crate::cam_build_cache::store(&disk_dirs(), disk_key("path 3", key), std::slice::from_ref(tp), &no_stock());
 }
 
 fn keep_stock(key: u64, s: &StockMap) {
@@ -1123,7 +1264,7 @@ fn keep_stock(key: u64, s: &StockMap) {
         m.stocks.insert(key, (m.tick, s.clone()));
         evict(&mut m.stocks, MEMO_STOCKS);
     });
-    crate::cam_build_cache::store(&disk_dirs(), disk_key("stock 2", key), &[], s);
+    crate::cam_build_cache::store(&disk_dirs(), disk_key("stock 3", key), &[], s);
 }
 
 fn hash_of(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
@@ -1196,6 +1337,12 @@ fn generate_all(cam: &Cam, part: &Part, stock: Option<&StockMap>, want_stock: bo
         // pencil picks its reference tool from the operations before it
         let before =
             if op.kind == OpKind::Pencil { serde_json::to_string(&ops[..k].iter().map(|o| (o, cam.tool(o.tool))).collect::<Vec<_>>()).unwrap_or_default() } else { String::new() };
+        // and tabs go where they suit every contour that has them
+        let before = if has_tabs(cam, op) {
+            serde_json::to_string(&ops.iter().filter(|o| has_tabs(cam, o)).map(|o| (o, cam.tool(o.tool))).collect::<Vec<_>>()).unwrap_or_default()
+        } else {
+            before
+        };
         let st = if needs(op) { prefix[k] } else { 0 };
         let key = hash_of(|h| (base, oj, before, st).hash(h));
         keys.push(key);
@@ -1546,7 +1693,7 @@ pub fn op_path(ctx: &Ctx, op: &Operation) -> Toolpath {
         ramp: op.ramp_angle.clamp(0.5, 90.0).to_radians(),
         feed: (tool.feed * slow).max(1.0),
         plunge: (tool.plunge_feed * slow).max(1.0),
-        tabs_at: vec![],
+        leads: vec![],
     };
     if matches!(op.kind, OpKind::Clear | OpKind::Pocket | OpKind::Bore | OpKind::Adaptive) && matches!(tool.kind, ToolKind::Ball) {
         tp.warnings.push("ball end mill: floors will have scallops; use a flat end mill to finish them".into());
@@ -1831,7 +1978,21 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
         None if slot => r - if op.slot_depth > 0.0 { op.slot_depth } else { r * 0.3 },
         None => r + op.leave,
     };
-    let tab_top = bottom + op.tab_height;
+    // measured from the underside of the part: a tab only as high as the cut goes below that holds nothing
+    let tab_from = bottom.max(part_bottom).max(ctx.stock.0.z);
+    let tab_top = tab_from + op.tab_height;
+    let (places, short) = if op.tabs > 0 && !slot { tab_places(ctx, op, tab_from) } else { (vec![], None) };
+    if let Some((loops, got)) = short {
+        let f = crate::cam::fmt_mm;
+        tp.warnings.push(format!(
+            "{} too short for {} tab{} of {} mm with this tool: {}",
+            if loops == 1 { "an outline is".to_string() } else { format!("{loops} outlines are") },
+            op.tabs,
+            if op.tabs == 1 { "" } else { "s" },
+            f(op.tab_width),
+            if got == 0 { "there are none on it, hold what comes loose some other way".to_string() } else { format!("only {got} fit") }
+        ));
+    }
     // the most a pass may take radially; extra passes outside the wall keep to it where the stock reaches further out
     let limit = crate::cam_contour::max_engagement(op, t);
     let step = stepover(op, t).min(limit);
@@ -1844,6 +2005,7 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
     let mut too_far: Option<f64> = None;
     // the extra passes of the level before cleared the stock beside the wall
     let mut beside = false;
+    let mut beside_above = false;
     let stock_bottom = ctx.stock.0.z;
     for z in lv {
         let sh = ctx.geo.shadow(back.as_ref().map(|b| b.edge).unwrap_or(z));
@@ -1873,16 +2035,18 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
             continue;
         }
         any = true;
-        let tabs = (op.tabs > 0 && z < tab_top - 1e-6).then_some((op.tabs, op.tab_width, tab_top));
         // with tabs the stock round the part holds it, so it stays: no extra passes
         let mut outer_ok = false;
+        // (nothing standing at this height, as right at the stock's bottom, doesn't mean it is gone above)
+        let mut swept = false;
         if !slot && op.side != Side::Inside && op.tabs == 0 {
             let outside = difference(&material, &crate::cam_contour::filled(&sh));
             match crate::cam_contour::outer_passes(&sh, &outside, off, r, step, op.climb, 3.0 * t.diameter) {
                 Ok(passes) => {
                     outer_ok = true;
+                    swept = beside_above || !outside.is_empty();
                     for pass in passes {
-                        outer_pass(pb, &pass, &sh, &outside, z, z_prev, r, step, seam);
+                        outer_pass(pb, &pass, &sh, &outside, z, z_prev, r, step, seam, if beside_above { z_prev } else { top });
                     }
                 }
                 Err(reach) => too_far = Some(too_far.unwrap_or(0.0).max(reach)),
@@ -1895,6 +2059,14 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
         let through = z < stock_bottom - 1e-6 && z_prev > stock_bottom + 1e-6;
         let wall_left = if through && !slot && !beside { crate::cam_contour::material(ctx, &sh, stock_bottom + 1e-3, op.leave) } else { wall_left };
         beside = outer_ok;
+        // the highest stock left over a point the tool comes down at, as far as this operation goes up
+        let clear_above = std::mem::replace(&mut beside_above, swept && op.side == Side::Outside);
+        let over = |p: DVec2| {
+            if clear_above {
+                return z_prev;
+            }
+            ctx.stock_in.as_ref().map(|m| m.top_near(p.x, p.y, r)).unwrap_or(top).min(top).max(z_prev)
+        };
         // the laps round the wall: the light last one after one `lap` outside it, then the spring pass
         let mut laps = vec![];
         if lap > 1e-6 {
@@ -1904,17 +2076,20 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
         if op.spring_pass && !slot {
             laps.push(collect(&path));
         }
-        for mut loops in laps {
+        for loops in laps {
+            let tabs = loop_tabs(&loops, &places, op, tab_top, z < tab_top - 1e-6);
+            let mut loops: Vec<(Contour, Option<Tabs>)> = loops.into_iter().zip(tabs).collect();
             while !loops.is_empty() {
                 let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
                 let j = (0..loops.len())
                     .min_by(|a, b| {
-                        let da = loops[*a].iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
-                        let db = loops[*b].iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
+                        let da = loops[*a].0.iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
+                        let db = loops[*b].0.iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
                         da.partial_cmp(&db).unwrap()
                     })
                     .unwrap();
-                let l = loops.remove(j);
+                let (l, tabs) = loops.remove(j);
+                let tabs = tabs.as_ref();
                 if slot {
                     // enter from the side: plunge clear of the part, feed in, cut, feed out (in a small hole as
                     // close to the wall as the head goes by)
@@ -1934,7 +2109,7 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
                         pb.cut(DVec3::new(lead.x, lead.y, z), pb.feed);
                         pb.up();
                     }
-                } else if !lead_loop(pb, &l, z, z_prev, &offset(&sh, r * 0.98), seam, tabs, Some((&wall_left, limit))) {
+                } else if !lead_loop(pb, &l, z, z_prev, &offset(&sh, r * 0.98), seam, tabs, Some((&wall_left, limit)), &over) {
                     pb.cut_loop(&l, z, z_prev, 0.05, None, tabs);
                 }
             }
@@ -1981,7 +2156,7 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
 
 /// One of the extra passes outside the wall: its whole loops ramp in like the wall pass, its open pieces start
 /// and end in air, so the tool comes down beside the stock and lifts off past it.
-fn outer_pass(pb: &mut Pb, pass: &crate::cam_contour::Pass, sh: &Shapes, material: &Shapes, z: f64, z_from: f64, r: f64, step: f64, seam: Seam) {
+fn outer_pass(pb: &mut Pb, pass: &crate::cam_contour::Pass, sh: &Shapes, material: &Shapes, z: f64, z_from: f64, r: f64, step: f64, seam: Seam, over: f64) {
     let mut segs = pass.segs.clone();
     while !segs.is_empty() {
         let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
@@ -1997,7 +2172,7 @@ fn outer_pass(pb: &mut Pb, pass: &crate::cam_contour::Pass, sh: &Shapes, materia
         let s = segs.remove(j);
         if s.closed {
             let left = crate::cam_3d::intersect(material, &offset(sh, pass.dist - r + step));
-            if !lead_loop(pb, &s.pts, z, z_from, &offset(sh, pass.dist - 0.02 * r), seam, None, Some((&left, step))) {
+            if !lead_loop(pb, &s.pts, z, z_from, &offset(sh, pass.dist - 0.02 * r), seam, None, Some((&left, step)), &|_| over) {
                 pb.cut_loop(&s.pts, z, z_from, 0.05, None, None);
             }
         } else {
@@ -2009,6 +2184,29 @@ fn outer_pass(pb: &mut Pb, pass: &crate::cam_contour::Pass, sh: &Shapes, materia
             }
         }
     }
+}
+
+/// The tabs of each of a contour's loops: the places (`tab_places`) nearest to it, moved onto it. A loop none is near
+/// (round two parts close together, say) gets its own.
+fn loop_tabs(loops: &[Contour], places: &[(bool, Vec<DVec2>)], op: &Operation, top: f64, raise: bool) -> Vec<Option<Tabs>> {
+    if places.iter().all(|p| p.1.is_empty()) {
+        return loops.iter().map(|_| None).collect();
+    }
+    let mut at: Vec<Vec<DVec2>> = vec![vec![]; loops.len()];
+    for p in places.iter().flat_map(|p| &p.1) {
+        let near = (0..loops.len()).map(|i| (nearest_on(&loops[i], *p), i)).min_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
+        if let Some(((_, s), i)) = near {
+            at[i].push(point_along(&loops[i], s).0);
+        }
+    }
+    let most = places.iter().map(|p| p.1.len()).max().unwrap_or(0) as u32;
+    at.into_iter()
+        .zip(loops)
+        .map(|(at, l)| {
+            let at = if at.is_empty() { spread(l, op.tabs.min(most), op.tab_width) } else { at };
+            Some(Tabs { at, width: op.tab_width.max(0.0), top, raise })
+        })
+        .collect()
 }
 
 /// How a closed contour pass starts and ends (see `lead_loop`).
@@ -2030,38 +2228,60 @@ struct Seam {
 /// quarter of the tool's radius) where `seam.lead` doesn't fit. False when nothing fits.
 /// `guard`: the material there and the most the tool may take radially; a lead-in that would take more (arcing
 /// into stock left on the wall) is passed over for another start, and with none left the caller ramps instead.
-fn lead_loop(pb: &mut Pb, l: &[P2], z: f64, z_from: f64, keep_out: &Shapes, seam: Seam, tabs: Option<(u32, f64, f64)>, guard: Option<(&Shapes, f64)>) -> bool {
+/// `tabs`: it starts between the holding tabs, with the arcs clear of them. `over`: the highest stock there may be
+/// over a point: where the passes before didn't come down at the same place, the tool feeds down from there.
+#[allow(clippy::too_many_arguments)]
+fn lead_loop(pb: &mut Pb, l: &[P2], z: f64, z_from: f64, keep_out: &Shapes, seam: Seam, tabs: Option<&Tabs>, guard: Option<(&Shapes, f64)>, over: &dyn Fn(DVec2) -> f64) -> bool {
     let n = l.len();
     if n < 3 || seam.lead <= 0.0 {
         return false;
     }
-    let side_len = |i: usize| DVec2::from(l[i]).distance(DVec2::from(l[(i + 1) % n]));
-    let mid = |i: usize| (DVec2::from(l[i]) + DVec2::from(l[(i + 1) % n])) / 2.0;
-    let mut starts: Vec<usize> = (0..n).filter(|i| side_len(*i) > 1e-3).collect();
-    // with tabs only where the level above started, or the tabs would move along and hold nothing
-    if let (Some(_), Some((_, q))) = (tabs, pb.tab_start(l)) {
-        starts.retain(|i| mid(*i).distance(q) < 0.1);
-    }
-    match seam.at {
-        Some(p) => starts.sort_by(|a, b| mid(*a).distance_squared(p).total_cmp(&mid(*b).distance_squared(p))),
-        // the longest straight sides first; ties (a regular polygon, an arc's chords) nearest the tool
-        None => {
-            let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
-            starts.sort_by(|a, b| {
-                (side_len(*b) * 100.0).round().total_cmp(&(side_len(*a) * 100.0).round()).then(mid(*a).distance_squared(here).total_cmp(&mid(*b).distance_squared(here)))
-            });
-        }
-    }
     let r = pb.tool.radius();
+    let per = perimeter(l);
+    // where the pass may start: (side, point, the straight run round it)
+    let starts_for = |radius: f64| {
+        let along = tabs.map(|t| t.along(l)).unwrap_or_default();
+        let gaps = tabs.map(|t| Tabs::gaps(&along, per, t.half(pb.tool) + radius)).unwrap_or_default();
+        let mut starts: Vec<(usize, DVec2, f64)> = vec![];
+        let mut s = 0.0;
+        for i in 0..n {
+            let (a, b) = (DVec2::from(l[i]), DVec2::from(l[(i + 1) % n]));
+            let len = a.distance(b);
+            if len > 1e-3 && along.is_empty() {
+                starts.push((i, (a + b) / 2.0, len));
+            } else if len > 1e-3 {
+                for g in gaps.iter().flat_map(|g| [(g.0 - per, g.1 - per), *g, (g.0 + per, g.1 + per)]) {
+                    let (p, q) = (g.0.max(s), g.1.min(s + len));
+                    if q > p + 1e-3 {
+                        starts.push((i, a.lerp(b, ((p + q) / 2.0 - s) / len), q - p));
+                    }
+                }
+            }
+            s += len;
+        }
+        match seam.at {
+            Some(p) => starts.sort_by(|a, b| a.1.distance_squared(p).total_cmp(&b.1.distance_squared(p))),
+            // the longest straight sides first; ties (a regular polygon, an arc's chords) where the tool came down
+            // for the levels above, else nearest the tool
+            None => {
+                let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
+                let near = |p: DVec2| {
+                    let d = pb.leads.iter().map(|q| q.0.distance_squared(p)).fold(f64::INFINITY, f64::min);
+                    if d < (2.0 * (seam.lead + r)).powi(2) { d } else { 1e12 + here.distance_squared(p) }
+                };
+                starts.sort_by(|a, b| (b.2 * 100.0).round().total_cmp(&(a.2 * 100.0).round()).then_with(|| near(a.1).total_cmp(&near(b.1))));
+            }
+        }
+        starts
+    };
     let steps = 12;
     let mut radius = seam.lead;
     while radius >= 0.25 * r - 1e-9 {
-        for &i in starts.iter().take(24) {
-            let s0 = mid(i);
+        for &(i, s0, run) in starts_for(radius).iter().take(24) {
             let t = (DVec2::from(l[(i + 1) % n]) - DVec2::from(l[i])).normalize();
             // run on along the same side only (with tabs the loop is broken up anyway)
-            let over = if tabs.is_some() { 0.0 } else { seam.overlap.clamp(0.0, (side_len(i) / 2.0 - 1e-3).max(0.0)) };
-            let s1 = s0 + t * over;
+            let on = if tabs.is_some_and(|t| t.raise) { 0.0 } else { seam.overlap.clamp(0.0, (run / 2.0 - 1e-3).max(0.0)) };
+            let s1 = s0 + t * on;
             for side in [1.0, -1.0] {
                 // centre beside the start; in along a quarter circle ending tangent to the loop, out along another
                 let u = -t.perp() * side;
@@ -2085,7 +2305,22 @@ fn lead_loop(pb: &mut Pb, l: &[P2], z: f64, z_from: f64, keep_out: &Shapes, seam
                 // the loop from the middle of that side
                 let mut lp: Vec<P2> = vec![[s0.x, s0.y]];
                 lp.extend((1..=n).map(|k| l[(i + k) % n]));
-                pb.approach(lead_in[0].x, lead_in[0].y, z_from);
+                // stock no pass before has taken away over the lead-in: down through it at a feed, on the ramp from its
+                // top, or straight down where only an edge of it is in the way
+                let here = lead_in[0];
+                let near = pb.leads.iter().filter(|q| q.1 <= z_from + 1e-6).map(|q| q.0.distance(here)).fold(f64::INFINITY, f64::min);
+                let mut z_from = z_from;
+                let lift_to = z_from;
+                if near > 0.05 {
+                    let top = lead_in[..=steps / 2].iter().map(|p| over(*p)).fold(z_from, f64::max);
+                    pb.approach(here.x, here.y, top);
+                    if near > 0.25 * r {
+                        z_from = top;
+                    }
+                } else {
+                    pb.approach(here.x, here.y, z_from);
+                }
+                pb.leads.push((here, z));
                 let dz = z_from - z;
                 if dz > 1e-6 {
                     // ramp down back and forth along the far half of the lead-in, clear of the wall: never a Z move
@@ -2114,11 +2349,11 @@ fn lead_loop(pb: &mut Pb, l: &[P2], z: f64, z_from: f64, keep_out: &Shapes, seam
                     pb.cut(p.extend(z), pb.feed);
                 }
                 pb.cut_loop(&lp, z, z, 0.05, None, tabs);
-                if over > 0.0 {
+                if on > 0.0 {
                     pb.cut(s1.extend(z), pb.feed);
                 }
                 // off the wall rising a little (at most to where the pass came down from)
-                let lift = (0.25 * radius).min(1.0).min(dz.max(0.0));
+                let lift = (0.25 * radius).min(1.0).min((lift_to - z).max(0.0));
                 for (k, p) in lead_out[1..].iter().enumerate() {
                     pb.cut(p.extend(z + lift * (k + 1) as f64 / steps as f64), pb.feed);
                 }
@@ -2584,15 +2819,20 @@ pub fn order_by_region(moves: &[Move], r: f64) -> Vec<Move> {
         out.extend_from_slice(&moves[s..e]);
         prev = Some(c);
     }
-    if let Some(pc) = prev {
-        if pc + 1 != m && tail < n {
+    // the end: up from where the last cut is now
+    match prev {
+        Some(pc) if pc + 1 != m && tail < n => {
             let here = ends[cuts[pc].1 - 1];
             if here.z < clear - 1e-9 {
                 out.push(Move::Rapid([here.x, here.y, clear]));
             }
+            // the retract itself was over the end of what is no longer the last cut; anywhere else it went, it
+            // still goes, at the clearance height
+            let was = ends[tail - 1].truncate();
+            out.extend(ends[tail..].iter().filter(|e| e.truncate().distance(was) > 1e-9).map(|e| Move::Rapid([e.x, e.y, clear])));
         }
+        _ => out.extend_from_slice(&moves[tail..]),
     }
-    out.extend_from_slice(&moves[tail..]);
     out
 }
 
@@ -2993,7 +3233,7 @@ mod tests {
     #[test]
     fn bore_laps_continue_from_the_helix_and_go_all_round() {
         let tool = Tool { kind: ToolKind::Flat, diameter: 6.35, ..Default::default() };
-        let mut pb = Pb { tool: &tool, moves: vec![], pos: Some(DVec3::new(0.75, 0.0, 0.0)), safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, tabs_at: vec![] };
+        let mut pb = Pb { tool: &tool, moves: vec![], pos: Some(DVec3::new(0.75, 0.0, 0.0)), safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, leads: vec![] };
         let (r, rr) = (0.85, 0.75);
         let a = helix(&mut pb, 0.0, 0.0, rr, 0.0, -3.15, -1.4, 1.0, 0.0);
         let start_lap = pb.moves.len();
@@ -3092,6 +3332,20 @@ mod tests {
         let across = ends.windows(2).find(|w| (w[0].x - w[1].x).abs() > 50.0).unwrap();
         assert!(across[0].z >= 20.0 && across[1].z >= 20.0, "{across:?}");
         assert_eq!(*ends.last().unwrap(), DVec3::new(0.0, 0.0, 20.0));
+        // ending in a plain lift: it is straight up from the cut that is the last one now, not on the way to where
+        // the last one was before
+        moves.pop();
+        for m in cut(0.0, -3.0).into_iter().chain([Move::Rapid([10.0, 5.0, 20.0])]) {
+            moves.push(m);
+        }
+        let mut p = DVec3::ZERO;
+        let mut last = (p, p);
+        for m in order_by_region(&moves, 3.0) {
+            last = (p, m.end(p));
+            p = last.1;
+        }
+        assert_eq!(last.1.truncate(), DVec2::new(110.0, 5.0), "{last:?}");
+        assert!(last.1.z > last.0.z && last.0.truncate() == last.1.truncate(), "a straight lift: {last:?}");
     }
 
     #[test]
@@ -3127,6 +3381,105 @@ mod tests {
         }
         tris.push([DVec3::ZERO, DVec3::new(0.0, 40.0, 0.0), DVec3::new(60.0, 0.0, 0.0)]);
         Part::new(&tris, &[], "top")
+    }
+
+    /// A flat part `thick` mm high with this outline (counter-clockwise, seen whole from its middle), as a closed mesh.
+    fn prism(outline: &[DVec2], thick: f64) -> Part {
+        let c = outline.iter().fold(DVec2::ZERO, |a, p| a + *p) / outline.len() as f64;
+        let mut tris = vec![];
+        for (k, a) in outline.iter().enumerate() {
+            let b = outline[(k + 1) % outline.len()];
+            tris.push([c.extend(thick), a.extend(thick), b.extend(thick)]);
+            tris.push([c.extend(0.0), b.extend(0.0), a.extend(0.0)]);
+            tris.push([a.extend(0.0), b.extend(0.0), b.extend(thick)]);
+            tris.push([a.extend(0.0), b.extend(thick), a.extend(thick)]);
+        }
+        Part::new(&tris, &[], "top")
+    }
+
+    fn polar(n: usize, r: impl Fn(usize) -> f64) -> Vec<DVec2> {
+        (0..n).map(|k| DVec2::from_angle(k as f64 / n as f64 * std::f64::consts::TAU) * r(k)).collect()
+    }
+
+    /// Cut out of a plate 14 mm bigger all round: roughed with a Ø6 leaving 0.4 mm, finished with a Ø4.
+    fn cut_out_with_tabs(part: &Part, edit: impl Fn(&mut Operation)) -> (Cam, Vec<Toolpath>, Vec<crate::cam_sim::SimEvent>) {
+        let (mut c, rough) = setup();
+        c.stock = crate::cam::Stock { side: 14.0, top: 0.0, bottom: 0.0, ..Default::default() };
+        let fine = c.add_tool(crate::cam::presets().into_iter().find(|t| t.kind == ToolKind::Flat && t.diameter == 4.0).unwrap());
+        for (t, leave) in [(rough, 0.4), (fine, 0.0)] {
+            let id = c.add_op(OpKind::Contour, t);
+            let op = c.op_mut(id).unwrap();
+            (op.side, op.leave, op.tabs, op.tab_width, op.tab_height, op.breakthrough) = (Side::Outside, leave, 3, 5.0, 2.0, 0.3);
+            edit(op);
+        }
+        let paths = generate(&c, part);
+        let events = sim_of(&c, part, &paths).events;
+        (c, paths, events)
+    }
+
+    fn loose(events: &[crate::cam_sim::SimEvent]) -> Vec<&crate::cam_sim::SimEvent> {
+        events.iter().filter(|e| e.kind == crate::cam_sim::EventKind::Free).collect()
+    }
+
+    /// Roughing and finishing leave their tabs in the same places, on outlines with no long side to start from too.
+    #[test]
+    fn roughing_and_finishing_leave_the_same_tabs() {
+        for (what, part) in [
+            ("round", prism(&polar(90, |_| 22.0), 8.0)),
+            ("star", prism(&polar(10, |k| if k % 2 == 0 { 30.0 } else { 19.0 }), 8.0)),
+            ("square", prism(&polar(4, |_| 30.0), 8.0)),
+        ] {
+            let (_, paths, events) = cut_out_with_tabs(&part, |_| {});
+            assert!(loose(&events).is_empty(), "{what}: {events:?}");
+            assert!(paths.iter().all(|p| !p.warnings.iter().any(|w| w.contains("too short"))), "{what}");
+            let (_, _, events) = cut_out_with_tabs(&part, |o| o.tabs = if o.leave > 0.0 { 2 } else { 3 });
+            assert!(loose(&events).is_empty(), "{what}, other numbers: {events:?}");
+            // and the check does find a part cut loose: by a finishing pass without tabs after one with
+            let (c, _, events) = cut_out_with_tabs(&part, |o| o.tabs = if o.leave > 0.0 { 3 } else { 0 });
+            let free = loose(&events);
+            assert_eq!(free.len(), 1, "{what}: {events:?}");
+            assert_eq!(free[0].op, c.ops[1].id, "{what}");
+        }
+    }
+
+    /// Tabs no higher than the cut goes below the part still hold it: they are measured from its underside.
+    #[test]
+    fn low_tabs_stand_on_the_underside_of_the_part() {
+        let part = prism(&polar(90, |_| 22.0), 8.0);
+        let (mut c, _, events) = cut_out_with_tabs(&part, |o| (o.tab_height, o.breakthrough) = (0.4, 0.5));
+        assert!(loose(&events).is_empty(), "{events:?}");
+        // (a blank cut to size has nothing round it for a tab to hold on to: no news there)
+        c.stock.side = 0.0;
+        let paths = generate(&c, &part);
+        assert!(loose(&sim_of(&c, &part, &paths).events).is_empty());
+    }
+
+    /// An outline too short for the tabs asked for gets the ones that fit, and says so; where not even one does,
+    /// the simulation reports the piece that comes free.
+    #[test]
+    fn a_short_outline_gets_fewer_tabs() {
+        let part = prism(&polar(60, |_| 8.0), 8.0);
+        let (_, paths, events) = cut_out_with_tabs(&part, |o| (o.tabs, o.tab_width) = (12, 6.0));
+        assert!(loose(&events).is_empty(), "{events:?}");
+        for p in &paths {
+            assert!(p.warnings.iter().any(|w| w.contains("too short for 12 tabs")), "{:?}", p.warnings);
+        }
+        let (_, paths, events) = cut_out_with_tabs(&part, |o| o.tab_width = 90.0);
+        assert!(paths[0].warnings.iter().any(|w| w.contains("there are none on it")), "{:?}", paths[0].warnings);
+        assert_eq!(loose(&events).len(), 1, "{events:?}");
+    }
+
+    /// Every level of a round contour comes down where the stock is gone, or feeds down through it.
+    #[test]
+    fn round_contours_never_rapid_into_the_blank() {
+        let part = prism(&polar(90, |_| 22.0), 10.0);
+        for tabs in [0, 4] {
+            for engage in [0.25, 1.0] {
+                let (_, _, events) = cut_out_with_tabs(&part, |o| (o.tabs, o.stepdown, o.max_engagement) = (tabs, Some(1.5), Some(engage)));
+                let bad: Vec<_> = events.iter().filter(|e| e.kind == crate::cam_sim::EventKind::Rapid).collect();
+                assert!(bad.is_empty(), "{tabs} tabs, engagement {engage}: {bad:?}");
+            }
+        }
     }
 
     /// A square plate (40 × 40, `thick` mm) with a 10 × 10 through hole in the middle, as a closed mesh.
@@ -3943,7 +4296,7 @@ mod tests {
     #[test]
     fn tight_loops_spiral_in_instead_of_plunging() {
         let tool = crate::cam::presets().into_iter().find(|t| t.kind == ToolKind::Flat && t.diameter == 6.0).unwrap();
-        let mut pb = Pb { tool: &tool, moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, tabs_at: vec![] };
+        let mut pb = Pb { tool: &tool, moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, leads: vec![] };
         // a loop 0.8 across: far too short to ramp along
         let l: Contour = (0..16).map(|k| std::f64::consts::TAU * k as f64 / 16.0).map(|a| [20.0 + 0.4 * a.cos(), 20.0 + 0.4 * a.sin()]).collect();
         pb.cut_loop(&l, -3.0, 0.0, 0.0, None, None);
@@ -4040,7 +4393,7 @@ mod tests {
     #[test]
     fn helix_stays_inside_thin_loops() {
         let t = Tool { diameter: 6.0, ..Default::default() };
-        let mut pb = Pb { tool: &t, moves: vec![], pos: None, safe: 20.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, tabs_at: vec![] };
+        let mut pb = Pb { tool: &t, moves: vec![], pos: None, safe: 20.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, leads: vec![] };
         // a 1.2 × 0.1 tool-centre region: its corners are 0.6 from the middle, its sides 0.05
         let l = vec![[0.0, 0.0], [1.2, 0.0], [1.2, 0.1], [0.0, 0.1]];
         if pb.helix_in(&l, 0.0, -3.0) {
