@@ -1225,9 +1225,12 @@ impl Server {
     // ---------------------------------------------------------------- etags
 
     /// The sha256 of a file (hex), kept while its mtime and size stay the same; None if it is gone.
+    /// Not kept while the file is seconds old: another save of the same size right after it can carry
+    /// the same mtime, and would pass for this one.
     pub fn etag(&self, p: &Path) -> Option<String> {
         let m = std::fs::metadata(p).ok()?;
         let key = (m.modified().ok()?, m.len());
+        let settled = SystemTime::now().duration_since(key.0).is_ok_and(|d| d.as_secs() >= 2);
         if let Some(hit) = self.hashes.lock().unwrap().get(p) {
             if (hit.0, hit.1) == key {
                 return Some(hit.2.clone());
@@ -1244,7 +1247,9 @@ impl Server {
             ctx.update(&buf[..n]);
         }
         let hex: String = ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        self.hashes.lock().unwrap().insert(p.to_path_buf(), (key.0, key.1, hex.clone()));
+        if settled {
+            self.hashes.lock().unwrap().insert(p.to_path_buf(), (key.0, key.1, hex.clone()));
+        }
         Some(hex)
     }
 
@@ -1611,6 +1616,21 @@ mod tests {
             assert!(matches!(push_seen(&c, &local, &s), Err(SaveError::Stale(_))));
             assert_eq!(c.content(&id, None).unwrap().unwrap().0, back);
         }
+    }
+
+    /// Two saves of the same size within one tick of the file system's clock are still two versions.
+    #[test]
+    fn saves_in_the_same_instant_have_their_own_etags() {
+        let r = start("tick");
+        let s = Server::new(vec![r.dir.join("projects")], "secret".into(), None);
+        let p = r.dir.join("projects/bracket/bracket.json");
+        let at = SystemTime::now();
+        let tag = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+            s.etag(&p).unwrap()
+        };
+        assert_ne!(tag("41"), tag("42"));
     }
 
     #[test]
