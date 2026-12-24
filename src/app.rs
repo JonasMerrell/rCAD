@@ -237,6 +237,8 @@ pub struct App {
     pub was_narrow: Option<bool>,
     /// A text box other than a dialog's had the keyboard at the end of the last frame.
     typing: bool,
+    /// The window title last sent.
+    title: String,
     /// Model-check problem being pointed at in the viewport.
     pub issue_focus: Option<[f64; 3]>,
     /// Isolate: only some parts (or assembly instances) are shown until it ends. View state only.
@@ -359,6 +361,7 @@ impl App {
             awaiting_sketch_plane: false,
             was_narrow: None,
             typing: false,
+            title: String::new(),
             issue_focus: None,
             isolation: None,
             notes: Default::default(),
@@ -4434,9 +4437,7 @@ impl eframe::App for App {
             crate::web_pages::frame(self, &ctx);
             crate::plugin_ui::frame(self, &ctx);
             crate::session::windows(self, &ctx);
-            if ctx.input(|i| i.viewport().title.as_deref() != Some("rCAD")) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("rCAD".into()));
-            }
+            set_title(&ctx, &mut self.title, "rCAD".into());
             return;
         }
         // isolation belongs to the tab it was started in
@@ -4602,9 +4603,7 @@ impl eframe::App for App {
         let on = crate::remote_ui::status(self).map(|s| format!(" ({s})")).unwrap_or_default();
         self.typing = typing_outside_dialog(&ctx);
         let title = format!("rCAD · {}{name}{on}", if self.is_dirty() { "• " } else { "" });
-        if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        }
+        set_title(&ctx, &mut self.title, title);
     }
 }
 
@@ -4612,6 +4611,15 @@ impl eframe::App for App {
 /// closes): the editor's shortcuts stay quiet.
 fn keys_taken(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some()
+}
+
+/// Give the window its title when it changed since the last one sent. The window can't be asked: on
+/// X11 it always says "", and each title sent draws another frame, so it would never come to rest.
+fn set_title(ctx: &egui::Context, last: &mut String, title: String) {
+    if *last != title {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+        *last = title;
+    }
 }
 
 /// A text box has the keyboard, and it isn't in one of the dialogs that Esc cancels as a whole.
@@ -4949,6 +4957,17 @@ mod key_tests {
         // an open dropdown
         egui::Popup::open_id(&ctx, egui::Id::new("combo"));
         assert!(keys_taken(&ctx));
+    }
+
+    #[test]
+    fn a_title_is_sent_once() {
+        let ctx = egui::Context::default();
+        let mut last = String::new();
+        let mut sent = |t: &str| {
+            let out = ctx.run_ui(Default::default(), |ui| set_title(ui.ctx(), &mut last, t.into()));
+            out.viewport_output.values().flat_map(|v| &v.commands).filter(|c| matches!(c, egui::ViewportCommand::Title(_))).count()
+        };
+        assert_eq!([sent("rCAD"), sent("rCAD"), sent("rCAD · part.json"), sent("rCAD · part.json")], [1, 0, 1, 0]);
     }
 
     #[test]
