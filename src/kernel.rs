@@ -1474,7 +1474,9 @@ impl<'a> Model<'a> {
                 let (o, d) = self.axis_of(axis.as_ref().ok_or("select an axis")?)?;
                 let n = self.count(count)?;
                 let total = self.ang(angle)?;
-                let step = if (total - 360.0).abs() < 1e-9 { total / n as f64 } else { total / (n.max(2) - 1) as f64 };
+                // whole turns, either way round, come back to the original: spread over one turn
+                let round = total.abs() > 1e-9 && (total / 360.0 - (total / 360.0).round()).abs() < 1e-9;
+                let step = if round { 360.0 * total.signum() / n as f64 } else { total / (n.max(2) - 1) as f64 };
                 let xf: Vec<(DMat3, DVec3)> = (1..n)
                     .map(|i| {
                         let m = DMat3::from_axis_angle(d.normalize(), (step * i as f64).to_radians());

@@ -141,3 +141,22 @@ fn an_intersect_pointing_away_goes_into_the_part() {
     assert_eq!(r.bodies.len(), 1);
     near(volumes(&r)[0], 400.0);
 }
+
+/// Whole turns the other way round, or more than one, don't put a copy on the original.
+#[test]
+fn circular_patterns_of_whole_turns() {
+    for angle in ["360", "-360", "720"] {
+        let mut doc = Document::default();
+        let s = sketch(&mut doc, top(), &[], &[[20.0, 0.0, 3.0]]);
+        let e = add(&mut doc, "extrude", json!({"profiles": [region(s, 20.0, 0.0)], "depth": "5", "op": "new"}));
+        add(&mut doc, "circularPattern", json!({"bodies": [{"kind": "body", "body": [e, 0]}], "axis": {"kind": "axis", "axis": 2}, "count": "4", "angle": angle}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        assert_eq!(r.bodies.len(), 4, "{angle}");
+        for (i, a) in r.bodies.iter().enumerate() {
+            for b in &r.bodies[..i] {
+                assert!((DVec3::from(a.centroid) - DVec3::from(b.centroid)).length() > 1.0, "two copies in one place at {angle}");
+            }
+        }
+    }
+}
