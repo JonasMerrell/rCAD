@@ -1132,6 +1132,7 @@ impl Session {
                         return Err("an assembly exports as STEP only".into());
                     }
                     let name = self.ws.assemblies.get(ai).map(|x| x.name.clone()).ok_or_else(|| format!("there is no assembly {ai}"))?;
+                    let failed = self.ready_assembly(ai)?;
                     let items = crate::assembly::export_items(&self.ws.assemblies, ai);
                     if items.is_empty() {
                         return Err("the assembly has no parts in sight".into());
@@ -1143,6 +1144,9 @@ impl Session {
                     let mut v = json!({"exported": path, "single_body": single});
                     if let Some(n) = note {
                         v["note"] = json!(n);
+                    }
+                    if !failed.is_empty() {
+                        v["failed_mates"] = json!(failed);
                     }
                     return Ok((v, None));
                 }

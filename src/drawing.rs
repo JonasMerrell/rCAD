@@ -109,6 +109,20 @@ impl Drawing {
     pub fn sheet_count(&self) -> usize {
         self.sheets.max(1)
     }
+
+    /// After views were removed: drop the detail views taken from them and the dimensions on them.
+    pub fn prune_views(&mut self) {
+        // (a detail can be taken from a detail)
+        loop {
+            let have: Vec<u64> = self.views.iter().map(|v| v.id).collect();
+            self.views.retain(|v| v.detail.is_none_or(|(src, _, _)| have.contains(&src)));
+            if self.views.len() == have.len() {
+                break;
+            }
+        }
+        let views = &self.views;
+        self.dims.retain(|x| views.iter().any(|v| v.id == x.view));
+    }
 }
 
 /// GD&T annotation: a feature control frame, or a datum feature symbol when `kind` is "datum".

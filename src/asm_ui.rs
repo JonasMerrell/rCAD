@@ -81,6 +81,9 @@ pub struct AsmUi {
     pub clash_stale: bool,
     /// Fingerprint of the parts' geometry the mate connectors were last placed on.
     pub geom_sig: u64,
+    /// The other assemblies' mates on parts inside sub-assemblies, as they were when this tab (its
+    /// assembly's index) came up: put back on their parts when it is left or saved.
+    pub carried: Option<(usize, Vec<assembly::Carried>)>,
     /// Exploded view distance factor (0 = assembled); with explode steps, 0..1 runs through them.
     pub explode: f32,
     /// Measure tool picks and their numbers.
@@ -517,7 +520,7 @@ pub fn solve_suspect(app: &mut App, hold: &[u64], suspects: &[u64]) {
     // mates whose geometry went away in a Part Studio edit stay failed
     let lost: Vec<u64> = app.asm.failed.iter().copied().filter(|m| app.asm.lost.contains(m)).collect();
     app.asm.failed = r.failed;
-    for m in lost {
+    for m in lost.into_iter().chain(assembly::over_limit(&app.ws.assemblies[i])) {
         if !app.asm.failed.contains(&m) {
             app.asm.failed.push(m);
         }
@@ -546,7 +549,7 @@ fn solve_drag(app: &mut App, inst: u64, grab: DVec3) {
 pub fn refresh_failed(app: &mut App) {
     let Some(a) = asm(app) else { return };
     let mut failed = assembly::failed_mates(a);
-    for m in app.asm.lost.iter().copied().filter(|m| a.mates.iter().any(|x| x.id == *m && !x.suppressed)) {
+    for m in app.asm.lost.iter().copied().filter(|m| a.mates.iter().any(|x| x.id == *m && !x.suppressed)).chain(assembly::over_limit(a)) {
         if !failed.contains(&m) {
             failed.push(m);
         }
@@ -554,10 +557,22 @@ pub fn refresh_failed(app: &mut App) {
     app.asm.failed = failed;
 }
 
+/// Keep the other assemblies' mates on the parts they are on while this one is edited: its parts are
+/// numbered and placed anew when one in it is added, deleted or moved.
+pub fn put_back(app: &mut App) {
+    if let Some((_, c)) = &app.asm.carried {
+        assembly::put_back(&mut app.ws.assemblies, c, &Some);
+    }
+}
+
 /// After the parts change (a Part Studio rebuilt), move the mate connectors onto the new
 /// geometry and solve again.
 fn follow_parts(app: &mut App) {
     let Some(i) = asm_index(app) else { return };
+    if app.asm.carried.as_ref().is_none_or(|c| c.0 != i) {
+        let others = assembly::carry(&app.ws.assemblies).into_iter().filter(|c| c.assembly() != i).collect();
+        app.asm.carried = Some((i, others));
+    }
     // a cheap fingerprint of the geometry the instances use
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -568,6 +583,8 @@ fn follow_parts(app: &mut App) {
         } else {
             (l.studio, l.body).hash(&mut h);
         }
+        // (and where a sub-assembly has them)
+        l.pose.t.into_iter().chain(l.pose.r).for_each(|v| v.to_bits().hash(&mut h));
     }
     let sig = h.finish();
     if sig == app.asm.geom_sig {
@@ -581,6 +598,7 @@ fn follow_parts(app: &mut App) {
     app.asm.geom_sig = sig;
     let meshes: std::collections::HashMap<(usize, crate::doc::BodyId), crate::kernel::BodyMesh> =
         leaves.iter().filter_map(|l| app.studio_bodies(l.studio).iter().find(|b| b.id == l.body).map(|m| ((l.studio, l.body), m.clone()))).collect();
+    assembly::settle_subs(&mut app.ws.assemblies, i, &|s, b| meshes.get(&(s, b)));
     let before = serde_json::to_string(&app.ws.assemblies[i].mates).unwrap_or_default();
     let lost = assembly::refresh_connectors(&mut app.ws.assemblies, i, &|s, b| meshes.get(&(s, b)));
     let moved = serde_json::to_string(&app.ws.assemblies[i].mates).unwrap_or_default() != before;
@@ -596,6 +614,11 @@ fn follow_parts(app: &mut App) {
             app.asm.clash_stale = true;
         }
     } else {
+        let centers: Vec<(u64, DVec3)> = app.ws.assemblies[i].instances.iter().map(|x| (x.id, centroid_local(app, x))).collect();
+        if assembly::solve_if_failing(&mut app.ws.assemblies[i], &|x: &Instance| centers.iter().find(|c| c.0 == x.id).map(|c| c.1).unwrap_or(DVec3::ZERO)) {
+            app.asm.clash_stale = true;
+            app.asm.scene_dirty = true;
+        }
         refresh_failed(app);
     }
 }
@@ -758,6 +781,8 @@ pub fn leave(app: &mut App) {
     if app.asm.dialog.is_some() {
         mate_ok(app);
     }
+    put_back(app);
+    app.asm.carried = None;
     app.asm.sel.clear();
     app.asm.sel_mate = None;
     app.asm.hover = None;
@@ -791,11 +816,13 @@ fn delete_selection(app: &mut App) {
     checkpoint(app);
     let sel = app.asm.sel.clone();
     let sel_mate = app.asm.sel_mate.take();
+    let carried = assembly::carry(&app.ws.assemblies);
     if let Some(a) = asm_mut(app) {
         a.instances.retain(|x| !sel.contains(&x.id));
-        a.mates.retain(|m| Some(m.id) != sel_mate && !m.a.map(|c| sel.contains(&c.inst)).unwrap_or(false) && !m.b.map(|c| sel.contains(&c.inst)).unwrap_or(false));
-        a.prune_groups();
+        a.mates.retain(|m| Some(m.id) != sel_mate);
+        a.prune();
     }
+    assembly::put_back(&mut app.ws.assemblies, &carried, &Some);
     app.asm.sel.clear();
     prune_isolation(app);
     // the parts a deleted mate pulled askew settle again
@@ -1552,11 +1579,14 @@ pub fn insert(app: &mut App, studio: usize, body: crate::doc::BodyId, sub: Optio
     let probe = Instance { id: 0, name: String::new(), studio, body, pose: Pose::default(), fixed: false, hidden: false, sub };
     let min_x = world_bbox(app, &probe).map(|b| b.0.x).unwrap_or(0.0);
     let t = if max_x.is_finite() { [max_x + 10.0 - min_x, 0.0, 0.0] } else { [0.0; 3] };
+    let carried = assembly::carry(&app.ws.assemblies);
     let Some(a) = asm_mut(app) else { return };
     let id = a.new_id();
     let n = a.instances.iter().filter(|x| x.sub == sub && (sub.is_some() || (x.studio == studio && x.body == body))).count() + 1;
     let fixed = a.instances.is_empty();
     a.instances.push(Instance { id, name: format!("{name} <{n}>"), studio, body, pose: Pose { t, ..Default::default() }, fixed, hidden: false, sub });
+    // (the parts of a sub-assembly are numbered for the mates on it: they keep to theirs)
+    assembly::put_back(&mut app.ws.assemblies, &carried, &Some);
     app.asm.scene_dirty = true;
     if fixed {
         fit(app);
@@ -2035,6 +2065,7 @@ fn mates(app: &mut App, ui: &mut Ui) {
             checkpoint(app);
             if let Some(a) = asm_mut(app) {
                 a.mates.retain(|m| m.id != id);
+                a.prune_relations();
             }
             solve(app, &[]);
             app.asm.scene_dirty = true;

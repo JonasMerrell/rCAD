@@ -827,11 +827,13 @@ impl App {
         if let Some(s) = self.ws.studios.get_mut(self.cur_studio) {
             s.doc = self.doc.clone();
         }
+        crate::asm_ui::put_back(self);
         self.ws.active = self.tab;
     }
 
     pub fn load_workspace(&mut self, ws: crate::workspace::Workspace) {
         self.ws = ws;
+        self.asm.carried = None;
         // (documents from before the PCB ids: each tab gets one, linking it to its 3D studio)
         #[cfg(feature = "pcb")]
         crate::pcb::ensure_uids(&mut self.ws.pcbs);
@@ -904,6 +906,8 @@ impl App {
         #[cfg(feature = "pcb")]
         let pcb_before = crate::pcb_ui::history_pcb(self);
         self.ws = ws;
+        // (remembered from the workspace just replaced)
+        self.asm.carried = None;
         if cur >= self.ws.studios.len() {
             self.cur_studio = 0;
             self.undo.clear();
