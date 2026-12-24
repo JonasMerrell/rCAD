@@ -636,6 +636,27 @@ impl Sketch {
         self.constraints.retain(|k| !matches!(*k, Constraint::Pattern { a, b, .. } if a == id || b == id));
     }
 
+    /// Drop what holds the length of line `id` (its length, midpoint and equal-length constraints): it
+    /// was cut or made longer, and they would pull it, or the lines it was equal to, back. Those
+    /// lines stay equal to each other.
+    pub fn free_length(&mut self, id: Id) {
+        if !matches!(self.curve(id).map(|c| &c.geom), Some(Geom::Line { .. })) {
+            return;
+        }
+        let mut peers: Vec<Id> = vec![];
+        self.constraints.retain(|k| match *k {
+            Constraint::Length { l, .. } | Constraint::Midpoint { l, .. } => l != id,
+            Constraint::Equal { a, b } if a == id || b == id => {
+                peers.push(if a == id { b } else { a });
+                false
+            }
+            _ => true,
+        });
+        for w in peers.windows(2) {
+            self.constraints.push(Constraint::Equal { a: w[0], b: w[1] });
+        }
+    }
+
     /// Delete the given points/curves/constraints (by id / index) and anything depending on them.
     pub fn delete(&mut self, ids: &HashSet<Id>, constraint_idx: &HashSet<usize>) {
         let mut dead: HashSet<Id> = ids.clone();
