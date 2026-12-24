@@ -49,6 +49,10 @@ pub fn common(a: &Shape, b: &Shape) -> R<Shape> {
 }
 
 pub fn prism(profile: &Shape, v: DVec3) -> R<Shape> {
+    // a block with no height is no solid, and booleans with it may never finish
+    if !(v.length() > 1e-7) {
+        return Err("the extrusion has no length".into());
+    }
     take(ex::ex_prism(&profile.inner, v.x, v.y, v.z), "extrude")
 }
 
@@ -264,6 +268,12 @@ pub fn mesh_solid(pts: &[f64], tris: &[u32], merge: bool) -> R<Shape> {
 pub fn sew(shapes: &[&Shape], solid: bool) -> R<Shape> {
     let l = list(shapes.iter().map(|s| &*s.inner));
     take(ex::ex_sew(&l, 1e-4, solid), "knit")
+}
+
+/// The faces of `s` knitted together, with a solid for every closed volume they make (and what stays open
+/// as surfaces).
+pub fn solids_from_faces(s: &Shape) -> R<Shape> {
+    take(ex::ex_solids_from_faces(&s.inner, 1e-4), "knit")
 }
 
 pub fn fill(edges: &[Edge]) -> R<Shape> {

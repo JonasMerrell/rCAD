@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 
+#include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Common.hxx>
@@ -1340,6 +1341,79 @@ inline std::unique_ptr<TopoDS_Shape> ex_sew(const TopTools_ListOfShape &shapes, 
   EX_CATCH("knit")
 }
 
+/// The faces of a shape sewn together: each closed shell becomes a solid (one inside another a hole in it),
+/// the rest stay as they are.
+inline std::unique_ptr<TopoDS_Shape> ex_solids_from_faces(const TopoDS_Shape &s, double tol) {
+  EX_TRY
+  BRepBuilderAPI_Sewing sew(tol);
+  sew.Add(s);
+  sew.Perform();
+  TopoDS_Shape r = sew.SewedShape();
+  if (r.IsNull())
+    return ex_null("the surfaces could not be knitted");
+  struct Vol {
+    TopoDS_Solid so;
+    double v;
+    gp_Pnt at;
+    int depth;
+    std::vector<TopoDS_Shell> holes;
+  };
+  std::vector<Vol> vols;
+  BRep_Builder bb;
+  TopoDS_Compound out;
+  bb.MakeCompound(out);
+  for (TopExp_Explorer ex(r, TopAbs_SHELL); ex.More(); ex.Next()) {
+    TopoDS_Shell sh = TopoDS::Shell(ex.Current());
+    if (!BRep_Tool::IsClosed(sh)) {
+      bb.Add(out, sh);
+      continue;
+    }
+    TopoDS_Solid so = BRepBuilderAPI_MakeSolid(sh).Solid();
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(so, props);
+    double v = props.Mass();
+    if (v < 0) {
+      TopoDS_Shell back = TopoDS::Shell(sh.Reversed());
+      so = BRepBuilderAPI_MakeSolid(back).Solid();
+      v = -v;
+    }
+    TopExp_Explorer vx(so, TopAbs_VERTEX);
+    if (vx.More())
+      vols.push_back({so, v, BRep_Tool::Pnt(TopoDS::Vertex(vx.Current())), 0, {}});
+  }
+  for (TopExp_Explorer ex(r, TopAbs_FACE, TopAbs_SHELL); ex.More(); ex.Next())
+    bb.Add(out, ex.Current());
+  std::sort(vols.begin(), vols.end(), [](const Vol &a, const Vol &b) { return a.v > b.v; });
+  for (size_t i = 0; i < vols.size(); i++) {
+    int in = -1;
+    for (size_t j = 0; j < i; j++) {
+      BRepClass3d_SolidClassifier cl(vols[j].so, vols[i].at, tol);
+      if (cl.State() == TopAbs_IN) {
+        vols[i].depth++;
+        in = int(j); // the smallest around it
+      }
+    }
+    if (in >= 0 && vols[i].depth % 2 == 1) {
+      TopExp_Explorer sx(vols[i].so, TopAbs_SHELL);
+      vols[in].holes.push_back(TopoDS::Shell(sx.Current().Reversed()));
+    }
+  }
+  for (Vol &v : vols) {
+    if (v.depth % 2 == 1)
+      continue;
+    if (!v.holes.empty()) {
+      TopExp_Explorer sx(v.so, TopAbs_SHELL);
+      BRepBuilderAPI_MakeSolid ms(TopoDS::Shell(sx.Current()));
+      for (const TopoDS_Shell &h : v.holes)
+        ms.Add(h);
+      v.so = ms.Solid();
+    }
+    bb.Add(out, v.so);
+  }
+  return ex_wrap(out);
+  EX_CATCH("knit")
+}
+
 /// A surface patch filling a closed boundary of edges.
 inline std::unique_ptr<TopoDS_Shape> ex_fill(const TopTools_ListOfShape &edges) {
   EX_TRY
@@ -1408,7 +1482,6 @@ inline std::unique_ptr<TopoDS_Shape> ex_offset_faces(const TopoDS_Shape &s, cons
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
-#include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepOffsetAPI_MakeOffset.hxx>
 #include <GCPnts_QuasiUniformDeflection.hxx>
