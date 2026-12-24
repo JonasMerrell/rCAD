@@ -111,6 +111,21 @@ impl Drop for Mcp {
 
 const COMMAND: &str = "[[command]]\nname = \"Go\"\nscript = \"go.rhai\"\n";
 
+/// A plate with a hole in its middle: the centre of its top isn't on it.
+#[test]
+fn every_listed_face_ref_can_be_used() {
+    let mut m = Mcp::start("refs");
+    m.ok("create_sketch", json!({"plane": "top"}));
+    m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "center_rect", "center": [0, 0], "corner": [30, 20]}, {"type": "circle", "center": [0, 0], "radius": 8}]}));
+    m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 12}}));
+    let g = m.ok("list_geometry", json!({"type": "faces", "planar": true}));
+    let faces = g["bodies"][0]["faces"].as_array().unwrap().clone();
+    assert_eq!(faces.len(), 6);
+    for f in faces {
+        m.ok("create_sketch", json!({"plane": f["ref"]}));
+    }
+}
+
 #[test]
 fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
     let mut m = Mcp::start("grants");

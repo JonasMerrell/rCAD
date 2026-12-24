@@ -1446,7 +1446,7 @@ impl Session {
                 .filter(|(_, f)| want != "edges" && in_box(f.center.into()) && planar_only.map(|p| p == f.planar).unwrap_or(true))
                 .filter(|(_, f)| fnormal.map(|n| DVec3::from(f.normal).dot(n) > 0.9998).unwrap_or(true))
                 .map(|(i, f)| {
-                    json!({"index": i, "ref": {"kind": "face", "point": f.center.map(round), "normal": f.normal.map(round)}, "planar": f.planar, "area_mm2": round(f.area)})
+                    json!({"index": i, "ref": {"kind": "face", "point": on_face(b, i).map(round), "normal": f.normal.map(round)}, "planar": f.planar, "area_mm2": round(f.area)})
                 })
                 .collect();
             let edges: Vec<Value> = b
@@ -2034,6 +2034,31 @@ fn expand_refs(v: &Value, s: &Session) -> R<Value> {
         }
     }
     Ok(Value::Array(out))
+}
+
+/// A point on face `i` of a part, for its ref: its centre, or where that isn't on the face (a plate
+/// with a hole in the middle) the middle of its largest triangle.
+fn on_face(b: &crate::kernel::BodyMesh, i: usize) -> [f64; 3] {
+    let f = &b.faces[i];
+    if !f.planar {
+        return f.center;
+    }
+    let at = |k: u32| DVec3::from_array([0, 1, 2].map(|j| b.positions[k as usize * 3 + j] as f64));
+    let (c, n) = (DVec3::from(f.center), DVec3::from(f.normal));
+    let mut best = (0.0, c);
+    for (t, _) in b.indices.chunks_exact(3).zip(&b.tri_face).filter(|(_, face)| **face as usize == i) {
+        let (p, q, r) = (at(t[0]), at(t[1]), at(t[2]));
+        let side = |a: DVec3, b: DVec3| (b - a).cross(c - a).dot(n);
+        if side(p, q) >= 0.0 && side(q, r) >= 0.0 && side(r, p) >= 0.0 {
+            return f.center;
+        }
+        let area = (q - p).cross(r - p).length();
+        if area > best.0 {
+            let m = (p + q + r) / 3.0;
+            best = (area, m - n * (m - c).dot(n));
+        }
+    }
+    best.1.into()
 }
 
 fn build_op(kind: &str, params: &Value, s: &Session) -> R<Op> {
