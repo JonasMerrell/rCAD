@@ -192,7 +192,8 @@ pub fn assembly_scene(ctx: &dyn DocCtx, ai: usize) -> Result<(Scene, Vec<Mesh>, 
         let (o, z, _) = assembly::target_frame(m, fa);
         let value = match kind {
             JointKind::Slider => assembly::mate_slide(m, fa, fb),
-            JointKind::Revolute => assembly::mate_angle(m, fa, fb).to_degrees(),
+            // counted past half a turn, as its limits are
+            JointKind::Revolute => asm.mate_turn(m, fa, fb).to_degrees(),
         };
         // the child moving along +z raises the value when it is the mate's second part
         let axis = ip.m() * (if child_is_b { z } else { -z });
@@ -255,19 +256,21 @@ pub fn assembly_scene(ctx: &dyn DocCtx, ai: usize) -> Result<(Scene, Vec<Mesh>, 
         }
     }
     motions_scene(asm, &mut scene, &joint_of_mate, &mut notes);
-    // explode steps, in each node's parent frame
+    // explode steps move the instances they name and no others: a node is carried along by its parent,
+    // so it gets what is left of its own way, in the parent's frame
+    let mut way = vec![DVec3::ZERO; insts.len()];
     for st in &asm.explode_steps {
-        for id in &st.insts {
-            let Some(&i) = node_of.get(id) else { continue };
-            let d = DVec3::from(st.dir).normalize_or_zero() * st.distance;
-            let d = match scene.nodes[i].parent {
-                Some(p) => inverse(&insts[p].pose).dir(d),
-                None => d,
-            };
-            let e = scene.nodes[i].explode.get_or_insert([0.0; 3]);
-            for k in 0..3 {
-                e[k] += d[k];
-            }
+        for i in st.insts.iter().filter_map(|id| node_of.get(id)) {
+            way[*i] += DVec3::from(st.dir).normalize_or_zero() * st.distance;
+        }
+    }
+    for i in 0..insts.len() {
+        let d = match scene.nodes[i].parent {
+            Some(p) => inverse(&insts[p].pose).dir(way[i] - way[p]),
+            None => way[i],
+        };
+        if d.length() > 1e-9 {
+            scene.nodes[i].explode = Some(d.into());
         }
     }
     let mut parts = Parts { ctx, meshes: vec![], index: HashMap::new() };
