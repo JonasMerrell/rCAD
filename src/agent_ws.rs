@@ -212,8 +212,11 @@ impl Session {
         let a = &self.ws.assemblies[ai];
         let x = a.instance(id).ok_or_else(|| format!("no instance {id}"))?;
         if let (Some(o), Some(z)) = (v.get("origin").and_then(arr3), v.get("z").and_then(arr3)) {
-            let z = z.normalize();
-            let xx = v.get("x").and_then(arr3).map(|x| x.normalize()).unwrap_or_else(|| DVec3::from(crate::kernel::frame_from(o, z).x));
+            let z = z.try_normalize().filter(|_| o.is_finite()).ok_or("z can't be [0, 0, 0]: it is the direction of the connector's axis")?;
+            let xx = match v.get("x").and_then(arr3) {
+                Some(x) => (x - z * x.dot(z)).try_normalize().filter(|n| n.dot(x).abs() > 1e-9 * x.length()).ok_or("x must be a direction across z, not along it")?,
+                None => DVec3::from(crate::kernel::frame_from(o, z).x),
+            };
             return Ok(Connector { inst: id, origin: o.into(), z: z.into(), x: xx.into(), on: None });
         }
         let (pt, is_edge) = match (v.get("face").and_then(arr3), v.get("edge").and_then(arr3)) {
@@ -565,6 +568,7 @@ impl Session {
         }
         d.next_id += 1;
         let id = d.next_id;
+        let scale_ok = |s: f64| if s > 0.0 && s.is_finite() { Ok(()) } else { Err(format!("scale {s}: a view's scale must be more than 0 (0.5 is 1:2)")) };
         let view_of = |d: &Drawing| -> R<DrawView> {
             let v = it.get("view").and_then(|v| v.as_u64()).ok_or("give view (a view id)")?;
             d.views.iter().find(|x| x.id == v).cloned().ok_or_else(|| format!("no view {v}"))
@@ -591,6 +595,7 @@ impl Session {
                 let (dv, _) = drawing_ui::dir_vectors(&dir);
                 let cut = it.get("through").and_then(arr3).map(|p| p.dot(DVec3::from(dv))).or_else(|| it.get("cut").and_then(|c| c.as_f64()));
                 let scale = it.get("scale").and_then(|s| s.as_f64()).or_else(|| d.views.first().map(|v| v.scale)).unwrap_or(1.0);
+                scale_ok(scale)?;
                 let size = drawing_ui::sheet_size(&d.sheet);
                 let pos = it.get("position").and_then(arr2).unwrap_or([size[0] / 2.0, size[1] / 2.0]);
                 let hidden_lines = it.get("hidden_lines").and_then(|h| h.as_bool()).unwrap_or(false);
@@ -614,6 +619,7 @@ impl Session {
                 }
                 let cut = (vx * at[0] + vy * at[1]).dot(ds);
                 let scale = it.get("scale").and_then(|s| s.as_f64()).unwrap_or(src.scale);
+                scale_ok(scale)?;
                 let size = drawing_ui::sheet_size(&d.sheet);
                 let pos = it.get("position").and_then(arr2).unwrap_or([size[0] / 2.0, size[1] / 2.0]);
                 let letter = it.get("letter").and_then(|l| l.as_str()).map(String::from).unwrap_or_else(|| drawing_ui::next_letter(d));
@@ -626,6 +632,7 @@ impl Session {
                 let c = it.get("center").and_then(arr2).ok_or("give center (view model coordinates)")?;
                 let r = it.get("radius").and_then(|r| r.as_f64()).ok_or("give radius")?;
                 let scale = it.get("scale").and_then(|s| s.as_f64()).unwrap_or(src.scale * 2.0);
+                scale_ok(scale)?;
                 let pos = it.get("position").and_then(arr2).ok_or("give position")?;
                 let letter = it.get("letter").and_then(|l| l.as_str()).map(String::from).unwrap_or_else(|| drawing_ui::next_letter(d));
                 let hidden_lines = it.get("hidden_lines").and_then(|h| h.as_bool()).unwrap_or(src.hidden_lines);
@@ -966,7 +973,11 @@ impl Session {
                     return Err("a mate joins two different instances".into());
                 }
                 let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let limits = a.get("limits").and_then(arr2);
+                let limits = match a.get("limits") {
+                    None | Some(Value::Null) => None,
+                    Some(l) => Some(arr2(l).ok_or("limits: [lowest, highest], two numbers")?),
+                };
+                let carried = assembly::carry(&self.ws.assemblies);
                 let asm = &mut self.ws.assemblies[ai];
                 let id = asm.new_id();
                 let n = asm.mates.iter().filter(|m| m.kind == kind).count() + 1;
@@ -1025,6 +1036,29 @@ impl Session {
                         }
                     } else if mc.is_some() {
                         return Err("mate_c is for belt relations".into());
+                    }
+                    // a relation between other mates would do nothing
+                    let turns = |id: u64| kind_of(id).map(|k| matches!(k, MateKind::Revolute | MateKind::Cylindrical));
+                    match kind {
+                        RelationKind::Gear | RelationKind::Rack => {
+                            let b = mb.ok_or(if kind == RelationKind::Gear { "gear: give mate_b, the mate of the other gear" } else { "rack: give mate_b, the slider the rack moves on" })?;
+                            if b == ma {
+                                return Err("mate_a and mate_b must be two different mates".into());
+                            }
+                            if !turns(ma)? {
+                                return Err(format!("mate_a: mate {ma} must be a revolute or cylindrical mate"));
+                            }
+                            if kind == RelationKind::Gear && !turns(b)? {
+                                return Err(format!("gear: mate {b} must be a revolute or cylindrical mate"));
+                            }
+                            if kind == RelationKind::Rack && !matches!(kind_of(b)?, MateKind::Slider | MateKind::Cylindrical) {
+                                return Err(format!("rack: mate {b} must be a slider or cylindrical mate"));
+                            }
+                        }
+                        RelationKind::Screw if kind_of(ma)? != MateKind::Cylindrical => {
+                            return Err(format!("screw: mate {ma} must be a cylindrical mate (it turns and slides)"));
+                        }
+                        _ => {}
                     }
                 }
                 let ratio = a.get("ratio").and_then(|v| v.as_f64()).unwrap_or(1.0);
