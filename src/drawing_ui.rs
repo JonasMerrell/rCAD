@@ -106,7 +106,8 @@ pub fn dir_vectors(dir: &str) -> ([f64; 3], [f64; 3]) {
     }
 }
 
-/// Whether a view is not square to the model (isometric): lengths in it are foreshortened.
+/// Whether a view is not square to the model (isometric): lengths in it are foreshortened, so dimensions
+/// there show what the model measures (`true_size`).
 pub fn tilted(dir: &str) -> bool {
     dir_vectors(dir).0.iter().all(|c| c.abs() < 0.999)
 }
@@ -824,11 +825,158 @@ pub fn anchor_dim(p: &ProjView, dm: &mut DrawDim) {
 /// Attach a dimension being placed to the edges picked for it (all or nothing), by name.
 pub fn attach(p: &ProjView, items: &[Vec<u64>], v: &DrawView, dm: &mut DrawDim) {
     let front = tilted(&v.dir);
-    let anchors: Vec<Option<Anchor>> = dm.points().iter().map(|q| pick_at(p, items, front, *q)).collect();
+    let mut anchors: Vec<Option<Anchor>> = dm.points().iter().map(|q| pick_at(p, items, front, *q)).collect();
+    // for the true size: both points of a line on that line's edge, a circle's centre and rim on that circle's
+    let on = |e: &ProjEdge, q: [f64; 2]| {
+        let tol = anchor_tol(p);
+        let near = |x: [f64; 2]| DVec2::from(x).distance(q.into()) < tol;
+        let (at, t) = match e.circle {
+            _ if near(e.pts[0]) => (0, 0.0),
+            _ if near(e.pts[e.pts.len() - 1]) => (1, 0.0),
+            Some([x, y, _]) => (4, (q[1] - y).atan2(q[0] - x)),
+            None => (3, polyline_nearest(&e.pts, q.into()).1),
+        };
+        let mut a = Anchor { part: e.part, edge: e.index, kind: e.kind, at, t, name: None };
+        a.name = name_of(p, items, &a);
+        Some(a)
+    };
+    match dm.kind {
+        3 | 4 if front => {
+            if let Some(e) = circle_at(p, dm.a, dm.b) {
+                let mut c = Anchor { part: e.part, edge: e.index, kind: e.kind, at: 2, t: 0.0, name: None };
+                c.name = name_of(p, items, &c);
+                anchors = vec![Some(c), on(e, dm.b)];
+            }
+        }
+        5 if front && dm.extra.len() == 2 => {
+            for (k, (a, b)) in [(dm.a, dm.b), (dm.extra[0], dm.extra[1])].into_iter().enumerate() {
+                if let Some(e) = line_at(p, a, b) {
+                    (anchors[2 * k], anchors[2 * k + 1]) = (on(e, a), on(e, b));
+                }
+            }
+        }
+        _ => {}
+    }
     if anchors.iter().all(|a| a.is_some()) {
         dm.anchors = anchors;
         dm.dangling = false;
     }
+}
+
+/// The straight edge two view points are on, the nearest to the viewer.
+fn line_at(p: &ProjView, a: [f64; 2], b: [f64; 2]) -> Option<&ProjEdge> {
+    let tol = anchor_tol(p);
+    let depth = |e: &ProjEdge| e.depth.iter().sum::<f64>() / e.depth.len().max(1) as f64;
+    p.edges.iter().filter(|e| e.kind == 0 && [a, b].iter().all(|q| polyline_nearest(&e.pts, (*q).into()).0 < tol)).max_by(|x, y| depth(x).total_cmp(&depth(y)))
+}
+
+/// The circle or arc with view point `c` as its centre and `on` on it, the nearest to the viewer.
+fn circle_at(p: &ProjView, c: [f64; 2], on: [f64; 2]) -> Option<&ProjEdge> {
+    let tol = anchor_tol(p);
+    let depth = |e: &ProjEdge| e.round.map(|r| r[2]).or(e.depth.first().copied()).unwrap_or(0.0);
+    let hit = |e: &&ProjEdge| {
+        let Some([x, y, r]) = e.circle.or(e.round.map(|r| [r[0], r[1], r[3]])) else { return false };
+        // (an arc can be picked by a point of its circle beyond its ends; the edge's points cut across a circle)
+        let round = e.circle.is_some() && (DVec2::new(x, y).distance(on.into()) - r).abs() < tol;
+        DVec2::new(x, y).distance(c.into()) < tol && (round || polyline_nearest(&e.pts, on.into()).0 < tol + 0.002 * r)
+    };
+    p.edges.iter().filter(hit).max_by(|x, y| depth(x).total_cmp(&depth(y)))
+}
+
+/// The model point seen at view point `q`: the nearest to the viewer of the edges there, as the view's
+/// coordinates and how far towards the viewer.
+fn seen_at(p: &ProjView, q: [f64; 2]) -> Option<[f64; 3]> {
+    let tol = anchor_tol(p);
+    let near = |x: [f64; 2]| DVec2::from(x).distance(q.into()) < tol;
+    let mut best: Option<[f64; 3]> = None;
+    for e in p.edges.iter().filter(|e| e.depth.len() == e.pts.len()) {
+        for k in [0, e.pts.len() - 1] {
+            if near(e.pts[k]) && best.is_none_or(|b| e.depth[k] > b[2]) {
+                best = Some([e.pts[k][0], e.pts[k][1], e.depth[k]]);
+            }
+        }
+    }
+    // an edge passing in front of that corner
+    for e in p.edges.iter().filter(|e| polyline_nearest(&e.pts, q.into()).0 < tol) {
+        if let Some(z) = depth_at(e, q).filter(|z| best.is_none_or(|b| *z > b[2] + 10.0 * tol)) {
+            best = Some([q[0], q[1], z]);
+        }
+    }
+    best
+}
+
+/// The model point the `k`-th point of a dimension is at (see `seen_at`).
+fn model_point(p: &ProjView, dm: &DrawDim, k: usize) -> Option<[f64; 3]> {
+    let q = *dm.points().get(k)?;
+    let known = dm.anchors.get(k).and_then(|a| a.as_ref()).filter(|a| a.name.is_some() || a.at == 2);
+    known.and_then(|a| resolve3(p, a)).filter(|x| DVec2::new(x[0], x[1]).distance(q.into()) < anchor_tol(p)).or_else(|| seen_at(p, q))
+}
+
+/// What a dimension on a view not square to the model measures in the model: mm, or degrees for an angle.
+/// The error says why it has no such size.
+pub fn true_size(p: &ProjView, dm: &DrawDim) -> Result<f64, String> {
+    let tol = anchor_tol(p);
+    if dm.dangling {
+        return Err("its geometry is gone".into());
+    }
+    match dm.kind {
+        3 | 4 => {
+            let r = circle_at(p, dm.a, dm.b).and_then(|e| e.round).map(|r| r[3]);
+            let r = r.ok_or("on an isometric view a radius or diameter needs the centre of one of the model's circles and a point on its edge; dimension it on a view square to the circle")?;
+            Ok(if dm.kind == 4 { 2.0 * r } else { r })
+        }
+        5 => {
+            let line = |k: usize| -> Option<[DVec3; 2]> {
+                let q = dm.points();
+                let named = [k, k + 1].iter().all(|i| dm.anchors.get(*i).is_some_and(|a| a.as_ref().is_some_and(|a| a.name.is_some())));
+                match line_at(p, *q.get(k)?, *q.get(k + 1)?).filter(|_| !named) {
+                    Some(e) => Some([DVec3::new(q[k][0], q[k][1], depth_at(e, q[k])?), DVec3::new(q[k + 1][0], q[k + 1][1], depth_at(e, q[k + 1])?)]),
+                    None => Some([model_point(p, dm, k)?.into(), model_point(p, dm, k + 1)?.into()]),
+                }
+            };
+            let ([a0, a1], [b0, b1]) = line(0).zip(line(2)).ok_or("its lines are not on the model's edges, so the true angle isn't known")?;
+            let (u, w) = (a1 - a0, b1 - b0);
+            let n = u.cross(w);
+            if n.length() < 1e-9 * u.length() * w.length() || n.length() == 0.0 {
+                return Err("its two lines are parallel in the model".into());
+            }
+            if (b0 - a0).dot(n).abs() / n.length() > 10.0 * tol {
+                return Err("its two lines don't meet in the model: they only cross in this view".into());
+            }
+            // where they meet; as in the view, each side of the angle points to its line's far end
+            let x = a0 + u * ((b0 - a0).cross(w).dot(n) / n.length_squared());
+            let side = |p: DVec3, q: DVec3| if p.distance(x) > q.distance(x) { p - x } else { q - x };
+            Ok(side(a0, a1).angle_between(side(b0, b1)).to_degrees())
+        }
+        _ => {
+            let (a, b) = model_point(p, dm, 0).zip(model_point(p, dm, 1)).ok_or("its points are not on the model's edges, so the true length isn't known")?;
+            let off = match dm.kind {
+                1 => (b[1] - a[1]).abs(),
+                2 => (b[0] - a[0]).abs(),
+                _ => 0.0,
+            };
+            if off > 10.0 * tol {
+                let k = if dm.kind == 1 { "horizontal" } else { "vertical" };
+                return Err(format!("on an isometric view a {k} length is not one of the model's; an aligned dimension shows the true distance between the points"));
+            }
+            Ok(DVec3::from(a).distance(b.into()))
+        }
+    }
+}
+
+/// What a dimension says: mm, or degrees for an angle. An error when it has no true size (`true_size`).
+pub fn size_of(p: Option<&ProjView>, v: &DrawView, dm: &DrawDim) -> Result<f64, String> {
+    if tilted(&v.dir) {
+        return true_size(p.ok_or("the view has no projection yet")?, dm);
+    }
+    let (a, b) = (DVec2::from(dm.a), DVec2::from(dm.b));
+    Ok(match dm.kind {
+        1 => (b.x - a.x).abs(),
+        2 => (b.y - a.y).abs(),
+        4 => a.distance(b) * 2.0,
+        5 => angle_of(dm).unwrap_or(0.0),
+        _ => a.distance(b),
+    })
 }
 
 /// After views are projected again: move anchored dimensions onto the model's new geometry
@@ -1436,6 +1584,12 @@ pub fn warnings(app: &dyn DocCtx, d: &Drawing) -> Vec<String> {
     if !lost.is_empty() {
         out.push(format!("dimension{} {} lost {} geometry after a model change (shown in red); delete or redo {}", if lost.len() > 1 { "s" } else { "" }, lost.join(", "), if lost.len() > 1 { "their" } else { "its" }, if lost.len() > 1 { "them" } else { "it" }));
     }
+    for dm in d.dims.iter().filter(|x| !x.dangling) {
+        let Some(v) = d.views.iter().find(|v| v.id == dm.view && tilted(&v.dir)) else { continue };
+        if let Some(Err(e)) = view_proj(app, d, v).map(|p| true_size(p, dm)) {
+            out.push(format!("dimension {} shows no size: {e}", dm.id));
+        }
+    }
     let (tlo, thi) = title_rect(d);
     for v in &d.views {
         if let Some((lo, hi)) = view_extent(app, d, v) {
@@ -1498,19 +1652,33 @@ pub fn sheet_prims(app: &dyn DocCtx, d: &Drawing, sheet: usize) -> Vec<Prim> {
         let p = view_proj(app, d, v);
         let (a, b) = (to_sheet(v, p, dm.a), to_sheet(v, p, dm.b));
         let units = units_of(app, v.studio);
-        let color = if dm.dangling { LOST } else { DIM_INK };
+        // a view at an angle to the model: the model's size, never the foreshortened one
+        let real = tilted(&v.dir).then(|| size_of(p, v, dm));
+        let color = if dm.dangling || p.is_some() && matches!(real, Some(Err(_))) { LOST } else { DIM_INK };
+        // (a lost one gets its question mark from `whole_label`)
+        let unknown = || (if dm.dangling { String::new() } else { "?".to_string() }, None);
         let mut info = DimInfo { kind: dm.kind, pts: vec![a, b], ..Default::default() };
         let mark = start_dim(&mut out);
         match dm.kind {
             3 | 4 => {
                 let dia = dm.kind == 4;
                 let r = DVec2::from(dm.a).distance(dm.b.into());
-                let (text, stack) = whole_label(dm, if dia { "Ø" } else { "R" }, dim_label(d, units, r * if dia { 2.0 } else { 1.0 }, dm.tol));
+                let label = match &real {
+                    None => dim_label(d, units, r * if dia { 2.0 } else { 1.0 }, dm.tol),
+                    Some(Ok(x)) => dim_label(d, units, *x, dm.tol),
+                    Some(Err(_)) => unknown(),
+                };
+                let (text, stack) = whole_label(dm, if dia { "Ø" } else { "R" }, label);
                 let arc = (!dia).then(|| arc_of(p, dm.a, r)).flatten();
                 radial_prims(&mut out, a, b, dia, dm.offset, &text, &stack, color, arc, &mut info);
             }
             5 if dm.extra.len() == 2 => {
                 angle_prims(&mut out, [a, b], [to_sheet(v, p, dm.extra[0]), to_sheet(v, p, dm.extra[1])], dm.offset, color, &mut info, |angle| {
+                    let angle = match &real {
+                        None => angle,
+                        Some(Ok(x)) => *x,
+                        Some(Err(_)) => return whole_label(dm, "", unknown()),
+                    };
                     // (its tolerance is in degrees)
                     let deg = |s: String| if s.is_empty() { s } else { s + "°" };
                     let text = crate::expr::trim(angle, d.decimals.unwrap_or(1).max(1) as usize) + "°";
@@ -1521,7 +1689,12 @@ pub fn sheet_prims(app: &dyn DocCtx, d: &Drawing, sheet: usize) -> Vec<Prim> {
             }
             _ => {
                 dim_prims(&mut out, a, b, dm.kind, dm.offset, color, &mut info, |len| {
-                    whole_label(dm, "", dim_label(d, units, len / v.scale, dm.tol))
+                    let label = match &real {
+                        None => dim_label(d, units, len / v.scale, dm.tol),
+                        Some(Ok(x)) => dim_label(d, units, *x, dm.tol),
+                        Some(Err(_)) => unknown(),
+                    };
+                    whole_label(dm, "", label)
                 });
             }
         }
@@ -2886,7 +3059,15 @@ fn dim_props(app: &mut App, ui: &mut Ui, di: usize, id: u64) {
         ui.label("Suffix");
         ui.add(egui::TextEdit::singleline(&mut dm.suffix).desired_width(100.0).hint_text("e.g.  THRU"));
     });
+    let view = app.ws.drawings[di].views.iter().find(|v| v.id == dm.view);
     match dm.kind {
+        0..=2 if view.is_some_and(|v| tilted(&v.dir)) => {
+            let d = &app.ws.drawings[di];
+            match view.and_then(|v| view_proj(app, d, v)).map(|p| true_size(p, &dm)) {
+                Some(Err(e)) if !dm.dangling => ui.label(RichText::new(format!("No size: {e}")).color(theme::error_soft()).size(12.0)),
+                _ => ui.label(RichText::new("True length in the model, not as foreshortened by the view").color(theme::muted()).size(12.0)),
+            };
+        }
         0..=2 => {
             egui::ComboBox::from_id_salt("dim-kind").selected_text(["Aligned", "Horizontal", "Vertical"][dm.kind as usize]).show_ui(ui, |ui| {
                 for (k, l) in ["Aligned", "Horizontal", "Vertical"].iter().enumerate() {
@@ -2970,10 +3151,15 @@ if k == 1 {
 
 // ---------------------------------------------------------------- canvas
 
-/// A new dimension's points attached to the view's model edges.
-fn place_dim(app: &mut App, d: &Drawing, mut dm: DrawDim) -> u64 {
+/// A new dimension's points attached to the view's model edges. None (and a word why) when it would have
+/// no true size.
+fn place_dim(app: &mut App, d: &Drawing, mut dm: DrawDim) -> Option<u64> {
     if let Some((v, p)) = d.views.iter().find(|v| v.id == dm.view).and_then(|v| Some((v, view_proj(app, d, v)?))) {
         attach(p, &view_items(app.ws(), d, v), v, &mut dm);
+        if let Err(e) = size_of(Some(p), v, &dm) {
+            app.flash(format!("No dimension there: {e}"), ToastKind::Error);
+            return None;
+        }
     }
     checkpoint(app);
     let mut id = 0;
@@ -2983,7 +3169,7 @@ fn place_dim(app: &mut App, d: &Drawing, mut dm: DrawDim) -> u64 {
         dm.id = id;
         dd.dims.push(dm);
     }
-    id
+    Some(id)
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -3286,7 +3472,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     0
                                 };
                                 let id = place_dim(app, &d, DrawDim { view: vid, a, b: q, kind, offset: 8.0, ..Default::default() });
-                                app.dwg.sel = Some(DSel::Dim(id));
+                                app.dwg.sel = id.map(DSel::Dim);
                                 app.dwg.dim_first = None;
                             }
                             _ => app.dwg.dim_first = Some((vid, q)),
@@ -3297,7 +3483,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 DTool::Radial => {
                     if let Some((vid, c, on, full)) = app.dwg.hover_circle {
                         let id = place_dim(app, &d, DrawDim { view: vid, a: c, b: on, kind: if full { 4 } else { 3 }, offset: 8.0, ..Default::default() });
-                        app.dwg.sel = Some(DSel::Dim(id));
+                        app.dwg.sel = id.map(DSel::Dim);
+                    } else if views.iter().any(|v| tilted(&v.dir) && view_rect(app, v).is_some_and(|r| r.contains(p))) {
+                        app.flash("Dimension a circle on a view square to it", ToastKind::Info);
                     }
                 }
                 DTool::Angle => {
@@ -3309,7 +3497,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     app.flash("Those lines are parallel", ToastKind::Info);
                                 } else {
                                     let id = place_dim(app, &d, DrawDim { view: vid, a: a0, b: b0, kind: 5, offset: 12.0, extra: vec![a, b], ..Default::default() });
-                                    app.dwg.sel = Some(DSel::Dim(id));
+                                    app.dwg.sel = id.map(DSel::Dim);
                                 }
                                 app.dwg.angle_first = None;
                             }

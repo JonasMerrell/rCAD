@@ -546,16 +546,18 @@ impl Session {
             "dimensions": d.dims.iter().map(|x| {
                 let mut j = json!({"id": x.id, "view": x.view, "kind": DIM_KINDS.get(x.kind as usize), "a": x.a.map(round), "b": x.b.map(round), "prefix": x.prefix});
                 let u = d.views.iter().find(|v| v.id == x.view).and_then(|v| self.studio_doc(v.studio)).map(|doc| doc.units).unwrap_or_default();
-                let value = match x.kind {
-                    1 => Some((x.b[0] - x.a[0]).abs()),
-                    2 => Some((x.b[1] - x.a[1]).abs()),
-                    0 => Some(glam::DVec2::from(x.a).distance(x.b.into())),
-                    3 => Some(glam::DVec2::from(x.a).distance(x.b.into())),
-                    4 => Some(glam::DVec2::from(x.a).distance(x.b.into()) * 2.0),
-                    _ => None,
-                };
-                if let Some(v) = value {
-                    j["text"] = json!(format!("{}{}{}{}", x.prefix, match x.kind { 3 => "R", 4 => "Ø", _ => "" }, drawing_ui::fmt_len(d, u, v), x.suffix));
+                let view = d.views.iter().find(|v| v.id == x.view);
+                let size = view.map(|v| drawing_ui::size_of(drawing_ui::view_proj(self, d, v), v, x));
+                let value = size.as_ref().and_then(|s| s.as_ref().ok()).copied();
+                let text = |s: String| json!(format!("{}{}{s}{}", x.prefix, match x.kind { 3 => "R", 4 => "Ø", _ => "" }, x.suffix));
+                match (&size, value) {
+                    (_, Some(v)) if x.kind == 5 => j["text"] = text(format!("{}°", crate::expr::trim(v, d.decimals.unwrap_or(1).max(1) as usize))),
+                    (_, Some(v)) => j["text"] = text(drawing_ui::fmt_len(d, u, v)),
+                    (Some(Err(e)), _) => {
+                        j["text"] = text("?".into());
+                        j["problem"] = json!(e);
+                    }
+                    _ => {}
                 }
                 if !x.suffix.is_empty() {
                     j["suffix"] = json!(x.suffix);
@@ -569,7 +571,7 @@ impl Session {
                 if let Some(t) = x.tol {
                     j["tolerance"] = json!(t);
                     j["deviations"] = json!(t.deviations().map(|v| v + 0.0));
-                    if let Some(v) = value.or_else(|| drawing_ui::angle_of(x)) {
+                    if let Some(v) = value {
                         j["tolerance_text"] = json!(drawing_ui::tol_text(d, u, x.kind, v, t));
                     }
                 }
@@ -579,7 +581,7 @@ impl Session {
             "gdt": d.gdts.iter().map(|g| json!({"id": g.id, "kind": g.kind, "tolerance": g.tol, "datums": g.datums, "position": g.pos, "sheet": g.sheet + 1})).collect::<Vec<_>>(),
             "title_block": d.title, "decimals": d.decimals,
             "warnings": warnings,
-            "note": "Coordinates: view points/circles are in the view's model mm (pass them to dimension a/b); positions are sheet mm from the bottom-left. Dimensions are attached to the model's edges and follow model changes; 'dangling' ones lost their geometry.",
+            "note": "Coordinates: view points/circles are in the view's model mm (pass them to dimension a/b); positions are sheet mm from the bottom-left. On isometric views linear dimensions, radii and angles say what the model measures, not what the view shows; text '?' has a problem that says why there is no such size. Dimensions are attached to the model's edges and follow model changes; 'dangling' ones lost their geometry.",
         }))
     }
 
@@ -722,6 +724,9 @@ impl Session {
                 match &p {
                     Some(p) => {
                         drawing_ui::attach(p, &items, &v, &mut dm);
+                        if drawing_ui::tilted(&v.dir) {
+                            drawing_ui::true_size(p, &dm)?;
+                        }
                         if dm.anchors.is_empty() {
                             warn = Some("these points are not on the view's edges, so the dimension will not follow model changes (use points, circle centres or line ends from drawing_info)");
                         }

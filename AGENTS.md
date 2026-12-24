@@ -258,7 +258,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `simulate_gcode` | run a 3D printer's G-code on its own assembly through its Klipper config and macros (homing, probe, Z tilt, bed mesh, Trad Rack toolchanges, arcs, offsets): every move swept exactly for parts colliding, the toolhead or gantry hitting the part being printed (non-planar), mates driven past their limits, Klipper's own errors; print time; PNGs of each problem. See docs/gcode-simulation.md |
 | `note` | pin a note to a face of a Part Studio (add with a point and text), or edit / delete one; the user's notes come with every request and describe lists them |
 | `export_web` | an interactive 3D page (.html, opens in a browser) of an assembly, its slider/cylindrical/revolute mates moving within their limits and gear/rack relations following, or of a Part Studio's parts; `max_triangles` thins the meshes for phones and very big assemblies |
-| `create_drawing` / `drawing_add` / `drawing_info` / `render_drawing` | Drawing tabs: views, auto or explicit dimensions (linear, radius, diameter, angle), notes, GD&T frames and datums, BOM tables, more sheets |
+| `create_drawing` / `drawing_add` / `drawing_info` / `render_drawing` | Drawing tabs: views, auto or explicit dimensions (linear, radius, diameter, angle; tolerances ±, plus/minus or `deviations` with both limits on one side, true model sizes on isometric views), notes, GD&T frames and datums, BOM tables, more sheets |
 | `export_drawing` | PDF (all sheets)/SVG/DXF/PNG of a Drawing tab, or a quick four-view sheet of the active Part Studio |
 | `create_cam` / `edit_cam` | Manufacture tabs (setups): Part Studio, bodies, up direction (`orient`, plus a 3+2 `tilt`, or an `axis` to point at the spindle), `min_rpm` for high-speed spindles, stock margins or size, material, work zero, clearance, post, machine preset or limits, `arcs`, `fixtures` (clamp boxes the toolpaths lift over), `probe` (touch plate or tool setter after each tool change), `post_text` (your own start, tool-change and end G-code), `rcnc` (for the rcnc post: `require_guard`, `record_audio`, `speed_dwell` (3 s in air after each speed change by default), a `stock_note` line, and `vise` left/right for Find stock from rcnc's saved vise location, `VISE=` with `JAWAT=` from the fixed-jaw fixture), `vise` (`station` of the machine model's vise, optional `width`, `shim` and `shims`: the jaws and shims become fixtures, `on_table`, fixture clearance and rcnc `VISE=` follow, and the simulation closes the model's moving jaw on the work), `coolant` (auto: flood on metal), `save_machine` (keep the machine settings for new setups, which otherwise start from the document's last setup); `follows` starts a setup from the stock an earlier one leaves (the part re-clamped another side up); `feed_schedule` (and per op in `cam_op`) sets roughing feeds move by move from the simulated cut to a power target (docs/cutting-model.md, Feed scheduling) |
 | `cam_tool_library` / `cam_tool` | search the preset tool library; add a preset or a tool by kind with overrides (including a holder preset or outline), edit or delete tools |
@@ -300,7 +300,10 @@ face or circular edge mates on its axis. `drawing_info` lists each view's
 corner points, straight lines and circles in view coordinates, ready to pass to
 `dimension` items. Dimensions and mate connectors remember the model edge or
 face they were placed on and follow it when the Part Studio is rebuilt; a
-dimension whose edge is gone is shown as dangling, a mate as failed.
+dimension whose edge is gone is shown as dangling, a mate as failed. A dimension
+knows its edge by name, not number, so it never moves on to another one (imported
+parts have no names: there the number is followed). On an isometric view a dimension
+says what the model measures, and one without a true size there is refused.
 `examples/assembly-drawing.json` walks through all of it, and
 `examples/cam-plate.json` machines a plate (face, pocket, drill, thread mill,
 chamfer, contour with tabs), simulates it and writes G-code.

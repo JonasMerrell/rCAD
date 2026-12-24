@@ -499,6 +499,81 @@ fn tolerances_with_both_limits_on_one_side() {
     assert!(pdf.contains("(+0.03)") && pdf.contains("(+0.01)"));
 }
 
+/// On an isometric view dimensions say what the model measures, or are refused; never a foreshortened size.
+#[test]
+fn isometric_dimensions_show_the_true_size() {
+    let dir = scratch("iso");
+    let mut s = vec![json!(["new_document", {}]), json!(["set_variable", {"name": "t", "expr": "30"}])];
+    s.extend(plate(60.0, 40.0, "t", &[[30.0, 20.0, 8.0]]));
+    s.push(json!(["create_drawing", {"standard_views": false}]));
+    s.push(json!(["drawing_add", {"drawing": 0, "items": [{"type": "view", "dir": "iso", "position": [150, 150], "scale": 1}]}]));
+    // where a model point is in the view: x along (1, 1, 0), z up
+    let at = |p: [f64; 3]| {
+        let (r2, r6) = (2f64.sqrt(), 6f64.sqrt());
+        json!([(p[0] + p[1]) / r2, (p[1] - p[0] + 2.0 * p[2]) / r6])
+    };
+    let dim = |kind: &str, a: [f64; 3], b: [f64; 3], more: Value| {
+        let mut m = json!({"type": "dimension", "view": 1, "kind": kind, "a": at(a), "b": at(b)});
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!(["drawing_add", {"drawing": 0, "items": [m]}])
+    };
+    // the corner nearest the viewer
+    let near = [60.0, 0.0, 30.0];
+    let good = [
+        dim("aligned", near, [0.0, 0.0, 30.0], json!({})),
+        dim("aligned", near, [60.0, 40.0, 30.0], json!({"tolerance": 0.1})),
+        dim("aligned", near, [60.0, 0.0, 0.0], json!({})),
+        // not along one edge: the straight distance between the corners
+        dim("aligned", [0.0, 0.0, 30.0], [60.0, 40.0, 30.0], json!({})),
+        dim("angle", near, [0.0, 0.0, 30.0], json!({"line2": [at(near), at([60.0, 40.0, 30.0])]})),
+        dim("diameter", [30.0, 20.0, 30.0], [38.0, 20.0, 30.0], json!({})),
+        dim("radius", [30.0, 20.0, 30.0], [30.0, 12.0, 30.0], json!({})),
+    ];
+    let bad = [
+        (dim("horizontal", near, [0.0, 0.0, 30.0], json!({})), "horizontal length"),
+        (dim("vertical", near, [0.0, 0.0, 30.0], json!({})), "vertical length"),
+        (dim("aligned", near, [200.0, 0.0, 0.0], json!({})), "true length"),
+        (dim("radius", near, [60.0, 40.0, 30.0], json!({})), "centre of one of the model's circles"),
+        // the top's front edge and the upright edge at (60, 40), which don't meet
+        (dim("angle", near, [0.0, 0.0, 30.0], json!({"line2": [at([60.0, 40.0, 30.0]), at([60.0, 40.0, 0.0])]})), "don't meet"),
+    ];
+    let n = s.len();
+    s.extend(good.iter().cloned().chain(bad.iter().map(|b| b.0.clone())));
+    s.push(json!(["export_drawing", {"drawing": 0, "path": "i.svg"}]));
+    s.push(json!(["export_drawing", {"drawing": 0, "path": "i.dxf"}]));
+    s.push(json!(["drawing_info", {"drawing": 0}]));
+    s.push(json!(["set_variable", {"name": "t", "expr": "45"}]));
+    s.push(json!(["drawing_info", {"drawing": 0}]));
+    s.push(json!(["save_document", {"path": "i.json"}]));
+    let o = run(&dir, &s);
+    for r in &o[n..n + good.len()] {
+        assert!(error(r).is_empty(), "{r}");
+    }
+    for (r, (_, why)) in o[n + good.len()..].iter().zip(&bad) {
+        assert!(error(r).contains(why), "{why}: {r}");
+    }
+    let got = |r: &Value| dims(r).into_iter().map(|d| d.0).collect::<Vec<_>>();
+    assert_eq!(got(&o[o.len() - 4]), ["60", "40", "30", "72.111", "90°", "Ø16", "R8"]);
+    let t = texts(&dir.join("i.svg"));
+    for w in ["60", "40 ±0.1", "30", "72.111", "90°", "Ø16", "R8"] {
+        assert!(t.iter().any(|x| x.trim() == w), "{w}: {t:?}");
+    }
+    assert!(std::fs::read_to_string(dir.join("i.dxf")).unwrap().contains("72.111"));
+    // and they follow the model
+    assert_eq!(got(&o[o.len() - 2]), ["60", "40", "45", "72.111", "90°", "Ø16", "R8"]);
+
+    // a drawing from before, with a horizontal dimension on the view: no number, and it says why
+    let mut d: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("i.json")).unwrap()).unwrap();
+    for x in d["drawings"][0]["dims"].as_array_mut().unwrap() {
+        x.as_object_mut().unwrap().remove("anchors");
+    }
+    d["drawings"][0]["dims"][0]["kind"] = json!(1);
+    std::fs::write(dir.join("old.json"), serde_json::to_string(&d).unwrap()).unwrap();
+    let o = run(&dir, &[json!(["open_document", {"path": "old.json"}]), json!(["drawing_info", {"drawing": 0}])]);
+    assert_eq!(got(&o[1]), ["?", "40", "45", "72.111", "90°", "Ø16", "R8"]);
+    assert!(o[1]["result"]["warnings"].to_string().contains("shows no size"), "{}", o[1]["result"]["warnings"]);
+}
+
 /// A dimension on a detail view lies on the detail's lines, and follows the model.
 #[test]
 fn dimensions_on_a_detail_view() {
