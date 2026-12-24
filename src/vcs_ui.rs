@@ -90,6 +90,9 @@ pub fn export_project(app: &mut App) {
     };
     if app.is_dirty() {
         app.save(false);
+        if app.session.disk_change.is_some() {
+            return;
+        }
     }
     let name = crate::project::folder_of(&doc)
         .and_then(|d| d.file_name().map(|s| s.to_string_lossy().into_owned()))
@@ -288,7 +291,8 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
                 app.flash_info(format!("Saved {}{note}", p.display()), Some(Duration::from_secs(3)));
             }
         }
-        if std::mem::take(&mut app.vcs.sync_pending) {
+        // (while a save waits for an answer there is nothing to sync yet)
+        if app.session.disk_change.is_none() && std::mem::take(&mut app.vcs.sync_pending) {
             sync_now(app);
         }
     }
@@ -352,11 +356,23 @@ fn poll(app: &mut App) {
     refresh(app);
 }
 
-/// The document on disk is newer: open it again if it is still the one open, asking first about
-/// changes made in the meantime.
+/// The save a commit or sync waited for won't happen.
+pub fn save_dropped(app: &mut App) {
+    app.vcs.commit_next_save = false;
+    app.vcs.sync_pending = false;
+}
+
+/// The document on disk is newer: open it again if it is still the one open. With changes made in the
+/// meantime the user chooses between them and what the sync brought.
 fn reload(app: &mut App, doc: PathBuf, m: String) {
     if app.path.as_ref() == Some(&doc) && doc.exists() {
-        app.guard(crate::session::Pending::OpenPath(doc));
+        app.refresh_hash();
+        if !app.is_dirty() {
+            app.guard(crate::session::Pending::OpenPath(doc));
+        } else if let Some(theirs) = app.session.disk.changed(&doc) {
+            app.session.disk_change = Some(crate::session::DiskChange { path: doc, theirs, synced: Some(m) });
+            return;
+        }
         app.flash_info(m, Some(Duration::from_secs(3)));
     }
 }
@@ -756,12 +772,16 @@ fn act_on(app: &mut App, a: Act) {
         Act::Track | Act::TrackInFolder => {
             if app.is_dirty() {
                 app.save(false);
+                if app.session.disk_change.is_some() {
+                    return;
+                }
             }
             let path = if matches!(a, Act::TrackInFolder) {
                 match vcs::move_into_own_folder(&path) {
                     Ok(p) => {
                         crate::home::forget(app, &path);
                         crate::home::touch(app, &p);
+                        app.session.disk.moved(&path, &p);
                         app.path = Some(p.clone());
                         p
                     }

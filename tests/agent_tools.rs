@@ -336,3 +336,40 @@ fn a_broken_plugin_can_be_removed() {
     assert!(!dir.exists());
     m.err("plugin_manage", json!({"id": "../gone", "action": "remove"}));
 }
+
+/// Two sessions with the same local file: the second save would drop the first one's change.
+#[test]
+fn a_save_does_not_replace_another_sessions() {
+    let mut a = Mcp::start("mine");
+    a.ok("save_document", json!({"path": "part.json"}));
+    let file = a.dir.join("part.json");
+    let mut b = Mcp::start("theirs");
+    b.ok("open_document", json!({"path": file}));
+    // its own saves, one after the other
+    for v in ["one", "two"] {
+        a.ok("set_variable", json!({"name": v, "expr": "1"}));
+        a.ok("save_document", json!({}));
+    }
+    let theirs = std::fs::read(&file).unwrap();
+    b.ok("set_variable", json!({"name": "three", "expr": "3"}));
+    let e = b.err("save_document", json!({}));
+    assert!(e.contains("changed since") && e.contains("overwrite_changed"), "{e}");
+    b.err("save_document", json!({"path": file, "overwrite_remote": true}));
+    assert!(std::fs::read(&file).unwrap() == theirs, "the file was replaced");
+    // to keep both, and back to the first path: still not its own version
+    b.ok("save_document", json!({"path": "copy.json"}));
+    b.err("save_document", json!({"path": file}));
+    b.ok("save_document", json!({"path": file, "overwrite_changed": true}));
+    b.ok("save_document", json!({}));
+    a.err("save_document", json!({}));
+    // opened again it is up to date
+    a.ok("open_document", json!({"path": "part.json"}));
+    // touched, with nothing changed
+    let f = std::fs::File::options().append(true).open(&file).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+    a.ok("save_document", json!({}));
+    // a file this session never opened is written as before (a script run again)
+    a.ok("new_document", json!({}));
+    std::fs::write(a.dir.join("other.json"), "{}").unwrap();
+    a.ok("save_document", json!({"path": "other.json"}));
+}

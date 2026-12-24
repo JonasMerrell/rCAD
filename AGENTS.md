@@ -115,6 +115,16 @@ the program), which Claude Code picks up when it runs in that folder; it starts
 - Results are compact JSON; `describe` shows an imported file's size and hash
   instead of its contents.
 
+## Files that changed since they were opened
+
+A save never silently replaces what something else wrote to a document's file: another
+rCAD window, another agent, a GitHub sync or git by hand. The window asks: save mine as a
+copy, overwrite, reload or cancel. `save_document` fails and writes nothing; the document
+stays open as it is, so save it to another path, open the file again and redo the change
+there. `"overwrite_changed": true` replaces the file, only when the user says so. Only a
+change of content counts, and only in files this session opened or saved: a save to any
+other path writes the file as before.
+
 ## Documents on another computer
 
 The editor can pair with the rCAD receiver on another computer on the network

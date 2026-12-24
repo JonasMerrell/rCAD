@@ -98,6 +98,7 @@ mod github_cli;
 #[cfg(feature = "claude")]
 mod claude_ui;
 mod dialog;
+mod disk_files;
 mod doc;
 mod drawing;
 mod drawing_export;

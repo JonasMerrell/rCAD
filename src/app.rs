@@ -1090,8 +1090,9 @@ impl App {
             }
             return;
         }
-        match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| crate::workspace::Workspace::from_json(&s)) {
-            Ok(ws) => {
+        match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| crate::workspace::Workspace::from_json(&s).map(|ws| (ws, s))) {
+            Ok((ws, text)) => {
+                self.session.disk.had(&p, text.as_bytes());
                 // Part Studios built before (and unchanged since) are read back, not rebuilt
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&p));
                 #[cfg(feature = "cam")]
@@ -1113,24 +1114,48 @@ impl App {
             Some(p) if !ask => self.save_to(p),
             _ => {
                 let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "part.json".into());
-                self.with_save_path("Save as", "Part", &["json"], &name, |a, mut p| {
-                    // a name typed without the extension would not show up under Open
-                    if p.extension().is_none() {
-                        p.set_extension("json");
-                    }
-                    a.save_to(p)
-                });
+                self.save_as("Save as", &name);
             }
         }
     }
 
+    /// Ask where to save the document (`name` is offered), and save it there.
+    pub fn save_as(&mut self, title: &str, name: &str) {
+        self.with_save_path(title, "Part", &["json"], name, |a, mut p| {
+            // a name typed without the extension would not show up under Open
+            if p.extension().is_none() {
+                p.set_extension("json");
+            }
+            a.save_to(p)
+        });
+    }
+
+    /// Save to `p`, asking first when the file isn't what this window opened or saved last.
     pub fn save_to(&mut self, p: std::path::PathBuf) {
+        self.save_over(p, crate::disk_files::Replace::Known);
+    }
+
+    pub fn save_over(&mut self, p: std::path::PathBuf, over: crate::disk_files::Replace) {
+        use crate::disk_files::SaveError;
         self.sync_ws();
         #[cfg(feature = "cam")]
         self.ws.refresh_machines();
         let json = serde_json::to_string_pretty(&self.ws).map_err(|e| e.to_string());
         let others = crate::remote_ui::before_save(self, &p);
-        match json.and_then(|j| crate::session::write_atomic(&p, j.as_bytes()).map_err(|e| e.to_string())) {
+        let saved = match json {
+            Ok(j) => self.session.disk.save(&p, j.as_bytes(), &over).map_err(|e| match e {
+                SaveError::Changed(theirs) => Some(theirs),
+                SaveError::Io(e) => {
+                    self.flash(format!("Could not save {}: {e}", p.display()), ToastKind::Error);
+                    None
+                }
+            }),
+            Err(e) => {
+                self.flash(format!("Could not save {}: {e}", p.display()), ToastKind::Error);
+                Err(None)
+            }
+        };
+        match saved {
             Ok(()) => {
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&p));
                 #[cfg(feature = "cam")]
@@ -1148,11 +1173,10 @@ impl App {
                 #[cfg(feature = "claude")]
                 crate::claude_ui::document_saved(self);
             }
-            Err(e) => {
-                // what the save was for (closing, opening another document) doesn't happen
-                self.session.after_save = None;
-                self.flash(format!("Could not save {}: {e}", p.display()), ToastKind::Error)
-            }
+            // (what the save was for waits for the answer)
+            Err(Some(theirs)) => self.session.disk_change = Some(crate::session::DiskChange { path: p, theirs, synced: None }),
+            // what the save was for (closing, opening another document) doesn't happen
+            Err(None) => self.session.after_save = None,
         }
     }
 

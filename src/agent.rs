@@ -12,6 +12,7 @@ use std::io::{BufRead, Write};
 use glam::{DVec2, DVec3};
 use serde_json::{json, Map, Value};
 
+use crate::disk_files::{DiskFiles, Replace, SaveError};
 use crate::doc::{Document, FeatId, Op, OriginPlane, Ref};
 use crate::kernel::RebuildResult;
 use crate::regions::find_regions;
@@ -55,6 +56,8 @@ pub struct Session {
     pub path: Option<String>,
     /// What this session holds of the working copy at `path` (a document on another computer).
     seen: Option<crate::remote::Seen>,
+    /// What this session last had of the document files on this computer.
+    disk: DiskFiles,
     pub result: RebuildResult,
     kernel: KernelClient,
     /// The whole document: Part Studios, Assemblies and Drawings.
@@ -158,6 +161,7 @@ impl Session {
             doc: Document::default(),
             path: None,
             seen: None,
+            disk: Default::default(),
             result: RebuildResult::default(),
             kernel,
             ws: Default::default(),
@@ -539,6 +543,7 @@ impl Session {
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("can't open {path}: {e}"))?;
                 let seen = link.map(|l| crate::remote::Seen::new(l, text.as_bytes()));
                 let ws = crate::workspace::Workspace::from_json(&text).map_err(|e| format!("can't open {path}: {e}"))?;
+                self.disk.had(std::path::Path::new(&path), text.as_bytes());
                 self.doc = ws.studios.first().map(|s| s.doc.clone()).unwrap_or_default();
                 self.ws = ws;
                 self.cur = 0;
@@ -574,7 +579,13 @@ impl Session {
                 let others = seen.as_ref().and_then(|s| s.keep_others_unsent(&file));
                 make_parent(&path)?;
                 // all of it or the old file, whatever happens on the way
-                crate::session::write_atomic(&file, self.ws.to_json().as_bytes()).map_err(|e| format!("can't write {path}: {e}"))?;
+                let over = if a.get("overwrite_changed").and_then(|o| o.as_bool()).unwrap_or(false) { Replace::Anything } else { Replace::Known };
+                self.disk.save(&file, self.ws.to_json().as_bytes(), &over).map_err(|e| match e {
+                    SaveError::Io(e) => format!("can't write {path}: {e}"),
+                    SaveError::Changed(_) => format!(
+                        "not saved: {path} changed since it was opened or saved here (another rCAD, another agent or a git sync wrote it), and nothing was written. To keep both, save_document to another path, then open_document {path} again and redo your change on it; overwrite_changed: true saves this version and drops what is in the file, only if the user says so"
+                    ),
+                })?;
                 if self.path.as_deref() != Some(path.as_str()) {
                     self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&file));
                     #[cfg(feature = "cam")]
@@ -2567,7 +2578,7 @@ pub(crate) fn tools() -> Value {
     json!([
         {"name": "new_document", "description": "Start a new empty Part Studio. Units: mm (default), cm, m, in, ft.", "inputSchema": obj(json!({"units": {"type": "string"}}), &[])},
         {"name": "open_document", "description": "Open a .json document; its first Part Studio becomes active (see describe for the other tabs). With remote instead of path, a document kept on the computer paired in the editor (netdash's rCAD receiver) is downloaded into a working copy and opened; save_document then sends it back.", "inputSchema": obj(json!({"path": {"type": "string"}, "remote": {"type": "string"}}), &[])},
-        {"name": "save_document", "description": "Save the whole document (Part Studios, Assemblies, Drawings) as a .json file the rCAD GUI can open. A remote document's working copy is sent back too, unless it changed over there since it was opened (an error says so; overwrite_remote: true sends it anyway).", "inputSchema": obj(json!({"path": {"type": "string"}, "overwrite_remote": {"type": "boolean"}}), &[])},
+        {"name": "save_document", "description": "Save the whole document (Part Studios, Assemblies, Drawings) as a .json file the rCAD GUI can open. A remote document's working copy is sent back too, unless it changed over there since it was opened (an error says so; overwrite_remote: true sends it anyway). A local file that something else wrote since it was opened or saved here is refused the same way (overwrite_changed: true replaces it).", "inputSchema": obj(json!({"path": {"type": "string"}, "overwrite_remote": {"type": "boolean"}, "overwrite_changed": {"type": "boolean"}}), &[])},
         {"name": "describe", "description": "Features (with their full params; imported files show only their size and a hash), variables, parts (name, volume, area, bbox, centroid) and feature errors.", "inputSchema": obj(json!({}), &[])},
         {"name": "note", "description": "Pin a note to a face of a Part Studio (action add: at, a point on the face, normal, text), or change (edit: id, text) or remove (delete: id) one. Notes are the user's reminders and requests on the model; describe lists them with their faces. studio defaults to the active one.", "inputSchema": obj(json!({"action": {"type": "string", "enum": ["add", "edit", "delete"]}, "studio": {"type": "integer"}, "id": {"type": "integer"}, "text": {"type": "string"}, "at": {"type": "array", "items": {"type": "number"}}, "normal": {"type": "array", "items": {"type": "number"}}}), &["action"])},
         {"name": "set_variable", "description": "Create or change a variable usable in any value, e.g. name 'w', expr '40' or 'h * 2'.", "inputSchema": obj(json!({"name": {"type": "string"}, "expr": {"type": ["string", "number"]}}), &["name", "expr"])},
@@ -2758,7 +2769,7 @@ pub fn mcp_main() {
         client = h.client;
         pending = h.pending;
         let what = match (&mut s, &h.document) {
-            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()).unwrap_or_else(|e| {
+            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone(), h.disk.clone()).unwrap_or_else(|e| {
                 // keep what would have been lost where the agent can get it back
                 let keep = std::env::temp_dir().join(format!("rcad-mcp-unsaved-{}.json", std::process::id()));
                 let kept = std::fs::write(&keep, doc).map(|_| format!("; it is kept in {}", keep.display())).unwrap_or_default();
@@ -2918,6 +2929,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
         studio,
         saved_keys,
         seen: s.as_ref().and_then(|s| s.seen.clone()),
+        disk: s.as_ref().map(|s| s.disk.clone()).unwrap_or_default(),
         tools_hash: restart::stable_hash(&tools().to_string()),
     };
     let file = match restart::write_handoff(&h) {
@@ -2941,7 +2953,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
     if had_session {
         let mut fresh = Session::new();
         if let Some(d) = &h.document {
-            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()) {
+            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone(), h.disk.clone()) {
                 *note = Some(format!("rcad couldn't switch to a new build and lost the open document ({e})"));
             }
         }
