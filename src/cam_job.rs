@@ -113,15 +113,23 @@ impl Job {
         self.order.iter().map(|&(s, p)| self.stations[s].paths[p].time).sum()
     }
 
+    /// The height (the lead's setup Z) that clears every station's stock, parts and fixtures: what the program lifts
+    /// to before it goes across. One height for all of them, since the way from one station to another (or from
+    /// wherever the spindle is at the start or after a tool change) may cross any of them.
+    pub fn clear_height(&self) -> f64 {
+        self.stations.iter().map(|s| cam_paths::Ctx::new(&s.cam, &s.part).safe() + s.offset.z).fold(f64::NEG_INFINITY, f64::max)
+    }
+
     /// The one program for the job.
     pub fn gcode(&self) -> String {
+        let clear = self.clear_height();
         let st: Vec<crate::cam_post::Station> = self
             .stations
             .iter()
             .map(|s| {
                 let ctx = cam_paths::Ctx::new(&s.cam, &s.part);
                 let stock = cam_paths::tilted_block(&s.cam, &s.part).is_none().then_some(ctx.stock);
-                crate::cam_post::Station { cam: &s.cam, paths: &s.paths, origin: ctx.origin, safe: ctx.safe(), work_zero: Some(cam_paths::work_zero_note(&s.cam, &s.part)), stock }
+                crate::cam_post::Station { cam: &s.cam, paths: &s.paths, origin: ctx.origin, safe: clear - s.offset.z, work_zero: Some(cam_paths::work_zero_note(&s.cam, &s.part)), stock }
             })
             .collect();
         crate::cam_post::gcode_job(&st, Some(self.order.clone()))
@@ -209,9 +217,18 @@ impl Job {
 
     /// Toolpaths of the stations (in their own setup coordinates and ids), in the order given, as the combined
     /// setup runs them: renumbered, moved into the lead's coordinates, and up to the highest station's safe
-    /// height and over between stations.
+    /// height and over between stations, as the post does it.
     pub fn place(&self, items: Vec<(usize, Toolpath)>) -> Vec<Toolpath> {
-        let top = self.stations.iter().map(|s| cam_paths::Ctx::new(&s.cam, &s.part).safe() + s.offset.z).fold(f64::NEG_INFINITY, f64::max);
+        self.place_with(items, Some(self.clear_height()))
+    }
+
+    /// `place` for moves read back from a program: nothing is added between stations, the program's own moves are
+    /// what the machine does there.
+    pub fn place_read(&self, items: Vec<(usize, Toolpath)>) -> Vec<Toolpath> {
+        self.place_with(items, None)
+    }
+
+    fn place_with(&self, items: Vec<(usize, Toolpath)>, over: Option<f64>) -> Vec<Toolpath> {
         let mut paths = vec![];
         let mut last: Option<(usize, DVec3)> = None;
         for (si, mut tp) in items {
@@ -232,7 +249,7 @@ impl Job {
                 Move::Rapid(p) | Move::Feed(p, _) => Some(DVec3::from(*p)),
                 _ => None,
             })) {
-                if ls != si {
+                if let Some(top) = over.filter(|_| ls != si) {
                     tp.moves.insert(0, Move::Rapid([first.x, first.y, top]));
                     tp.moves.insert(0, Move::Rapid([lp.x, lp.y, top]));
                 }
@@ -294,9 +311,13 @@ impl Job {
 
     /// What the combined simulation can't see but the machine would crash on: see `cam_verify::tool_problems`, and
     /// two stations in different places with the same work offset (one of them would be cut where the other is).
+    /// Also a touch plate with stations in several work offsets: it sets each tool's Z in one of them only.
     pub fn problems(&self) -> Vec<String> {
         let st: Vec<(&Cam, &[Toolpath])> = self.stations.iter().enumerate().filter(|(i, _)| self.order.iter().any(|o| o.0 == *i)).map(|(_, s)| (&s.cam, s.paths.as_slice())).collect();
         let mut out = crate::cam_verify::tool_problems(&st);
+        if st.iter().any(|(c, _)| c.probe.mode == "plate" && c.post != "rcnc") && st.iter().any(|(c, _)| c.wcs() != st[0].0.wcs()) {
+            out.push("the touch plate sets each tool's Z in the work offset of the station it is loaded for only: in the other stations the tool would cut at the wrong height. Use a tool setter, or post the stations as programs of their own".into());
+        }
         for (i, a) in self.stations.iter().enumerate() {
             for (j, b) in self.stations.iter().enumerate().skip(i + 1) {
                 let runs = |k: usize| self.order.iter().any(|o| o.0 == k);
@@ -315,18 +336,192 @@ impl Job {
         out
     }
 
+    /// Where a job's program runs into another station, or into a clamp on the way to one: every move of the
+    /// program as written, with the tool and holder in it, against the other stations' stock and fixtures, and
+    /// every rapid against its own station's fixtures. A move across from somewhere unknown (the start of the
+    /// program, a tool setter) has to be over everything. (line from 1, what). The stock simulation of a job's
+    /// toolpaths puts its own moves between the stations, so it can't see what the program does there.
+    pub fn travel_problems(&self, text: &str) -> Vec<(usize, String)> {
+        use crate::cam_post::num;
+        use crate::cam_verify::{code_of, manual_change, words_of};
+        if self.stations.len() < 2 {
+            return vec![];
+        }
+        struct Block {
+            station: usize,
+            name: String,
+            fixture: bool,
+            lo: DVec3,
+            hi: DVec3,
+        }
+        let mut blocks: Vec<Block> = vec![];
+        let mut stocks = vec![];
+        for (i, s) in self.stations.iter().enumerate() {
+            let (a, b) = s.stock();
+            stocks.push((a + s.offset, b + s.offset));
+            blocks.push(Block { station: i, name: format!("the stock of {}", s.cam.name), fixture: false, lo: a + s.offset, hi: b + s.offset });
+            for (n, lo, hi) in cam_paths::fixture_boxes(&s.cam, &s.part, s.origin()) {
+                blocks.push(Block { station: i, name: format!("{} of {}", if n.trim().is_empty() { "a fixture" } else { n.as_str() }, s.cam.name), fixture: true, lo: lo + s.offset, hi: hi + s.offset });
+            }
+        }
+        let highest = blocks.iter().map(|b| b.hi.z).fold(f64::NEG_INFINITY, f64::max);
+        // setups at one place on the table (an engraving after op 2) share their stock
+        let same_place = |a: usize, b: usize| {
+            let ((al, ah), (bl, bh)) = (stocks[a], stocks[b]);
+            a == b || (al.x < bh.x && bl.x < ah.x && al.y < bh.y && bl.y < ah.y)
+        };
+        let body_of = |n: u32| {
+            let t = self.stations.iter().flat_map(|s| &s.cam.tools).find(|t| t.number == n)?;
+            Some(crate::cam_sim::tool_body(t))
+        };
+        let mut out: Vec<(usize, String)> = vec![];
+        let mut said: Vec<(usize, usize)> = vec![];
+        // in the lead's setup coordinates, which a change of work offset doesn't move; None: not known
+        let mut pos: [Option<f64>; 3] = [None; 3];
+        let mut station = self.order.first().map(|o| o.0).unwrap_or(0);
+        let mut switch = None;
+        let (mut incremental, mut motion) = (false, 0u8);
+        let mut waiting = None;
+        let mut body: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+        for (k, raw) in text.lines().enumerate() {
+            let l = raw.trim();
+            if let Some(c) = l.strip_prefix('(').and_then(|c| c.strip_suffix(')')) {
+                if let Some(t) = manual_change(c) {
+                    body = body_of(t).unwrap_or(body);
+                }
+                // (setups can share a work offset: the comment says which of them it is)
+                switch = self.station_comment(l).or(switch);
+                continue;
+            }
+            let code = code_of(l);
+            let Ok(words) = words_of(&code) else {
+                // a position worked out by the controller (a probe's readings)
+                if !code.starts_with('#') && !code.contains("G10") {
+                    pos = [None; 3];
+                }
+                continue;
+            };
+            let get = |c: char| words.iter().find(|w| w.0 == c).map(|w| w.1);
+            let g = |v: f64| words.iter().any(|w| w.0 == 'G' && w.1 == v);
+            if let Some(w) = (54..=59).find(|w| g(*w as f64)) {
+                let at = |i: &usize| 53 + self.stations[*i].cam.wcs() as u32 == w;
+                // (one the job has no station in is `split_program`'s to refuse)
+                station = switch.take().filter(at).or_else(|| Some(station).filter(at)).or_else(|| (0..self.stations.len()).find(at)).unwrap_or(station);
+            }
+            if let Some(t) = get('T') {
+                waiting = Some(t);
+            }
+            if words.iter().any(|w| w.0 == 'M' && w.1 == 6.0) {
+                body = waiting.and_then(|t| body_of(t as u32)).unwrap_or(body);
+            }
+            if g(90.0) {
+                incremental = false;
+            }
+            if g(91.0) {
+                incremental = true;
+            }
+            if g(4.0) || g(10.0) || g(92.0) || g(52.0) {
+                continue;
+            }
+            let axes = [get('X'), get('Y'), get('Z')];
+            if g(53.0) || g(28.0) {
+                // the machine's top is over everything; its other places aren't known here
+                for (p, w) in pos.iter_mut().zip(axes).take(2) {
+                    if w.is_some() {
+                        *p = None;
+                    }
+                }
+                if let Some(z) = axes[2] {
+                    pos[2] = (z == 0.0).then_some(highest + 1000.0);
+                }
+                continue;
+            }
+            for w in words.iter().filter(|w| w.0 == 'G') {
+                motion = match w.1 {
+                    0.0 => 0,
+                    1.0 | 2.0 | 3.0 | 31.0 | 33.1 | 38.2 | 38.3 | 38.4 | 38.5 | 84.0 => 1,
+                    _ => motion,
+                };
+            }
+            if axes.iter().all(|a| a.is_none()) {
+                continue;
+            }
+            let s = &self.stations[station];
+            let o = (s.origin() + s.offset).to_array();
+            let from = pos;
+            for i in 0..3 {
+                if let Some(v) = axes[i] {
+                    pos[i] = if incremental { pos[i].map(|p| p + v) } else { Some(v + o[i]) };
+                }
+            }
+            if axes[0].is_none() && axes[1].is_none() && from[2].zip(pos[2]).is_some_and(|(a, b)| b >= a) {
+                // straight up
+                continue;
+            }
+            let rapid = motion == 0;
+            let height = match (from[2], pos[2]) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                // before the program has said a height
+                (None, None) => continue,
+            };
+            let ([Some(ax), Some(ay), Some(az)], [Some(bx), Some(by), Some(bz)]) = (from, pos) else {
+                // across from somewhere unknown
+                let across = axes[0].is_some() || axes[1].is_some();
+                if rapid && across && height < highest - 1e-6 && !said.contains(&(usize::MAX, usize::MAX)) {
+                    said.push((usize::MAX, usize::MAX));
+                    out.push((k + 1, format!("a rapid across from wherever the machine is, {} mm below the top of the highest stock or fixture of the job's stations", num(highest - height))));
+                }
+                continue;
+            };
+            if height >= highest - 1e-6 {
+                continue;
+            }
+            let (a, b) = (DVec3::new(ax, ay, az), DVec3::new(bx, by, bz));
+            let (lo, hi) = (a.min(b), a.max(b));
+            for (bi, bl) in blocks.iter().enumerate() {
+                if said.contains(&(bi, station)) || !(if bl.station == station { rapid && bl.fixture } else { bl.fixture || !same_place(bl.station, station) }) {
+                    continue;
+                }
+                let mut worst = 0.0f64;
+                for (n, (r, z0)) in body.iter().enumerate() {
+                    let z1 = body.get(n + 1).map(|b| b.1).unwrap_or(f64::INFINITY);
+                    if lo.z + z0 >= bl.hi.z || hi.z + z1 <= bl.lo.z || lo.x - r >= bl.hi.x || hi.x + r <= bl.lo.x || lo.y - r >= bl.hi.y || hi.y + r <= bl.lo.y {
+                        continue;
+                    }
+                    let steps = (a.distance(b) / 0.2).ceil().clamp(1.0, 20_000.0) as usize;
+                    for i in 0..=steps {
+                        let p = a + (b - a) * (i as f64 / steps as f64);
+                        let dx = (bl.lo.x - p.x).max(p.x - bl.hi.x).max(0.0);
+                        let dy = (bl.lo.y - p.y).max(p.y - bl.hi.y).max(0.0);
+                        if dx.hypot(dy) < r - 1e-3 && p.z + z0 < bl.hi.z - 1e-3 && p.z + z1 > bl.lo.z {
+                            worst = worst.max(bl.hi.z - p.z - z0);
+                        }
+                    }
+                }
+                if worst > 0.0 {
+                    said.push((bi, station));
+                    out.push((k + 1, format!("{} in {}'s G{} runs into {}, {} mm below its top", if rapid { "a rapid" } else { "a move" }, s.cam.name, 53 + s.cam.wcs() as u32, bl.name, num(worst))));
+                }
+            }
+        }
+        out
+    }
+
+    /// The station the post's "(station N: name)" switch comment names.
+    fn station_comment(&self, l: &str) -> Option<usize> {
+        let c = l.strip_prefix("(station ")?.strip_suffix(')')?;
+        let (n, name) = c.split_once(": ")?;
+        let i = n.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        // the post writes names in plain ASCII
+        (crate::cam_post::ascii(&self.stations.get(i)?.cam.name) == name).then_some(i)
+    }
+
     /// Split a job's program into its stations' stretches: the first station's from its work-offset line (G54…G59),
     /// each later one from the one after the post's "(station N: name)" switch comment, each starting with the tool that is in
     /// at that point and what it runs at (length offset, spindle, feed), for reading back one station at a time.
     pub fn split_program(&self, text: &str) -> Vec<(usize, String)> {
         let first = self.order.first().map(|o| o.0).unwrap_or(0);
-        let switch = |l: &str| {
-            let c = l.strip_prefix("(station ")?.strip_suffix(')')?;
-            let (n, name) = c.split_once(": ")?;
-            let i = n.trim().parse::<usize>().ok()?.checked_sub(1)?;
-            // the post writes names in plain ASCII
-            (crate::cam_post::ascii(&self.stations.get(i)?.cam.name) == name).then_some(i)
-        };
         let mut out: Vec<(usize, String)> = vec![];
         let mut cur: Option<usize> = None;
         let mut next = None;
@@ -339,7 +534,7 @@ impl Job {
             // the station's work offset: what comes before it (up to the top) still runs in the last one's
             let offset = |i: usize| l == format!("G{}", 53 + self.stations[i].cam.wcs() as u32);
             if cur.is_some() {
-                next = switch(l).or(next);
+                next = self.station_comment(l).or(next);
             }
             let start = match cur {
                 // (whichever offset it is: reading the stretch refuses another one's)
@@ -542,6 +737,72 @@ mod tests {
         b.cam.tools[0].diameter += 2.0;
         let p = Job::new(vec![station("Op1", 1, -50.0, &[(24, OpKind::Face)]), b]).problems();
         assert!(p.len() == 1 && p[0].starts_with("T24 is") && p[0].contains("in Op2"), "{p:?}");
+    }
+
+    /// Op1 with nothing round it and Op2 with a clamp 40 mm tall between them.
+    fn beside_a_clamp(post: &str) -> Job {
+        let mut a = station("Op1", 1, -50.0, &[(24, OpKind::Face), (1, OpKind::Chamfer)]);
+        let mut b = station("Op2", 2, 50.0, &[(24, OpKind::Face), (1, OpKind::Chamfer)]);
+        // (work zero on the setup's own origin, so work and setup coordinates are the same)
+        for s in [&mut a, &mut b] {
+            s.cam.post = post.into();
+            s.cam.origin = Origin::Model;
+        }
+        b.cam.fixtures.push(Fixture { name: "clamp".into(), min: [-30.0, -20.0, 0.0], max: [-20.0, 20.0, 40.0] });
+        Job::new(vec![a, b])
+    }
+
+    #[test]
+    fn every_post_goes_over_the_other_stations_clamps() {
+        for post in ["grbl", "linuxcnc", "fanuc", "mach3", "rcnc"] {
+            let job = beside_a_clamp(post);
+            let g = job.gcode();
+            assert_eq!(job.travel_problems(&g), vec![], "{post}\n{g}");
+            // every first move across after a height is over the clamp, and the way there is Z on its own
+            let clear = crate::cam_post::num(job.clear_height());
+            assert!(job.clear_height() > 40.0);
+            assert!(g.contains(&format!("Z{clear}")), "{post}: {clear}\n{g}");
+            // the same program that lifts to the first station's own safe height only
+            let low = g.replace(&format!("Z{clear}"), "Z15");
+            let p = job.travel_problems(&low);
+            assert!(!p.is_empty(), "{post}\n{low}");
+            if post == "grbl" {
+                assert!(p.iter().any(|(l, w)| w.contains("runs into clamp of Op2") && w.contains("25 mm") && low.lines().nth(l - 1).unwrap().starts_with("G0 X")), "{p:?}\n{low}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_that_crosses_low_hits_the_clamp_in_its_simulation() {
+        // as verify_gcode reads a job's program back
+        let job = beside_a_clamp("grbl");
+        let hits = |g: &str| {
+            let (mut items, mut at) = (vec![], None::<DVec3>);
+            for (si, t) in job.split_program(g) {
+                let s = &job.stations[si];
+                let r = crate::cam_verify::parse_from(&t, &s.cam, s.origin(), 100.0 - s.offset.z, at.map(|p| p - s.offset)).unwrap();
+                at = Some(r.end + s.offset);
+                items.extend(r.paths.into_iter().map(|p| (si, p)));
+            }
+            let (_, _, _, mut sim) = job.sim_with(job.place_read(items), 200).unwrap();
+            sim.run_to(usize::MAX, usize::MAX);
+            sim.events.iter().filter(|e| e.kind == crate::cam_sim::EventKind::Fixture).count()
+        };
+        let g = job.gcode();
+        assert_eq!(hits(&g), 0, "{g}");
+        assert!(hits(&g.replace(&format!("Z{}", crate::cam_post::num(job.clear_height())), "Z15")) > 0);
+    }
+
+    #[test]
+    fn a_touch_plate_sets_one_station_only() {
+        let mut job = beside_a_clamp("linuxcnc");
+        assert!(job.problems().is_empty());
+        for s in job.stations.iter_mut() {
+            s.cam.probe.mode = "plate".into();
+        }
+        assert!(job.problems().iter().any(|p| p.contains("touch plate")), "{:?}", job.problems());
+        job.only(&[0]);
+        assert!(job.problems().is_empty());
     }
 
     #[test]

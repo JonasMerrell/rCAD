@@ -95,9 +95,10 @@ struct Out {
     points: bool,
 }
 
-/// A line with a decimal point in every distance: Fanuc and Haas controls take `X84` as 84 of their smallest
-/// steps (0.084 mm) unless a parameter says otherwise, `X84.` always as 84 mm. Comments, and the words that
-/// count in whole steps of their own (S, T, H, P, ...), stay as they are.
+/// A line with a decimal point in every distance and feed: Fanuc and Haas controls take `X84` as 84 of their
+/// smallest steps (0.084 mm) unless a parameter says otherwise, `X84.` always as 84 mm, and a Haas can misread a
+/// bare `F1600` too. Comments, and the words that count in whole steps of their own (S, T, H, P, ...), stay as
+/// they are.
 fn with_points(l: &str) -> String {
     let mut out = String::with_capacity(l.len() + 8);
     let mut depth = 0i32;
@@ -107,7 +108,7 @@ fn with_points(l: &str) -> String {
         match ch {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
-            'X' | 'Y' | 'Z' | 'I' | 'J' | 'R' if depth == 0 => {
+            'X' | 'Y' | 'Z' | 'I' | 'J' | 'R' | 'F' if depth == 0 => {
                 let mut n = String::new();
                 while let Some(d) = c.next_if(|d| d.is_ascii_digit() || matches!(d, '-' | '.')) {
                     n.push(d);
@@ -242,7 +243,8 @@ pub fn gcode_noted(cam: &Cam, paths: &[Toolpath], origin: DVec3, safe: f64, work
     gcode_job(&[Station { cam, paths, origin, safe, work_zero, stock }], None)
 }
 
-/// One station of a job: a setup with its toolpaths, work zero and safe height (setup coordinates).
+/// One station of a job: a setup with its toolpaths, work zero and safe height (setup coordinates; the same height
+/// over the table for every station, clear of all of them: `Job::clear_height`).
 pub struct Station<'a> {
     pub cam: &'a Cam,
     pub paths: &'a [Toolpath],
@@ -459,7 +461,8 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
         let op = cam.op(tp.op);
         // carries on at depth from where the toolpath before it ended: not after a stop, which goes up to the top
         // (and the operator may have moved the machine)
-        let mut linked = tp.linked;
+        // (nor after another station)
+        let mut linked = tp.linked && !travel;
         // an operator stop before the operation (its first toolpath)
         if let Some(msg) = op.map(|o| o.pause.trim()).filter(|m| !m.is_empty()) {
             if !paused.contains(&(si, tp.op)) {
@@ -1000,8 +1003,14 @@ fn probe_cycle(o: &mut Out, d: Dialect, cam: &Cam, plan: &crate::cam_probe::Plan
         })
     };
     o.z_up(safe_w);
-    for step in &plan.steps {
+    for (n, step) in plan.steps.iter().enumerate() {
         match step {
+            // over to the first touch at the height it lifted to, then down: never both at once
+            Step::Move { to, feed: None, centre_x: None } if n == 0 => {
+                let p = DVec3::from(*to) - origin;
+                o.mv(0, DVec3::new(p.x, p.y, safe_w), None);
+                o.mv(0, p, None);
+            }
             Step::Move { to, feed, centre_x } => {
                 let p = DVec3::from(*to) - origin;
                 let gm = if feed.is_some() { 1 } else { 0 };
@@ -1270,7 +1279,8 @@ mod tests {
 
     #[test]
     fn fanuc_numbers_have_decimal_points() {
-        // without one, X84 is 84 of the control's smallest steps (0.084 mm)
+        // without one, X84 is 84 of the control's smallest steps (0.084 mm), and a Haas can take F1600 as something
+        // else than 1600 mm/min
         let (mut c, mut paths) = linked_pair("fanuc");
         c.tools.push(Tool { id: 5, number: 7, kind: ToolKind::Tap, diameter: 5.0, pitch: 0.8, rpm: 500.0, ..Default::default() });
         let tap = c.add_op(OpKind::Tap, 5);
@@ -1286,7 +1296,7 @@ mod tests {
         let mut words = 0;
         for l in g.lines().filter(|l| !l.starts_with('(') && *l != "G0 X1 (mine)") {
             for w in l.split([' ', '(']) {
-                if w.starts_with(['X', 'Y', 'Z', 'I', 'J', 'R']) && !w.contains('[') {
+                if w.starts_with(['X', 'Y', 'Z', 'I', 'J', 'R', 'F']) && !w.contains('[') {
                     assert!(w.contains('.'), "{w} in {l}\n{g}");
                     words += 1;
                 }
@@ -1294,7 +1304,7 @@ mod tests {
                 assert!(!w.starts_with(['S', 'T', 'H', 'M', 'O', 'P']) || !w.contains('.'), "{w} in {l}");
             }
         }
-        assert!(words > 20 && g.contains("G84") && g.contains(" I-5. J0."), "{g}");
+        assert!(words > 20 && g.contains("G84") && g.contains(" I-5. J0.") && g.contains(" F500.") && g.contains(" F400."), "{g}");
         assert!(g.contains("G0 X1 (mine)"), "the user's own lines go in as they are");
         // the other posts' controls read X84 as 84 mm
         c.post = "linuxcnc".into();

@@ -34,6 +34,8 @@ pub enum EventKind {
     /// A chamfer mill, V-bit or spot drill took a wider chamfer in one pass than the machine's
     /// `max_chamfer_cut` (one problem per operation, at its biggest cut).
     ChamferOverload,
+    /// Holding tabs were asked for, and the part (or the piece cut out of it) is cut loose all the same.
+    Free,
 }
 
 impl EventKind {
@@ -50,6 +52,7 @@ impl EventKind {
             EventKind::Probe => "probe",
             EventKind::Overload => "overload",
             EventKind::ChamferOverload => "chamfer_overload",
+            EventKind::Free => "free",
         }
     }
 
@@ -65,6 +68,7 @@ impl EventKind {
             EventKind::Probe => "probe runs into the work",
             EventKind::Overload => "tool overloaded: the cut is too wide for its depth",
             EventKind::ChamferOverload => "chamfer cut too big for one pass",
+            EventKind::Free => "comes free of the stock",
         }
     }
 }
@@ -107,6 +111,9 @@ struct Cutter {
     head: Vec<f32>,
     /// Where an undercut tool's neck ends and the wider shank starts: (radius, height above the tip).
     upper: Option<(f64, f32)>,
+    /// A contour with holding tabs (see `Sim::check_held`): round the part, inside it, and how far from the walls
+    /// its cut reaches.
+    tabs: Option<(bool, bool, f64)>,
     /// A dovetail's flank angle from its bottom face (radians), for the depth of a cut into the part.
     flank: f64,
     /// For a back chamfer: the heights above the tip where the flank may cut into the part's edge, and how far.
@@ -273,7 +280,7 @@ impl Cutter {
         let lut_floor = lut_floor(&lut);
         let holder_reach = holder.iter().map(|h| h.0.abs().max(h.1.abs())).max().unwrap_or(0);
         let holder_low = holder.iter().map(|h| h.2).fold(f32::INFINITY, f32::min);
-        Cutter { radius: r, lut, lut_floor, head, upper, flank, chamfer_band: None, shank_r: neck, shank_z: flutes as f32, holder, holder_reach, holder_low, undercut, allowance, near_edge: None, body, stickout: stick, holder_len: crate::cam_machine::holder_length(t), probe: t.kind == ToolKind::Probe, load_d: matches!(t.kind, ToolKind::Flat | ToolKind::Bull | ToolKind::Ball | ToolKind::TaperedBall | ToolKind::Slot | ToolKind::Dovetail).then(|| (2.0 * r, area_limit(if undercut { 2.0 * neck } else { 2.0 * r }, &t.material))), nominal: 1.0, geom: crate::cam_cutting::tool_geom(t), rpm: 0.0, finishing: false, coolant: false, mode: crate::cam_cutting::Mode { k: 1.0, hz: 1.0, zeta: 0.03 }, climb: true, stable: Default::default(), chamfer_cut: None }
+        Cutter { radius: r, lut, lut_floor, head, upper, flank, chamfer_band: None, shank_r: neck, shank_z: flutes as f32, holder, holder_reach, holder_low, undercut, allowance, near_edge: None, body, stickout: stick, holder_len: crate::cam_machine::holder_length(t), probe: t.kind == ToolKind::Probe, load_d: matches!(t.kind, ToolKind::Flat | ToolKind::Bull | ToolKind::Ball | ToolKind::TaperedBall | ToolKind::Slot | ToolKind::Dovetail).then(|| (2.0 * r, area_limit(if undercut { 2.0 * neck } else { 2.0 * r }, &t.material))), tabs: None, nominal: 1.0, geom: crate::cam_cutting::tool_geom(t), rpm: 0.0, finishing: false, coolant: false, mode: crate::cam_cutting::Mode { k: 1.0, hz: 1.0, zeta: 0.03 }, climb: true, stable: Default::default(), chamfer_cut: None }
     }
 }
 
@@ -405,6 +412,23 @@ pub struct Sim {
     pass_cut: f32,
     /// How far in from an undercut cutter's rim the last position it was at took material, mm.
     under: f64,
+    surface: std::sync::Arc<Surface>,
+}
+
+/// The part's surface itself, to measure a cut into the part that the height map finds.
+struct Surface {
+    tris: Vec<[DVec3; 3]>,
+    /// Made the first time it is needed.
+    tree: std::sync::OnceLock<crate::cam_hd_dev::Bvh>,
+}
+
+impl Surface {
+    /// How far `q` is below the part's surface; over it (outside the part) that is less than 0.
+    fn depth(&self, q: DVec3) -> f64 {
+        let tree = self.tree.get_or_init(|| crate::cam_hd_dev::Bvh::new(&self.tris));
+        let d = tree.closest(&self.tris, q, f64::INFINITY).map(|c| c.1).unwrap_or(0.0);
+        if tree.inside(&self.tris, q) { d } else { -d }
+    }
 }
 
 /// Cells per side of a `Bounds` block.
@@ -527,6 +551,52 @@ impl Bounds {
         let (b0, c0, w) = self.at;
         self.reach[(j as usize / BLOCK - c0) * w + i as usize / BLOCK - b0]
     }
+}
+
+/// How far each cell of a grid is from the nearest one `is` holds for, in cells (exact; Felzenszwalb and
+/// Huttenlocher's distance transform).
+fn distance_to(nx: usize, ny: usize, is: impl Fn(usize) -> bool) -> Vec<f64> {
+    const FAR: f64 = 1e12;
+    let line = |f: &[f64]| -> Vec<f64> {
+        let n = f.len();
+        let (mut v, mut z) = (vec![0usize; n], vec![0f64; n + 1]);
+        let mut k = 0;
+        (z[0], z[1]) = (f64::NEG_INFINITY, f64::INFINITY);
+        for q in 1..n {
+            loop {
+                let p = v[k];
+                let s = ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2.0 * (q - p) as f64);
+                if s <= z[k] && k > 0 {
+                    k -= 1;
+                    continue;
+                }
+                k += 1;
+                (v[k], z[k], z[k + 1]) = (q, s, f64::INFINITY);
+                break;
+            }
+        }
+        k = 0;
+        (0..n)
+            .map(|q| {
+                while z[k + 1] < q as f64 {
+                    k += 1;
+                }
+                (q as f64 - v[k] as f64).powi(2) + f[v[k]]
+            })
+            .collect()
+    };
+    let mut d: Vec<f64> = (0..nx * ny).map(|k| if is(k) { 0.0 } else { FAR }).collect();
+    for i in 0..nx {
+        let col = line(&(0..ny).map(|j| d[j * nx + i]).collect::<Vec<_>>());
+        for (j, x) in col.into_iter().enumerate() {
+            d[j * nx + i] = x;
+        }
+    }
+    for j in 0..ny {
+        let row = line(&d[j * nx..(j + 1) * nx]);
+        d[j * nx..(j + 1) * nx].copy_from_slice(&row);
+    }
+    d.into_iter().map(f64::sqrt).collect()
 }
 
 /// How much of [a, b] lies inside the column [lo, hi] once the gaps (sorted, disjoint) are taken out.
@@ -866,6 +936,7 @@ impl Sim {
             pass_n: 0,
             pass_cut: 0.0,
             under: 0.0,
+            surface: std::sync::Arc::new(Surface { tris: part.tris.clone(), tree: Default::default() }),
             fixtures: crate::cam_paths::fixture_boxes(cam, part, crate::cam_paths::work_origin(cam, part)).into_iter().map(|f| (f.1, f.2)).collect(),
         };
         // part height map: highest upward surface over each cell centre
@@ -995,6 +1066,10 @@ impl Sim {
             cutter.chamfer_band = Some(((g - 0.05) as f32, (g + rise + 0.05) as f32, (width + 0.05) as f32));
         }
         cutter.chamfer_cut = chamfer_check(cam, op, tool);
+        cutter.tabs = op.filter(|o| crate::cam_paths::has_tabs(cam, o)).map(|o| {
+            use crate::cam::Side;
+            (o.side != Side::Inside, o.side != Side::Outside, tool.diameter + o.leave.max(0.0))
+        });
         if let Some(o) = op.filter(|o| matches!(o.kind, OpKind::Chamfer | OpKind::Deburr)) {
             cutter.near_edge = Some(std::sync::Arc::new(self.near_edges(o.chamfer.max(0.05))));
         }
@@ -1440,6 +1515,9 @@ impl Sim {
                 Move::Dwell(_) => {}
             }
             self.done += 1;
+            if self.moves.get(self.done).is_none_or(|m| m.0 != ci) {
+                self.check_held(ci, op, step);
+            }
             if self.done == save_at {
                 crate::cam_sim_saves::save_here(self);
                 save_at = self.saves.as_ref().map(|s| s.next_at()).unwrap_or(usize::MAX);
@@ -1520,6 +1598,98 @@ impl Sim {
         }
         self.pos = to;
         work
+    }
+
+    /// After the toolpath `ci`, once one with holding tabs has run: whether the part still hangs on to the stock
+    /// round it (or sits in a fixture), and what was cut out of its holes with tabs still hangs on to it.
+    fn check_held(&mut self, ci: usize, op: u64, step: usize) {
+        let asked = self.cutters[..=ci].iter().filter_map(|c| c.tabs).reduce(|a, b| (a.0 || b.0, a.1 || b.1, a.2.max(b.2)));
+        let Some((outside, inside, reach)) = asked else { return };
+        const THIN: f32 = 0.05;
+        const PIECE: f64 = 3.0;
+        let (nx, ny) = (self.nx, self.ny);
+        let next_to = |k: usize| {
+            let (i, j) = (k % nx, k / nx);
+            [(i > 0).then(|| k - 1), (i + 1 < nx).then(|| k + 1), (j > 0).then(|| k - nx), (j + 1 < ny).then(|| k + nx)].into_iter().flatten()
+        };
+        let is_part = |k: usize| self.part[k].is_finite();
+        // the pieces the material is in: cells side by side that share some height
+        let mut of = vec![u32::MAX; nx * ny];
+        let mut pieces: Vec<Vec<usize>> = vec![];
+        for k0 in 0..nx * ny {
+            if of[k0] != u32::MAX || self.stock[k0] - self.lo[k0] <= THIN {
+                continue;
+            }
+            let id = pieces.len() as u32;
+            of[k0] = id;
+            let mut cells = vec![k0];
+            let mut n = 0;
+            while n < cells.len() {
+                let k = cells[n];
+                n += 1;
+                for q in next_to(k) {
+                    if of[q] == u32::MAX && self.stock[q].min(self.stock[k]) - self.lo[q].max(self.lo[k]) > THIN {
+                        of[q] = id;
+                        cells.push(q);
+                    }
+                }
+            }
+            pieces.push(cells);
+        }
+        // how far each cell is from the part, and the cells round it (not in a hole of it)
+        let far = distance_to(nx, ny, is_part);
+        let mut round = vec![false; nx * ny];
+        let mut queue: Vec<usize> = (0..nx * ny).filter(|k| (k % nx == 0 || k % nx == nx - 1 || k / nx == 0 || k / nx == ny - 1) && !is_part(*k)).collect();
+        queue.iter().for_each(|k| round[*k] = true);
+        while let Some(k) = queue.pop() {
+            for q in next_to(k) {
+                if !round[q] && !is_part(q) {
+                    round[q] = true;
+                    queue.push(q);
+                }
+            }
+        }
+        // a block no bigger than the part has nothing round it a tab could hold on to: it is held some other way
+        let outside = outside && (0..nx * ny).any(|k| round[k] && far[k] > 1.5 && (self.cuts[k][0].0 != 0 || self.stock[k] != EMPTY));
+        let in_fixture = |k: usize| {
+            let (x, y) = (self.x0 + (k % nx) as f64 * self.cell, self.y0 + (k / nx) as f64 * self.cell);
+            let slack = self.cell + 0.1;
+            self.fixtures.iter().any(|(lo, hi)| {
+                x > lo.x - slack && x < hi.x + slack && y > lo.y - slack && y < hi.y + slack && (self.stock[k] as f64) > lo.z - 0.5 && (self.lo[k] as f64) < hi.z + 0.5
+            })
+        };
+        let beyond = reach / self.cell + 1.0;
+        let mut found = vec![];
+        for cells in &pieces {
+            if (cells.len() as f64) * self.cell * self.cell < PIECE {
+                continue;
+            }
+            let part = cells.iter().filter(|k| is_part(**k)).count();
+            let what = if part > 0 && outside {
+                // held by stock beyond the cut round it
+                if cells.iter().any(|k| round[*k] && far[*k] > beyond) {
+                    continue;
+                }
+                "the part comes free: no tab holds it"
+            } else if part == 0 && inside && cells.iter().all(|k| !round[*k]) {
+                "the piece cut out of the part comes free: no tab holds it"
+            } else {
+                continue;
+            };
+            if cells.iter().any(|k| in_fixture(*k)) {
+                continue;
+            }
+            let mid = cells.iter().fold(DVec3::ZERO, |a, k| a + DVec3::new((k % nx) as f64, (k / nx) as f64, 0.0)) / cells.len() as f64;
+            let low = cells.iter().map(|k| self.lo[*k]).fold(f32::INFINITY, f32::min);
+            let high = cells.iter().map(|k| self.stock[*k]).fold(f32::NEG_INFINITY, f32::max);
+            found.push((what, DVec3::new(self.x0 + mid.x * self.cell, self.y0 + mid.y * self.cell, high as f64), (high - low) as f64));
+        }
+        for (what, at, thick) in found {
+            // once is enough: it stays loose
+            if !self.events.iter().any(|e| e.kind == EventKind::Free && e.what == what && DVec3::from(e.at).truncate().distance(at.truncate()) < 2.0) {
+                self.event_what(EventKind::Free, op, step, at, thick, what.into());
+            }
+        }
     }
 
     /// Whether the tool or holder at `p` overlaps a fixture.
@@ -1623,6 +1793,40 @@ impl Sim {
         let gx = side(h(i - 1, j), h(i + 1, j)) / cell;
         let gy = side(h(i, j - 1), h(i, j + 1)) / cell;
         (1.0 + gx * gx + gy * gy).sqrt()
+    }
+
+    /// How deep the cutter at `p` is in the part (the distance from its cutting surface to the part's), at `at`
+    /// from its axis; where that is no more than `allowance`, as deep as it gets within a cell of there, no further
+    /// out than `inner` (0: not in the part).
+    fn true_depth(&self, c: &Cutter, p: DVec3, at: (f64, f64), inner: f64, allowance: f64) -> f64 {
+        let depth = |x: f64, y: f64| self.surface.depth(p + DVec3::new(x, y, lut_at(&c.lut, x.hypot(y)) as f64));
+        let (mut x, mut y) = at;
+        let mut most = depth(x, y);
+        // uphill in smaller and smaller steps
+        let mut step = self.cell / 2.0;
+        while most <= allowance && step > 0.002 {
+            let mut up = None;
+            for k in 0..8 {
+                let (dy, dx) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                let (mut u, mut v) = (x + step * dx, y + step * dy);
+                let rho = u.hypot(v);
+                if rho > inner {
+                    (u, v) = (u * inner / rho, v * inner / rho);
+                }
+                if (u - at.0).abs().max((v - at.1).abs()) > self.cell {
+                    continue;
+                }
+                let d = depth(u, v);
+                if d > most + 1e-6 {
+                    (most, up) = (d, Some((u, v)));
+                }
+            }
+            match up {
+                Some(q) => (x, y) = q,
+                None => step /= 2.0,
+            }
+        }
+        most.max(0.0)
     }
 
     fn cell_of(&self, p: DVec3) -> (i32, i32) {
@@ -1919,9 +2123,14 @@ impl Sim {
                             // depth across the surface, not straight down: on a steep wall a hair's
                             // breadth sideways reads as a deep cut from above
                             let d = (self.part[k] - z) / self.slope_factor(i, j);
+                            // the slope is the height map's: where a face is steeper than a cell of it can show
+                            // that reads as a cut where the tool only touches, so measure it on the part itself
                             if d > allowance {
-                                gouge = gouge.max(d);
-                                self.gouged[k] = true;
+                                let d = self.true_depth(&self.cutters[ci], p, (dx, dy), inner, allowance as f64) as f32;
+                                if d > allowance {
+                                    gouge = gouge.max(d);
+                                    self.gouged[k] = true;
+                                }
                             }
                         }
                     }
@@ -2343,7 +2552,7 @@ mod tests {
     #[test]
     fn event_keys_are_their_serde_names() {
         use EventKind::*;
-        for k in [Rapid, Shank, Holder, Gouge, Fixture, Machine, Travel, Probe, Overload, ChamferOverload] {
+        for k in [Rapid, Shank, Holder, Gouge, Fixture, Machine, Travel, Probe, Overload, ChamferOverload, Free] {
             assert_eq!(serde_json::to_value(k).unwrap(), serde_json::json!(k.key()));
         }
     }
@@ -2531,7 +2740,8 @@ mod tests {
     /// A 2.24° tapered ball (R1, as the SpeTool W01004) running along a wall that stands 8 mm above its tip,
     /// just clear of the wall's top edge: the flank touches nothing, so no gouge. Reading the tool's height at
     /// the table step below the cell's distance made the steep flank up to 0.05 mm too low and flagged it.
-    /// 0.05 mm closer it really cuts the wall and must be flagged.
+    /// 0.03 mm closer it really cuts the wall and must be flagged; 0.006 mm closer it is no deeper than that in it,
+    /// though straight down from the wall's top edge the flank is 0.15 mm under it.
     #[test]
     fn tapered_flank_beside_a_tall_wall_is_not_a_gouge() {
         let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
@@ -2566,7 +2776,7 @@ mod tests {
         // clear of the edge by 0.0002: the step below is about 0.0018 mm nearer the axis, where the flank is
         // 0.045 mm lower
         let clear = 0.0002;
-        for (gap, real) in [(clear, false), (-0.05, true)] {
+        for (gap, real) in [(clear, false), (-0.006, false), (-0.03, true), (-0.05, true)] {
             let x = w + reach + gap;
             let moves = vec![Move::Rapid([x, -3.0, 20.0]), Move::Rapid([x, -3.0, tip_z]), Move::Feed([x, l + 3.0, tip_z], 1000.0), Move::Rapid([x, l + 3.0, 20.0])];
             let tp = Toolpath { op: 1, tool: ti, moves, ..Default::default() };
@@ -2576,5 +2786,57 @@ mod tests {
             let gouges: Vec<_> = sim.events.iter().filter(|e| e.kind == EventKind::Gouge).collect();
             assert_eq!(!gouges.is_empty(), real, "gap {gap}: {gouges:?}");
         }
+    }
+
+    /// A cut into a steep face is measured on the part itself: running along one and only touching it isn't a cut
+    /// into it, 0.03 mm in is, at every slope and direction and wherever the grid falls.
+    #[test]
+    fn cuts_into_steep_faces_are_measured_on_the_part() {
+        let mut found = vec![];
+        for slope in [60.0f64, 75.0, 82.0, 86.0, 88.5] {
+            for turn in [0.0f64, 17.0, 45.0] {
+                let (h, len) = (12.0, 24.0);
+                let b = slope.to_radians();
+                let spin = glam::DVec2::from_angle(turn.to_radians());
+                let v = |x: f64, y: f64, z: f64| spin.rotate(glam::DVec2::new(x, y)).extend(z);
+                let q = |a: DVec3, b: DVec3, c: DVec3, d: DVec3| [[a, b, c], [a, c, d]];
+                let (x0, xt, y0, y1) = (-14.0, -h / b.tan(), -len / 2.0, len / 2.0);
+                let mut t = vec![];
+                t.extend(q(v(x0, y0, h), v(xt, y0, h), v(xt, y1, h), v(x0, y1, h)));
+                t.extend(q(v(x0, y0, 0.), v(x0, y1, 0.), v(0., y1, 0.), v(0., y0, 0.)));
+                t.extend(q(v(0., y0, 0.), v(0., y1, 0.), v(xt, y1, h), v(xt, y0, h)));
+                t.extend(q(v(x0, y0, 0.), v(x0, y0, h), v(x0, y1, h), v(x0, y1, 0.)));
+                t.extend(q(v(x0, y0, 0.), v(0., y0, 0.), v(xt, y0, h), v(x0, y0, h)));
+                t.extend(q(v(x0, y1, 0.), v(x0, y1, h), v(xt, y1, h), v(0., y1, 0.)));
+                let part = Part::new(&t, &[], "top");
+                let mut cam = Cam::default();
+                for (kind, r, cr) in [(ToolKind::Ball, 3.0, 3.0), (ToolKind::Bull, 3.0, 1.0)] {
+                    let ti = cam.add_tool(crate::cam::Tool { kind, diameter: 2.0 * r, corner_radius: cr, flute_length: 20.0, shank_diameter: 2.0 * r, stickout: 30.0, ..Default::default() });
+                    for gap in [0.004, 0.0, -0.03, -0.05, -0.1] {
+                        // the round of the cutter `gap` from the face, 5 mm up it
+                        let (cz, foot) = (5.0 + cr * b.cos(), -5.0 / b.tan());
+                        let x = foot + (cr + gap) * b.sin() + (r - cr);
+                        let z = cz - cr + gap * b.cos();
+                        let at = |y: f64, z: f64| v(x, y, z).to_array();
+                        let moves = vec![Move::Rapid(at(y0 - 8.0, 30.0)), Move::Rapid(at(y0 - 8.0, z)), Move::Feed(at(y1 + 8.0, z), 1000.0), Move::Rapid(at(y1 + 8.0, 30.0))];
+                        let tp = Toolpath { op: 1, tool: ti, moves, ..Default::default() };
+                        let stock = (part.lo, part.hi + DVec3::new(0.03, 0.05, 0.0));
+                        let mut sim = Sim::new(&cam, &part, stock, &[tp], 400);
+                        sim.run_to(usize::MAX, usize::MAX);
+                        let d = sim.events.iter().filter(|e| e.kind == EventKind::Gouge).map(|e| e.depth).fold(0.0, f64::max);
+                        found.push((slope, turn, kind, gap, (d * 1000.0).round() / 1000.0));
+                    }
+                }
+            }
+        }
+        let mut caught = 0;
+        for (slope, turn, kind, gap, d) in found {
+            let what = format!("{kind:?} {gap} mm from a face of {slope}° turned {turn}°: {d}");
+            assert!(d == 0.0 || (gap < 0.0 && d > 0.02 && d < -gap + 0.005), "{what}");
+            caught += (d > 0.0) as usize;
+        }
+        // every one the height map comes across: all 30 of those 0.1 mm deep, 22 at 0.05 and 13 at 0.03 (it doesn't look
+        // at the outermost 0.04 mm of a cutter, and a cut narrower than a cell can fall between two)
+        assert!(caught >= 65, "{caught}");
     }
 }

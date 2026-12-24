@@ -23,7 +23,7 @@ use crate::cam_stock::StockMap;
 
 /// Bump when the simulator's results change in a way the app version doesn't capture.
 // 3: the cutting model knows A36 / S235 / S275 (they were aluminium) and steel coatings warn
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 /// The folder inside a build-cache folder.
 pub const SUB: &str = crate::cache_sync::CAM_SIM;
 const EXT: &str = "sim.gz";
@@ -54,7 +54,7 @@ pub fn key(cam: &Cam, part: &Part, stock: (DVec3, DVec3), paths: &[Toolpath], st
     let mut h = Fnv::default();
     let f = |h: &mut Fnv, v: f64| h.write(&v.to_bits().to_le_bytes());
     let v3 = |h: &mut Fnv, v: DVec3| v.to_array().into_iter().for_each(|x| f(h, x));
-    h.write(format!("rcad {} cam sim {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
+    h.write(format!("rcad {} cam sim, cuts measured on the part {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
     h.write(serde_json::to_string(cam).unwrap_or_default().as_bytes());
     h.write(&(part.tris.len() as u64).to_le_bytes());
     for t in &part.tris {
@@ -364,6 +364,7 @@ impl Bin for crate::cam_sim::EventKind {
             Probe => 7,
             Overload => 8,
             ChamferOverload => 9,
+            Free => 10,
         };
         k.put(w)
     }
@@ -380,6 +381,7 @@ impl Bin for crate::cam_sim::EventKind {
             7 => Probe,
             8 => Overload,
             9 => ChamferOverload,
+            10 => Free,
             _ => return None,
         })
     }

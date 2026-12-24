@@ -119,6 +119,8 @@ pub struct Read {
     pub paths: Vec<Toolpath>,
     pub lines: Vec<usize>,
     pub problems: Vec<(usize, String)>,
+    /// Where the program leaves the tool (setup coordinates).
+    pub end: DVec3,
 }
 
 /// A program read back as toolpaths in setup coordinates (work coordinates + `origin`), one per operation
@@ -134,13 +136,19 @@ pub fn parse(text: &str, cam: &Cam, origin: DVec3, safe: f64) -> Result<Vec<Tool
 
 /// `parse`, with the moves' lines and the program's own problems.
 pub fn parse_lines(text: &str, cam: &Cam, origin: DVec3, safe: f64) -> Result<Read, String> {
-    parse_with(text, cam, origin, safe, None)
+    parse_with(text, cam, origin, safe, None, None)
+}
+
+/// `parse_lines` of a stretch of a program that starts with the tool at `start` (setup coordinates): where the
+/// stretch before it, in another station's work offset, left it.
+pub fn parse_from(text: &str, cam: &Cam, origin: DVec3, safe: f64, start: Option<DVec3>) -> Result<Read, String> {
+    parse_with(text, cam, origin, safe, None, start)
 }
 
 /// `parse_lines`, with each arc cut into lines no further than `sag` mm from it (the high-detail simulation reads
 /// the program at micrometres; `parse` steps arcs 0.1 mm along).
 pub fn parse_fine(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: f64) -> Result<Read, String> {
-    parse_with(text, cam, origin, safe, Some(sag))
+    parse_with(text, cam, origin, safe, Some(sag), None)
 }
 
 /// The tool number in a manual tool change's comment (posts without T words, e.g. GRBL): "load T1: D6 flat
@@ -217,7 +225,7 @@ pub fn tool_problems(stations: &[(&Cam, &[Toolpath])]) -> Vec<String> {
 }
 
 /// A line's code without its comments, upper case.
-fn code_of(line: &str) -> String {
+pub(crate) fn code_of(line: &str) -> String {
     let mut code = String::new();
     // comments don't nest: the first ) ends one
     let mut comment = false;
@@ -234,7 +242,7 @@ fn code_of(line: &str) -> String {
 }
 
 /// The words of a line of code; the error names one that isn't a letter and a number.
-fn words_of(code: &str) -> Result<Vec<(char, f64)>, String> {
+pub(crate) fn words_of(code: &str) -> Result<Vec<(char, f64)>, String> {
     let c: Vec<char> = code.chars().collect();
     let mut words = vec![];
     let mut i = 0;
@@ -261,7 +269,7 @@ fn words_of(code: &str) -> Result<Vec<(char, f64)>, String> {
 /// How far a program's arc may end from the circle it started on, mm: more, and controllers refuse the arc.
 const ARC_END_TOL: f64 = 0.01;
 
-fn parse_with(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: Option<f64>) -> Result<Read, String> {
+fn parse_with(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: Option<f64>, start: Option<DVec3>) -> Result<Read, String> {
     let mut paths: Vec<Toolpath> = vec![];
     let mut lines: Vec<Vec<usize>> = vec![];
     let mut problems: Vec<(usize, String)> = vec![];
@@ -273,7 +281,7 @@ fn parse_with(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: Option<f64>)
             problems.push((line, what));
         }
     };
-    let mut pos = DVec3::new(0.0, 0.0, safe - origin.z);
+    let mut pos = start.map(|s| s - origin).unwrap_or(DVec3::new(0.0, 0.0, safe - origin.z));
     let (mut motion, mut feed, mut tool, mut op) = (0u8, None::<f64>, 0u64, 0u64);
     // the modal state the moves depend on: the work offset in force (G54 at the start), incremental moves, the
     // T word waiting for its M6, the spindle (+1 M3, -1 M4, 0 stopped) and its speed, the length offset (H)
@@ -541,7 +549,7 @@ fn parse_with(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: Option<f64>)
     if let Some(p) = paths.iter().find(|p| p.tool == 0 && p.moves.iter().any(|m| !matches!(m, Move::Rapid(_)))) {
         return Err(format!("can't tell which tool cuts in '{}': no T<n> M6 or (load T<n>) of one of the setup's tools before its moves", cam.op(p.op).map(|o| o.name.as_str()).unwrap_or("the program")));
     }
-    Ok(Read { paths, lines: lines.concat(), problems })
+    Ok(Read { paths, lines: lines.concat(), problems, end: pos + origin })
 }
 
 #[cfg(test)]

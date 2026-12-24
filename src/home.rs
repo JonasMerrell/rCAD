@@ -310,33 +310,39 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                 ui.add_space(left);
                 ui.vertical(|ui| {
                     ui.set_width(width);
-                    // title row with the actions
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Documents").family(theme::medium()).size(22.0).color(theme::text()));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if has_doc {
-                                if action_button(ui, "partStudio", "Back to document", false).on_hover_text("Esc").clicked() {
-                                    action = Some(Action::Back);
-                                }
-                            }
-                            if action_button(ui, "folder", "Open…", false).on_hover_text("Ctrl+O").clicked() {
-                                action = Some(Action::Open);
-                            }
-                            if action_button(ui, "branch", "Open from GitHub…", false).on_hover_text("Open a project pushed to GitHub, from this or another computer").clicked() {
-                                action = Some(Action::OpenGithub);
-                            }
-                            if action_button(ui, "download", "Import project…", false).on_hover_text("Unpack a project exported as a ZIP").clicked() {
-                                action = Some(Action::ImportProject);
-                            }
-                            if action_button(ui, "folder", "New project…", false).on_hover_text("A document in a folder of its own, tracked with git").clicked() {
-                                action = Some(Action::NewProject);
-                            }
-                            if action_button(ui, "plus", "New document", true).on_hover_text("Ctrl+N").clicked() {
-                                action = Some(Action::New);
-                            }
+                    // title row with the actions; in a narrow window they go under the title
+                    let mut actions = vec![
+                        ("plus", "New document", true, "Ctrl+N", Action::New),
+                        ("folder", "New project…", false, "A document in a folder of its own, tracked with git", Action::NewProject),
+                        ("download", "Import project…", false, "Unpack a project exported as a ZIP", Action::ImportProject),
+                        ("branch", "Open from GitHub…", false, "Open a project pushed to GitHub, from this or another computer", Action::OpenGithub),
+                        ("folder", "Open…", false, "Ctrl+O", Action::Open),
+                    ];
+                    if has_doc {
+                        actions.push(("partStudio", "Back to document", false, "Esc", Action::Back));
+                    }
+                    let mut button = |ui: &mut Ui, (icon, label, primary, tip, act)| {
+                        if action_button(ui, icon, label, primary).on_hover_text(tip).clicked() {
+                            action = Some(act);
+                        }
+                    };
+                    let title = RichText::new("Documents").family(theme::medium()).size(22.0).color(theme::text());
+                    if width < if has_doc { 980.0 } else { 800.0 } {
+                        ui.label(title);
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                            actions.into_iter().for_each(|a| button(ui, a));
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(title);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                actions.into_iter().rev().for_each(|a| button(ui, a));
+                            });
+                        });
+                    }
                     ui.add_space(18.0);
                     // the tabs: this computer's recent documents, the paired computer's files
                     let server = crate::remote_ui::paired_name(app).unwrap_or_else(|| "Another computer".into());
