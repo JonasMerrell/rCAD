@@ -1880,7 +1880,19 @@ impl<'a> Model<'a> {
                     continue;
                 }
                 let lo = tris.iter().cloned().fold(f64::INFINITY, f64::min);
-                let hi = tris.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                // cutting, up to where the first run of material ends: the pieces ahead that overlap along
+                // the way are one run, those after a gap are not reached
+                let mut runs: Vec<(f64, f64)> = solids_of(&c)
+                    .iter()
+                    .map(|s| {
+                        let at = unique_faces(s).iter().flat_map(face_tris).flat_map(|t| t.map(|p| (p - o).dot(n))).collect::<Vec<f64>>();
+                        (at.iter().cloned().fold(f64::INFINITY, f64::min), at.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+                    })
+                    .filter(|r| r.1 > 1e-6)
+                    .collect();
+                runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let Some(first) = runs.first().copied() else { continue };
+                let hi = runs.iter().skip(1).fold(first.1, |end, r| if r.0 <= end + 1e-6 { end.max(r.1) } else { end });
                 let d = if matches!(op, BoolOp::Remove | BoolOp::Intersect) { hi } else { lo };
                 if d > 1e-6 && best.map(|x| d < x).unwrap_or(true) {
                     best = Some(d);
@@ -3789,6 +3801,31 @@ mod feature_tests {
         assert_eq!(l([10.0, 20.0], [20.0, 30.0]), [((2, 0), 8000)]);
         // meeting at a corner line only: no joint
         assert_eq!(l([10.0, 40.0], [20.0, 50.0]), [((2, 0), 7000), ((6, 0), 1000)]);
+    }
+
+    /// A cut up to next goes through the first wall ahead of it, not all of them.
+    #[test]
+    fn a_cut_up_to_next_stops_after_the_first_wall() {
+        let mut doc = Document::default();
+        for y in [0.0, 30.0] {
+            block(&mut doc, [0.0, y], [40.0, y + 5.0], "30", BoolOp::New);
+        }
+        block(&mut doc, [35.0, 0.0], [40.0, 35.0], "30", BoolOp::Add);
+        let mut s = Sketch::default();
+        let c = s.add_point(DVec2::new(15.0, 15.0));
+        s.add_curve(Geom::Circle { c, r: 3.0 }, false);
+        let plane = Ref::OriginPlane { plane: OriginPlane::Front };
+        let sk = doc.insert("Sketch".into(), Op::Sketch { plane, sketch: s, frame: Frame::TOP });
+        let e = extrude(&mut doc, sk, [15.0, 15.0], "1", EndType::UpToNext, BoolOp::Remove);
+        // into the walls, which stand at y = 0 to 5 and 30 to 35
+        if let Some(Op::Extrude { opposite, .. }) = doc.features.iter_mut().find(|f| f.id == e).map(|f| &mut f.op) {
+            *opposite = OriginPlane::Front.frame().normal().y < 0.0;
+        }
+        let r = rebuild(&doc, &[], |_| {});
+        ok(&r);
+        let whole = 2.0 * 40.0 * 5.0 * 30.0 + 5.0 * 25.0 * 30.0;
+        let cut = whole - r.bodies.iter().map(|b| b.volume).sum::<f64>();
+        assert!((cut - std::f64::consts::PI * 9.0 * 5.0).abs() < 0.01, "took {cut}");
     }
 
     /// Forget what earlier rebuilds on this thread left to carry on from (a rebuild from scratch).
