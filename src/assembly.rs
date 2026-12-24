@@ -1206,8 +1206,8 @@ fn nearest_on_face(mesh: &BodyMesh, fi: usize, p: DVec3) -> Option<DVec3> {
 }
 
 /// Find a connector's geometry on its part (`mesh`, in the part's own coordinates; `o`, `z` too).
-/// With no record of what it was on (older files), it is attached to what it sits on, or to the
-/// nearest parallel face whose outline holds it. Returns the new origin and the reference.
+/// With no record of what it was on (older files, or placed by coordinates), it is attached to what
+/// it sits on, if anything. Returns the new origin and the reference.
 fn locate(mesh: &BodyMesh, on: Option<ConnRef>, leaf: u32, o: DVec3, z: DVec3) -> Option<(DVec3, ConnRef)> {
     let tol = 1e-3 * (1.0 + o.length() * 1e-3);
     let planes = |want: Option<ConnRef>| -> Option<(DVec3, ConnRef)> {
@@ -1295,9 +1295,9 @@ fn locate(mesh: &BodyMesh, on: Option<ConnRef>, leaf: u32, o: DVec3, z: DVec3) -
         Some(r) if r.kind == 1 => axes(Some(r)),
         Some(r) => lines(Some(r.index)),
         None => {
-            // what it sits on now, else the nearest parallel face that holds it
+            // what it sits on now; one placed in the open (inside a bore, off the part) stays there
             let exact = |x: Option<(DVec3, ConnRef)>| x.filter(|(q, _)| (*q - o).length() < tol);
-            exact(planes(None)).or_else(|| exact(axes(None))).or_else(|| exact(lines(None))).or_else(|| planes(None))
+            exact(planes(None)).or_else(|| exact(axes(None))).or_else(|| exact(lines(None)))
         }
     }
 }
@@ -1691,6 +1691,17 @@ mod tests {
         assert_eq!(refresh_connectors(&mut all, 0, &|_, _| Some(&gone)), vec![3]);
         // the moving side of a new mate is the less constrained one
         assert_eq!(mate_anchor(&all[0], 3), vec![1]);
+    }
+
+    #[test]
+    fn a_connector_placed_in_the_open_stays_there() {
+        let slab = slab(10.0);
+        // 15 mm above the top face: not pulled down onto it
+        assert!(locate(&slab, None, 0, DVec3::new(20.0, 20.0, 25.0), DVec3::Z).is_none());
+        // one that sits on the face is attached to it, and follows it
+        let (q, r) = locate(&slab, None, 0, DVec3::new(20.0, 20.0, 10.0), DVec3::Z).unwrap();
+        assert_eq!((r.kind, r.index), (0, 1));
+        assert!((q.z - 10.0).abs() < 1e-9);
     }
 
     #[test]
