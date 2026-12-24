@@ -2603,8 +2603,9 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
     let keys: Option<Vec<u64>> = sim.saves.as_ref().map(|s| s.path_keys.clone());
     let fixtures: Vec<(DVec3, DVec3)> = fixture_boxes(cam, part, work_origin(cam, part)).into_iter().map(|f| (f.1, f.2)).collect();
     let fix_clear = if cam.fixture_clearance > 0.0 { cam.fixture_clearance } else { cam.retract.max(1.0) };
-    // the highest stock (or fixture) within `r` of (x, y)
-    let high = |sim: &crate::cam_sim::Sim, x: f64, y: f64, r: f64| -> f64 {
+    // the highest stock within `r` of (x, y), or what the fixtures ask for under the tool, its shank and holder
+    // (`body`: `cam_sim::tool_body`)
+    let high = |sim: &crate::cam_sim::Sim, x: f64, y: f64, r: f64, body: &[(f64, f64)]| -> f64 {
         let mut h = f64::NEG_INFINITY;
         let reach = r + 0.5 + sim.cell;
         let (i0, i1) = (((x - reach - sim.x0) / sim.cell).floor().max(0.0) as usize, ((x + reach - sim.x0) / sim.cell).ceil().max(0.0) as usize);
@@ -2623,8 +2624,10 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
         for (lo, hi) in &fixtures {
             let dx = (lo.x - x).max(x - hi.x).max(0.0);
             let dy = (lo.y - y).max(y - hi.y).max(0.0);
-            if dx.hypot(dy) < reach {
-                h = h.max(hi.z + fix_clear - LINK_MARGIN);
+            for (br, z0) in body {
+                if dx.hypot(dy) < br + 0.5 + sim.cell {
+                    h = h.max(hi.z - z0 + fix_clear - LINK_MARGIN);
+                }
             }
         }
         h
@@ -2648,6 +2651,7 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
             continue;
         }
         let r = cam.tool(paths[k].tool).map(|t| t.diameter / 2.0).unwrap_or(3.0);
+        let body = cam.path_tool(paths[k].op, paths[k].tool).map(|t| crate::cam_sim::tool_body(&t)).unwrap_or(vec![(r, 0.0)]);
         let mut out: Vec<Move> = Vec::with_capacity(n);
         let mut pos: Option<DVec3> = None;
         let mut i = 0usize;
@@ -2693,16 +2697,18 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
                         let mut h_path = f64::NEG_INFINITY;
                         for s in 0..=steps {
                             let q = a.truncate().lerp(b.truncate(), s as f64 / steps as f64);
-                            h_path = h_path.max(high(&sim, q.x, q.y, r));
+                            h_path = h_path.max(high(&sim, q.x, q.y, r, &body));
                         }
-                        let travel = (h_path + LINK_MARGIN).max(a.z);
+                        // never under where the next cut starts: it runs on from there (a pass going up and
+                        // over a clamp starts at the height it crosses the clamp at)
+                        let travel = (h_path + LINK_MARGIN).max(a.z).max(plunge.map_or(b.z, |(z, _)| z));
                         if travel > a.z + 1e-6 {
                             out.push(Move::Rapid([a.x, a.y, travel]));
                         }
                         out.push(Move::Rapid([b.x, b.y, travel]));
                         match plunge {
                             Some((z, f)) => {
-                                let h_b = high(&sim, b.x, b.y, r);
+                                let h_b = high(&sim, b.x, b.y, r, &body);
                                 let down = (h_b + LINK_MARGIN).max(z).min(travel);
                                 if down < travel - 1e-6 {
                                     out.push(Move::Rapid([b.x, b.y, down]));
@@ -2717,7 +2723,7 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
                                 // to here leaves that column clear, go straight down instead
                                 if let Some((m, z_end, f_ramp)) = ramp_back_to(&paths[k].moves, i, DVec3::new(b.x, b.y, z), 2.0 * r + 2.0) {
                                     sim.run_to(base + i, usize::MAX);
-                                    let h = high(&sim, b.x, b.y, r);
+                                    let h = high(&sim, b.x, b.y, r, &body);
                                     if h < z_end + 0.02 {
                                         let down = (h + LINK_MARGIN).max(z_end);
                                         if down < z - 1e-6 {
@@ -2733,7 +2739,7 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
                             }
                             None => {
                                 // down to the entry: rapid only to over the stock there, feed the rest
-                                let h_b = high(&sim, b.x, b.y, r);
+                                let h_b = high(&sim, b.x, b.y, r, &body);
                                 let down = (h_b + LINK_MARGIN).max(b.z).min(travel);
                                 if down < travel - 1e-6 {
                                     out.push(Move::Rapid([b.x, b.y, down]));
@@ -3459,6 +3465,29 @@ mod tests {
         c.op_mut(id).unwrap().angle = 90.0;
         let (dx, dy) = along(&c);
         assert!(dy > 3.0 * dx, "along Y at 90: {dx} {dy}");
+    }
+
+    /// With `stay_down` the lift at a clamp was cut down to the stock's height there and the move over the clamp
+    /// started from below its top, straight into its side.
+    #[test]
+    fn staying_down_still_lifts_over_fixtures() {
+        let part = plate();
+        for kind in [OpKind::Contour, OpKind::Adaptive] {
+            let (mut c, t) = setup();
+            c.stay_down = true;
+            c.add_op(kind, t);
+            let (stock, o) = (stock_box(&c, &part), work_origin(&c, &part));
+            // a clamp over the left edge of the stock, reaching down beside it
+            let mid = (stock.0.y + stock.1.y) / 2.0;
+            let (min, max) = (DVec3::new(stock.0.x - 15.0, mid - 6.0, stock.0.z) - o, DVec3::new(stock.0.x + 1.0, mid + 6.0, stock.1.z + 6.0) - o);
+            c.fixtures.push(crate::cam::Fixture { name: "clamp".into(), min: min.to_array(), max: max.to_array() });
+            let paths = generate(&c, &part);
+            assert!(paths[0].warnings.iter().any(|w| w.contains("fixture")), "{kind:?}: {:?}", paths[0].warnings);
+            let mut sim = crate::cam_sim::Sim::new(&c, &part, stock, &paths, 300);
+            sim.run_to(usize::MAX, usize::MAX);
+            let hits = sim.events.iter().filter(|e| e.kind == crate::cam_sim::EventKind::Fixture).count();
+            assert_eq!(hits, 0, "{kind:?}: {:?}", sim.events.iter().find(|e| e.kind == crate::cam_sim::EventKind::Fixture));
+        }
     }
 
     #[test]
