@@ -861,6 +861,9 @@ class ProjectsTest(unittest.TestCase):
         self.assertIn(res["id"], [d["id"] for d in self.doc()])
         self.assertEqual(self.req("POST", "/api/projects", {"name": "Hex tray"})[0], 400)
         self.assertEqual(self.req("POST", "/api/projects", {"name": "../"})[0], 400)
+        # folders of this name are left out of the list, so the project would never be seen
+        self.assertEqual(self.req("POST", "/api/projects", {"name": "target"})[0], 400)
+        self.assertFalse(os.path.exists(os.path.join(self.projects_dir, "target")))
 
     # ---- desktop rCAD on another computer: read and save documents and their files
 

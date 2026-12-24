@@ -769,6 +769,8 @@ class Projects:
         clean = re.sub(r"[^A-Za-z0-9 ._-]+", "", (name or "").strip()).strip(" .")[:60]
         if not clean:
             return None, "give the project a name"
+        if clean in SKIP_DIRS:
+            return None, f"projects can't be called {clean}: pick another name"
         root = self.roots[0]
         folder = os.path.join(root, clean)
         if os.path.exists(folder):
