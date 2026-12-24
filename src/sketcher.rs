@@ -1823,7 +1823,9 @@ fn tool_click(app: &mut App, tool: Tool, p: DVec2, snp: Option<Snap>, h: Option<
         Tool::Offset => {
             let d = app.sketch.as_ref().unwrap().offset_dist * app.doc.units.scale();
             app.sk_checkpoint();
-            offset_selection(app, raw, d);
+            if !offset_selection(app, raw, d) {
+                app.sketch.as_mut().unwrap().undo.pop();
+            }
             app.after_sketch_edit();
         }
         Tool::Project => project_at(app, raw),
@@ -2020,6 +2022,12 @@ fn make_tangent_arc(app: &mut App, start: Id, end: DVec2, snp: Option<Snap>, con
     Ok(())
 }
 
+/// Degrees between the copies of a circular pattern over `total` degrees (either way round): a full
+/// turn has no copy on top of the original.
+fn pattern_step(total: f64, count: u32) -> f64 {
+    if (total.abs() - 360.0).abs() < 1e-9 { total / count.max(1) as f64 } else { total / (count.max(2) - 1) as f64 }
+}
+
 fn apply_pattern(app: &mut App, circular: bool, count: u32, a: f64, b: f64) {
     let sel: Vec<Sel> = app.sketch.as_ref().unwrap().sel.iter().copied().collect();
     let sk = app.sk().0.clone();
@@ -2033,8 +2041,7 @@ fn apply_pattern(app: &mut App, circular: bool, count: u32, a: f64, b: f64) {
     }
     let mut out = sk.clone();
     for k in 1..count.max(1) {
-        let step = if (a - 360.0).abs() < 1e-9 { a / count as f64 } else { a / (count.max(2) - 1) as f64 };
-        let deg = step * k as f64;
+        let deg = pattern_step(a, count) * k as f64;
         let off = DVec2::new(a, b) * units * k as f64;
         let xf = |p: DVec2| -> DVec2 {
             if circular {
@@ -2348,17 +2355,21 @@ fn fillet_corner(app: &mut App, pid: Id, r: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn offset_selection(app: &mut App, side: DVec2, d: f64) {
+fn offset_selection(app: &mut App, side: DVec2, d: f64) -> bool {
     let ids: Vec<Id> = app.sketch.as_ref().unwrap().sel.iter().filter_map(|s| if let Sel::Curve(c) = s { Some(*c) } else { None }).collect();
     if ids.is_empty() {
         app.flash("Select the curves to offset first", ToastKind::Info);
-        return;
+        return false;
     }
     let label = expr::trim(d / app.doc.units.scale(), 4);
     match offset_curves(app.sk().0, &ids, side, d, &label) {
         Ok(out) => *app.sk_mut() = out,
-        Err(e) => app.flash(e, ToastKind::Error),
+        Err(e) => {
+            app.flash(e, ToastKind::Error);
+            return false;
+        }
     }
+    true
 }
 
 /// One piece of an offset chain, in travel order.
@@ -2571,6 +2582,19 @@ fn offset_curves(sk: &Sketch, ids: &[Id], side: DVec2, d: f64, label: &str) -> R
                 }
             }
         }
+        // a piece shorter than its corners take away comes out back to front: the copy would cross itself
+        let sweep = |ctr: DVec2, s: DVec2, e: DVec2, ccw: bool| {
+            let (a0, a1) = if ccw { arc_angles(ctr, s, e) } else { arc_angles(ctr, e, s) };
+            a1 - a0
+        };
+        let turned = els.iter().zip(&new).any(|(old, new)| match (*old, *new) {
+            (OffEl::Line { s, e }, OffEl::Line { s: s2, e: e2 }) => (e - s).dot(e2 - s2) <= 0.0,
+            (OffEl::Arc { ctr, s, e, ccw, .. }, OffEl::Arc { s: s2, e: e2, .. }) => sweep(ctr, s2, e2, ccw) > sweep(ctr, s, e, ccw) + std::f64::consts::PI,
+            _ => false,
+        });
+        if turned {
+            return Err("The offset is too large for those curves: a side would vanish".into());
+        }
         // points: shared at trimmed corners
         let mut start_id: Vec<Option<Id>> = vec![None; n];
         let mut end_id: Vec<Option<Id>> = vec![None; n];
@@ -2655,7 +2679,10 @@ fn offset_curves(sk: &Sketch, ids: &[Id], side: DVec2, d: f64, label: &str) -> R
         match c.geom {
             Geom::Circle { c: cc, r } => {
                 let s = if (side - sk.pv(cc)).length() > r { 1.0 } else { -1.0 };
-                out.add_curve(Geom::Circle { c: cc, r: (r + d * s).max(1e-3) }, c.construction);
+                if r + d * s <= 1e-6 {
+                    return Err("The offset is larger than a circle's radius".into());
+                }
+                out.add_curve(Geom::Circle { c: cc, r: r + d * s }, c.construction);
             }
             _ => {
                 // free-form: offset the polyline along its normals, to the clicked side
