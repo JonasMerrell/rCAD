@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn a_newer_document_says_so() {
         let mut v = serde_json::to_value(Workspace::default()).unwrap();
-        v["studios"][0]["doc"]["features"] = serde_json::json!([{"id": 1, "name": "X", "suppressed": false, "op": {"FutureThing": {}}}]);
+        v["studios"][0]["doc"]["features"] = serde_json::json!([{"id": 1, "name": "X", "suppressed": false, "op": {"type": "FutureThing"}}]);
         let e = Workspace::from_json(&v.to_string()).unwrap_err();
         assert!(e.contains("FutureThing") && e.contains("newer rCAD") && e.len() < 200, "{e}");
         let whole = Workspace::default().to_json();
