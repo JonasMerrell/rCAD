@@ -942,6 +942,7 @@ pub fn outputs(p: &Pcb, job: &OutJob) -> Vec<(String, Vec<u8>)> {
 
 /// Run the job: a path ending .zip gets one ZIP of everything, any other path is a folder.
 pub fn run(p: &Pcb, job: &OutJob, path: &std::path::Path) -> Result<Vec<String>, String> {
+    p.check_footprints()?;
     let files = outputs(p, job);
     if files.is_empty() {
         return Err("the output job has nothing turned on".into());
