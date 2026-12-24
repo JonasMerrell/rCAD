@@ -25,7 +25,7 @@ use crate::cam_sim::Sim;
 use crate::cam_sim_cache::Fnv;
 
 /// Bump when the simulator's state or results change in a way the app version doesn't capture.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 /// The folder inside a build-cache folder.
 pub const SUB: &str = crate::cache_sync::CAM_OPS;
 const EXT: &str = "state.gz";
@@ -224,7 +224,7 @@ pub fn save_here(sim: &mut Sim) {
 pub fn links_key(path_key: u64, from: Option<glam::DVec3>) -> u64 {
     use std::hash::Hasher;
     let mut h = Fnv::default();
-    h.write(b"tighten_links 2");
+    h.write(b"tighten_links 3");
     h.write_u64(path_key);
     for x in from.map(|p| p.to_array()).into_iter().flatten() {
         h.write_u64(x.to_bits());

@@ -3323,7 +3323,7 @@ mod tests {
         let mut c = Cam::default();
         let t = tool(&mut c, ToolKind::Flat, 6.0);
         let r = 3.175;
-        let mut pb = Pb { tool: c.tool(t).unwrap(), moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 0.05, feed: 2400.0, plunge: 300.0, tabs_at: vec![] };
+        let mut pb = Pb { tool: c.tool(t).unwrap(), moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 0.05, feed: 2400.0, plunge: 300.0, leads: vec![] };
         let mut lv = Level { pb: &mut pb, z: 0.0, z_from: 3.0, r, step: 1.2, feed: 2400.0, fast: 3000.0, climb: true, helix: 2.5, slack: 0.0, blocking: Default::default(), hop: None };
         lv.clear(a, material, &vec![]);
         let e = crate::cam_contour::check(&pb.moves, None, material, 3.0, r, 0.05).unwrap();

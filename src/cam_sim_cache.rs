@@ -23,7 +23,7 @@ use crate::cam_stock::StockMap;
 
 /// Bump when the simulator's results change in a way the app version doesn't capture.
 // 3: the cutting model knows A36 / S235 / S275 (they were aluminium) and steel coatings warn
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 /// The folder inside a build-cache folder.
 pub const SUB: &str = crate::cache_sync::CAM_SIM;
 const EXT: &str = "sim.gz";
@@ -364,6 +364,7 @@ impl Bin for crate::cam_sim::EventKind {
             Probe => 7,
             Overload => 8,
             ChamferOverload => 9,
+            Free => 10,
         };
         k.put(w)
     }
@@ -380,6 +381,7 @@ impl Bin for crate::cam_sim::EventKind {
             7 => Probe,
             8 => Overload,
             9 => ChamferOverload,
+            10 => Free,
             _ => return None,
         })
     }
