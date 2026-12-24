@@ -647,13 +647,60 @@ fn expand(sys: &System, x: &[f64], nn: usize) -> Vec<f64> {
 
 // ---------------------------------------------------------------- results
 
-/// Stresses averaged at the nodes: [xx, yy, zz, xy, yz, zx] (MPa).
-/// `mats`: each part's material (`mesh.body`), else `mat`.
-pub fn nodal_stress(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], u: &[f64]) -> Vec<[f32; 6]> {
-    let mut acc = vec![[0.0f64; 6]; mesh.nodes.len()];
-    let mut cnt = vec![0u32; mesh.nodes.len()];
+/// Which parts (`mats`, by `mesh.body` number) share a material, for averaging at the nodes: bonded parts of
+/// different stiffness carry different stresses either side of their joint, so each material's stress there
+/// is averaged on its own. The walls and infill blends of printed parts count as one material. None when
+/// everything averages together.
+fn material_groups(mats: &[Elastic]) -> Option<Vec<u32>> {
+    let same = |a: &Elastic, b: &Elastic| match (&a.layer, &b.layer) {
+        (Some(_), Some(_)) => true,
+        (None, None) => a.e == b.e && a.nu == b.nu && a.yield_mpa == b.yield_mpa,
+        _ => false,
+    };
+    let g: Vec<u32> = mats.iter().map(|m| mats.iter().position(|q| same(m, q)).unwrap_or(0) as u32).collect();
+    g.iter().any(|x| *x != 0).then_some(g)
+}
+
+/// Sums of N values per node, kept apart by material group where groups meet.
+struct NodeSums<const N: usize> {
+    /// The first group seen at each node.
+    first: Vec<(u32, [f64; N], u32)>,
+    /// Any other groups there, by (node, group).
+    more: std::collections::BTreeMap<(u32, u32), ([f64; N], u32)>,
+}
+
+impl<const N: usize> NodeSums<N> {
+    fn new(nodes: usize) -> Self {
+        NodeSums { first: vec![(0, [0.0; N], 0); nodes], more: Default::default() }
+    }
+
+    fn add(&mut self, node: u32, group: u32, v: &[f64; N]) {
+        let f = &mut self.first[node as usize];
+        if f.2 == 0 {
+            f.0 = group;
+        }
+        let (sum, n) = if f.0 == group { (&mut f.1, &mut f.2) } else {
+            let m = self.more.entry((node, group)).or_insert(([0.0; N], 0));
+            (&mut m.0, &mut m.1)
+        };
+        sum.iter_mut().zip(v).for_each(|(s, x)| *s += x);
+        *n += 1;
+    }
+
+    /// The average of each group at each node: (node, group, average).
+    fn averages(&self) -> impl Iterator<Item = (usize, u32, [f64; N])> + '_ {
+        let mean = |s: &[f64; N], n: u32| s.map(|v| v / n.max(1) as f64);
+        let first = self.first.iter().enumerate().map(move |(i, (g, s, n))| (i, *g, mean(s, *n)));
+        first.chain(self.more.iter().map(move |((i, g), (s, n))| (*i as usize, *g, mean(s, *n))))
+    }
+}
+
+/// Every element's stress at its nodes, summed at each node by material group.
+fn stress_sums(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], groups: Option<&[u32]>, u: &[f64]) -> NodeSums<6> {
+    let mut acc = NodeSums::new(mesh.nodes.len());
     for (ei, e) in mesh.tets.iter().enumerate() {
         let m = mat_at(mesh, mats, mat, ei);
+        let group = groups.and_then(|g| g.get(mesh.body[ei] as usize)).copied().unwrap_or(0);
         let x = coords(mesh, e);
         for (k, l) in NODE_L.iter().enumerate() {
             let Some((g, _)) = grads(&x, *l) else { continue };
@@ -667,29 +714,57 @@ pub fn nodal_stress(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], u: &[f64]) -> 
                     }
                 }
             }
-            let s = m.stress(&h);
-            let n = e[k] as usize;
-            for c in 0..6 {
-                acc[n][c] += s[c];
-            }
-            cnt[n] += 1;
+            acc.add(e[k], group, &m.stress(&h));
         }
     }
-    acc.iter().zip(&cnt).map(|(s, c)| s.map(|v| (v / (*c).max(1) as f64) as f32)).collect()
+    acc
+}
+
+/// Stresses averaged at the nodes: [xx, yy, zz, xy, yz, zx] (MPa). Where parts of different materials are
+/// bonded, the stress of the one with the larger von Mises stress there.
+/// `mats`: each part's material (`mesh.body`), else `mat`.
+pub fn nodal_stress(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], u: &[f64]) -> Vec<[f32; 6]> {
+    let acc = stress_sums(mesh, mat, mats, material_groups(mats).as_deref(), u);
+    let mut out = vec![[0.0f32; 6]; mesh.nodes.len()];
+    for (i, _, s) in acc.averages() {
+        let s = s.map(|v| v as f32);
+        if von_mises(&s) >= von_mises(&out[i]) {
+            out[i] = s;
+        }
+    }
+    out
+}
+
+/// Where parts of different materials are bonded: at each node the largest failure index of the materials
+/// meeting there, each judged by its own stress, with that material's von Mises stress (MPa). None when the
+/// parts are all of one material.
+pub fn material_failure(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], u: &[f64]) -> Option<Vec<(f64, f32)>> {
+    let groups = material_groups(mats)?;
+    let mut out = vec![(0.0f64, 0.0f32); mesh.nodes.len()];
+    for (i, g, s) in stress_sums(mesh, mat, mats, Some(&groups), u).averages() {
+        let s = s.map(|v| v as f32);
+        let f = mats[g as usize].failure_index(&s);
+        if f > out[i].0 {
+            out[i] = (f, von_mises(&s));
+        }
+    }
+    Some(out)
 }
 
 /// Failure index (see `Elastic::failure_index`) at each node: every element's own stress there against
 /// its own material, averaged over the elements around the node (as stresses are; the worst of them would
 /// checkerboard where walls and infill meet). Elements of a material with no strength (the core of a
-/// print with no infill: hollow) are left out.
+/// print with no infill: hollow) are left out. A solid part bonded to a printed one (a metal insert) is
+/// averaged on its own, and the worse of the two counts.
 pub fn element_failure(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], u: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0f64; mesh.nodes.len()];
-    let mut cnt = vec![0u32; mesh.nodes.len()];
+    let groups = material_groups(mats).filter(|_| mats.iter().any(|m| m.layer.is_some()));
+    let mut acc = NodeSums::new(mesh.nodes.len());
     for (ei, e) in mesh.tets.iter().enumerate() {
         let m = mat_at(mesh, mats, mat, ei);
         if !(m.yield_mpa > 0.0) {
             continue;
         }
+        let group = groups.as_ref().and_then(|g| g.get(mesh.body[ei] as usize)).copied().unwrap_or(0);
         let x = coords(mesh, e);
         for (k, l) in NODE_L.iter().enumerate() {
             let Some((g, _)) = grads(&x, *l) else { continue };
@@ -703,12 +778,14 @@ pub fn element_failure(mesh: &Mesh, mat: &Elastic, mats: &[Elastic], u: &[f64]) 
                 }
             }
             let s = m.stress(&h).map(|v| v as f32);
-            let n = e[k] as usize;
-            out[n] += m.failure_index(&s);
-            cnt[n] += 1;
+            acc.add(e[k], group, &[m.failure_index(&s)]);
         }
     }
-    out.iter().zip(&cnt).map(|(f, c)| f / (*c).max(1) as f64).collect()
+    let mut out = vec![0.0f64; mesh.nodes.len()];
+    for (i, _, [f]) in acc.averages() {
+        out[i] = out[i].max(f);
+    }
+    out
 }
 
 pub fn von_mises(s: &[f32; 6]) -> f32 {
@@ -975,6 +1052,65 @@ pub fn is_rigid_motion(mesh: &Mesh, comps: &[u32], u: &[f64]) -> bool {
         }
     }
     resid < 1e-6 * total
+}
+
+/// Whether the supports stop every connected part of the mesh from moving as a whole. If not: a point in
+/// the middle of one they don't stop, and whether they hold it at all.
+pub fn loose_part(p: &Problem) -> Option<(DVec3, bool)> {
+    let mesh = p.mesh;
+    let comps = components(mesh);
+    let mut used = vec![false; mesh.nodes.len()];
+    mesh.tets.iter().flatten().for_each(|n| used[*n as usize] = true);
+    let mut groups: std::collections::BTreeMap<u32, (DVec3, DVec3)> = Default::default();
+    for (i, c) in comps.iter().enumerate().filter(|(i, _)| used[*i]) {
+        let b = groups.entry(*c).or_insert((mesh.nodes[i], mesh.nodes[i]));
+        *b = (b.0.min(mesh.nodes[i]), b.1.max(mesh.nodes[i]));
+    }
+    // what the held directions leave of the six rigid motions, per connected part
+    let mut gram: std::collections::BTreeMap<u32, [[f64; 6]; 6]> = Default::default();
+    let mut hold = |n: u32, d: DVec3| {
+        let c = comps[n as usize];
+        let Some((lo, hi)) = groups.get(&c) else { return };
+        let r = (mesh.nodes[n as usize] - (*lo + *hi) / 2.0) / (*hi - *lo).length().max(1e-12);
+        let m = r.cross(d);
+        let row = [d.x, d.y, d.z, m.x, m.y, m.z];
+        let g = gram.entry(c).or_default();
+        for i in 0..6 {
+            for j in 0..6 {
+                g[i][j] += row[i] * row[j];
+            }
+        }
+    };
+    for f in &p.fixes {
+        match f {
+            Fix::Fixed(nodes) => nodes.iter().for_each(|n| [DVec3::X, DVec3::Y, DVec3::Z].into_iter().for_each(|d| hold(*n, d))),
+            Fix::Roller(nodes) => nodes.iter().for_each(|(n, d)| hold(*n, d.normalize_or_zero())),
+        }
+    }
+    groups.iter().find_map(|(c, (lo, hi))| {
+        let g = gram.get(c);
+        (!g.is_some_and(|g| full_rank(*g))).then(|| ((*lo + *hi) / 2.0, g.is_some()))
+    })
+}
+
+/// Whether a symmetric positive semidefinite 6 × 6 matrix has no (nearly) zero direction, by elimination
+/// with the largest pivot left.
+fn full_rank(mut a: [[f64; 6]; 6]) -> bool {
+    let scale = (0..6).map(|i| a[i][i]).fold(0.0, f64::max);
+    let mut left: Vec<usize> = (0..6).collect();
+    while let Some(k) = (0..left.len()).max_by(|x, y| a[left[*x]][left[*x]].total_cmp(&a[left[*y]][left[*y]])) {
+        let p = left.swap_remove(k);
+        if !(a[p][p] > 1e-10 * scale) {
+            return false;
+        }
+        for &i in &left {
+            let f = a[i][p] / a[p][p];
+            for j in 0..6 {
+                a[i][j] -= f * a[p][j];
+            }
+        }
+    }
+    true
 }
 
 /// Solve a small symmetric system by Gaussian elimination with partial pivoting (directions it does
