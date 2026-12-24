@@ -3501,10 +3501,16 @@ impl App {
     pub fn solve_sketches(&mut self) {
         let (vars, _) = self.doc.var_values();
         let env = crate::expr::Env { vars: &vars, units: self.doc.units };
+        let mut stuck: Vec<String> = vec![];
         for f in &mut self.doc.features {
             if let Op::Sketch { sketch, .. } = &mut f.op {
-                sketch.solve(&env, &[]);
+                if !sketch.solve(&env, &[]).ok {
+                    stuck.push(f.name.clone());
+                }
             }
+        }
+        if !stuck.is_empty() {
+            self.flash(format!("{} can't be solved at these sizes and keeps its last shape: its constraints conflict", stuck.join(", ")), ToastKind::Error);
         }
     }
 

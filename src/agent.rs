@@ -210,6 +210,7 @@ impl Session {
             h.finish()
         };
         let cur = self.cur;
+        let mut unsolved: Vec<(FeatId, String)> = vec![];
         for f in &mut self.doc.features {
             if let Op::Sketch { sketch, .. } = &mut f.op {
                 if self.solved.get(&(cur, f.id)) == Some(&stamp(sketch)) {
@@ -220,6 +221,7 @@ impl Session {
                     self.solved.insert((cur, f.id), stamp(sketch));
                 } else {
                     self.solved.remove(&(cur, f.id));
+                    unsolved.push((f.id, "its constraints conflict at these sizes, so it keeps its last solved shape".into()));
                 }
             }
         }
@@ -233,6 +235,13 @@ impl Session {
         for f in &mut self.doc.features {
             if let (Op::Sketch { frame, .. }, Some(fr)) = (&mut f.op, self.result.frames.get(&f.id)) {
                 *frame = *fr;
+            }
+        }
+        // a sketch left behind by its dimensions is a failed feature: the parts built from it are not the
+        // size the variables say
+        for (id, e) in unsolved {
+            if let Some(f) = self.result.features.iter_mut().find(|f| f.id == id) {
+                f.error.get_or_insert(e);
             }
         }
         // persistent names of the faces and edges features refer to, so later changes keep them
