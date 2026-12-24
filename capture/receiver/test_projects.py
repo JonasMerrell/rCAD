@@ -1021,6 +1021,18 @@ class ProjectsTest(unittest.TestCase):
         path = os.path.join(os.path.realpath(self.projects_dir), "Bracket", "bracket.json")
         self.assertIn(["sync", "--doc", path, "--message", "Saved from rCAD on WINPC rm -rf"], calls)
 
+    def test_saves_in_the_same_instant_have_their_own_etags(self):
+        p, at = os.path.join(self.tmp, "same.json"), time.time_ns()
+        ps = rp.Projects.__new__(rp.Projects)
+        ps.hash_cache = {}
+
+        def tag(text):
+            with open(p, "w") as f:
+                f.write(text)
+            os.utime(p, ns=(at, at))
+            return ps.etag(p)
+        self.assertNotEqual(tag("41"), tag("42"))
+
     def test_ping_says_files_work(self):
         st, res = self.req("GET", "/api/ping")
         self.assertTrue(res["files"])

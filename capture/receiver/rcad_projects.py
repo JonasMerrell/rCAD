@@ -1213,11 +1213,14 @@ class Projects:
     # ---------------------------------------------------------------- files (desktop rCAD on another computer)
 
     def etag(self, path):
-        """The sha256 of a file (hex), kept while its mtime and size stay the same; None if it is gone."""
+        """The sha256 of a file (hex), kept while its mtime and size stay the same; None if it is gone.
+        Not kept while the file is seconds old: another save of the same size right after it can carry
+        the same mtime, and would pass for this one."""
         try:
             st = os.stat(path)
         except OSError:
             return None
+        settled = time.time() - st.st_mtime >= 2
         hit = self.hash_cache.get(path)
         if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
             return hit[2]
@@ -1228,7 +1231,8 @@ class Projects:
                     h.update(chunk)
         except OSError:
             return None
-        self.hash_cache[path] = (st.st_mtime_ns, st.st_size, h.hexdigest())
+        if settled:
+            self.hash_cache[path] = (st.st_mtime_ns, st.st_size, h.hexdigest())
         return h.hexdigest()
 
     def side_file(self, path, rel):
