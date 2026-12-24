@@ -1132,8 +1132,10 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
     let pal = crate::theme::pal();
     // below the view cube when there is room, else beside it, so it never covers the cube
     let below = rect.top() + 8.0 + 162.0 + 6.0;
-    let pos = if rect.height() >= below - rect.top() + 300.0 {
-        egui::pos2(rect.right() - 46.0, (rect.center().y - 120.0).max(below))
+    // fourteen buttons and the frame
+    let tall = 14.0 * 30.0 + 8.0;
+    let pos = if rect.bottom() >= below + tall + 8.0 {
+        egui::pos2(rect.right() - 46.0, (rect.center().y - 120.0).max(below).min(rect.bottom() - tall - 8.0))
     } else {
         egui::pos2(rect.right() - 150.0 - 8.0 - 50.0, rect.top() + 8.0)
     };
