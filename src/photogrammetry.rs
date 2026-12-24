@@ -449,6 +449,9 @@ pub struct Reconstruction {
 #[serde(default)]
 struct State {
     photos: Vec<String>,
+    /// Their file sizes, to notice photos replaced under the same names (empty in older runs:
+    /// taken as unchanged).
+    sizes: Vec<u64>,
     method: String,
     quality: String,
     /// Depth-map size (0 in runs from before it was a choice: taken as unchanged).
@@ -486,6 +489,9 @@ fn default_rate(key: &str) -> f64 {
 }
 
 fn timings_file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None; // the tests' stand-in for COLMAP mustn't teach the user's estimates
+    }
     config_file().map(|p| p.with_file_name("photogrammetry-timings.json"))
 }
 
@@ -786,6 +792,8 @@ pub fn run(job: &Job, tools: &Tools, progress: &Sender<Progress>, cancel: &Arc<A
     let state_path = w.join("state.json");
     let mut state: State = std::fs::read_to_string(&state_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let (m, q, ds) = (format!("{method:?}"), format!("{:?}", job.quality), job.depth_size());
+    let sizes: Vec<u64> = photos.iter().map(|p| std::fs::metadata(job.photos.join(p)).map(|m| m.len()).unwrap_or(0)).collect();
+    let replaced = state.photos == photos && !state.sizes.is_empty() && state.sizes != sizes;
     let old_solve = state.done.iter().find(|d| SOLVES.contains(&d.as_str())).cloned();
     log.line(&format!(
         "\n== {}: rCAD run on {} photos: {}, quality {}, depth maps at {ds} px, {}, {}",
@@ -800,6 +808,8 @@ pub fn run(job: &Job, tools: &Tools, progress: &Sender<Progress>, cancel: &Arc<A
         "first run on these photos".to_string()
     } else if state.photos != photos {
         format!("the photos changed ({} before, {} now): starting again", state.photos.len(), photos.len())
+    } else if replaced {
+        "some photos were replaced by others of the same name: starting again".to_string()
     } else if old_solve.as_deref().is_some_and(|o| o != solve_name) {
         format!("the camera solve changed ({} before, {solve_name} now): solving the cameras again", old_solve.clone().unwrap_or_default())
     } else if state.method != m || state.quality != q || (state.dense_size != 0 && state.dense_size != ds) {
@@ -815,12 +825,14 @@ pub fn run(job: &Job, tools: &Tools, progress: &Sender<Progress>, cancel: &Arc<A
         }
         format!("the dense settings changed ({}): keeping the cameras, redoing the dense surface", what.join(", "))
     } else if let Some(last) = state.done.last() {
-        if state.done.len() >= steps.len() { "everything was done already: reading the result".to_string() } else { format!("carrying on after \"{last}\"") }
+        if state.done.len() >= steps.len() && !w.join("dense").join("mesh.ply").is_file() {
+            "the mesh is gone: keeping the cameras, redoing the dense surface".to_string()
+        } else if state.done.len() >= steps.len() { "everything was done already: reading the result".to_string() } else { format!("carrying on after \"{last}\"") }
     } else {
         "starting again (no step had finished)".to_string()
     };
     log.line(&format!("   why: {why}"));
-    if state.photos != photos {
+    if state.photos != photos || replaced {
         // new or changed photos: start again (the database would mix old and new)
         state = State::default();
         let _ = std::fs::remove_file(w.join("database.db"));
@@ -831,15 +843,26 @@ pub fn run(job: &Job, tools: &Tools, progress: &Sender<Progress>, cancel: &Arc<A
         state.report = None;
         let _ = std::fs::remove_dir_all(w.join("sparse"));
         let _ = std::fs::remove_dir_all(w.join("dense"));
-    } else if state.method != m || state.quality != q || (state.dense_size != 0 && state.dense_size != ds) {
+    } else if state.method != m
+        || state.quality != q
+        || (state.dense_size != 0 && state.dense_size != ds)
+        || (state.done.len() >= steps.len() && !w.join("dense").join("mesh.ply").is_file())
+    {
         // the cameras still hold; redo the dense part
         state.done.retain(|d| ["Finding features", "Matching photos"].contains(&d.as_str()) || SOLVES.contains(&d.as_str()));
         let _ = std::fs::remove_dir_all(w.join("dense"));
     }
     state.photos = photos.clone();
+    state.sizes = sizes;
     state.method = m;
     state.quality = q;
     state.dense_size = ds;
+    let save = |state: &State| {
+        let _ = std::fs::write(&state_path, serde_json::to_string_pretty(state).unwrap_or_default());
+    };
+    // now, not after the next step: a run stopped before that would leave a state saying that
+    // what was just deleted is done
+    save(&state);
     if groups.len() > 1 {
         log.note(
             progress,
@@ -866,9 +889,6 @@ pub fn run(job: &Job, tools: &Tools, progress: &Sender<Progress>, cancel: &Arc<A
         duration_text(est.iter().map(|e| e.1).sum())
     ));
     let _ = progress.send(Progress::Plan(est));
-    let save = |state: &State| {
-        let _ = std::fs::write(&state_path, serde_json::to_string_pretty(state).unwrap_or_default());
-    };
     let started = std::time::Instant::now();
     for (i, s) in steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1571,6 +1591,52 @@ mod tests {
         assert_eq!(duration_text(3300.0), "55 min");
         assert_eq!(duration_text(3900.0), "1 h 5 min");
         assert_eq!(duration_text(40.0), "40 s");
+    }
+
+    /// A stand-in for COLMAP: writes what each step should leave, and one line per call to calls.txt.
+    #[cfg(unix)]
+    fn fake_colmap(d: &Path) -> Tools {
+        use std::os::unix::fs::PermissionsExt;
+        photo_mesh::write_model(&d.join("model"), &model(&["a.jpg", "b.jpg", "c.jpg"]));
+        let p = d.join("colmap");
+        let script = format!(
+            "#!/bin/sh\ncmd=$1\necho $cmd >> '{0}/calls.txt'\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output_path ] && out=$2; shift; done\n\
+             case $cmd in mapper) cp -r '{0}/model' \"$out/0\";; image_undistorter) mkdir -p \"$out/sparse\" \"$out/images\";; delaunay_mesher) echo ply > \"$out\";; esac\n",
+            d.display()
+        );
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Tools { colmap: Some(p), ..Default::default() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rerun_never_trusts_what_is_gone_or_replaced() {
+        let d = temp("rerun");
+        let tools = fake_colmap(&d);
+        let photos = d.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        for n in ["a.jpg", "b.jpg", "c.jpg"] {
+            std::fs::write(photos.join(n), jpeg(64, 48, None)).unwrap();
+        }
+        let job = |quality| Job { photos: photos.clone(), method: Method::Sparse, quality, gpu: false, glomap: false, dense_size: None };
+        let go = |quality, stop: bool| {
+            let _ = std::fs::remove_file(d.join("calls.txt"));
+            let r = run(&job(quality), &tools, &std::sync::mpsc::channel().0, &Arc::new(AtomicBool::new(stop)));
+            (r.map(|r| r.mesh.is_file()), std::fs::read_to_string(d.join("calls.txt")).unwrap_or_default().lines().count())
+        };
+        assert_eq!(go(Quality::Normal, false), (Ok(true), 5));
+        assert_eq!(go(Quality::Normal, false), (Ok(true), 0));
+        // other settings, stopped at once, and back again: the surface was deleted meanwhile
+        assert_eq!(go(Quality::Fast, true), (Err("stopped".into()), 0));
+        assert_eq!(go(Quality::Normal, false), (Ok(true), 2));
+        // the dense folder deleted to save space
+        std::fs::remove_dir_all(photos.join("rcad-scan/dense")).unwrap();
+        assert_eq!(go(Quality::Normal, false), (Ok(true), 2));
+        // another photo under the same name
+        std::fs::write(photos.join("b.jpg"), jpeg(64, 48, Some(1))).unwrap();
+        assert_eq!(go(Quality::Normal, false), (Ok(true), 5));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
