@@ -306,6 +306,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let kind = f.op.kind();
     let name = f.name.clone();
     let error = app.errors.get(&fid).cloned();
+    let note = app.feature_note(fid);
     let rect = app.viewport_rect;
     let phone = app.phone;
     let mut op = f.op.clone();
@@ -839,6 +840,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 if let Some(e) = &error {
                     ui.add_space(4.0);
                     ui.label(RichText::new(e).color(theme::error_soft()));
+                } else if let Some(n) = &note {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(n).color(theme::warn()));
                 }
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("{} · Enter to accept, Esc to cancel", hint_for(kind))).color(theme::muted()).size(12.0));

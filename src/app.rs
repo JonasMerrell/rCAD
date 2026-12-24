@@ -798,12 +798,22 @@ impl App {
         true
     }
 
+    /// What a feature that did build has to say, as last built (a cut that removes nothing).
+    pub fn feature_note(&self, id: doc::FeatId) -> Option<String> {
+        self.result.features.iter().find(|f| f.id == id).and_then(|f| f.note.clone())
+    }
+
     pub fn dialog_ok(&mut self) {
         if let Some(d) = self.dialog.take() {
             if let Some(e) = self.errors.get(&d.feature) {
                 self.flash(format!("{}: {e}", self.doc.feature(d.feature).map(|f| f.name.clone()).unwrap_or_default()), ToastKind::Error);
-            } else if d.is_new {
-                self.hide_used_sketches(d.feature);
+            } else {
+                if let Some(n) = self.feature_note(d.feature) {
+                    self.flash(format!("{}: {n}", self.doc.feature(d.feature).map(|f| f.name.clone()).unwrap_or_default()), ToastKind::Info);
+                }
+                if d.is_new {
+                    self.hide_used_sketches(d.feature);
+                }
             }
         }
         self.picks.clear();
@@ -2783,12 +2793,16 @@ impl App {
             rows.push((i, egui::Rangef::new(ui.cursor().top(), ui.cursor().top() + 24.0)));
             let picked = self.picks.iter().any(|r| matches!(r, Ref::FeaturePlane { feature } if *feature == id));
             let err = self.errors.get(&id).cloned();
+            let note = if err.is_none() { self.feature_note(id) } else { None };
             // left out by the view filter or an isolation: greyed, but its eye keeps its own setting
             let resp = tree_row(ui, 0, f.op.kind(), &f.name, picked || editing, i >= rb, f.suppressed, f.hidden || self.feature_filtered(f), err.as_deref());
+            if note.is_some() {
+                ui.painter().text(egui::pos2(resp.rect.right() - 8.0, resp.rect.center().y), egui::Align2::RIGHT_CENTER, "!", egui::FontId::proportional(13.0), theme::warn());
+            }
             if matches!(f.op, Op::Sketch { .. } | Op::Plane { .. } | Op::Helix { .. }) && eye_toggle(ui, &resp, resp.rect.right() - 12.0, f.hidden, ("feat-eye", id)) {
                 action = Some(("hide", id));
             }
-            let resp = resp.on_hover_text(match &err {
+            let resp = resp.on_hover_text(match err.as_ref().or(note.as_ref()) {
                 Some(e) => format!("{}: {e}", f.name),
                 None => "Double-click to edit · right-click for options".into(),
             });

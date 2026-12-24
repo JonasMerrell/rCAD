@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::doc::{BoolOp, Document, EndType, Op};
+use crate::doc::{BoolOp, BooleanKind, Document, EndType, Op};
 use crate::kernel::RebuildResult;
 
 /// Bump when the kernel's output changes in a way the app version doesn't capture.
@@ -113,8 +113,9 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
 /// app version and [`FORMAT`]: the studios with none keep the entries they have.
 fn revisions(doc: &Document) -> String {
     let mut out = String::new();
-    // 1: the largest piece of a part cut in several keeps its id
-    let cuts = |op: &Op| matches!(op, Op::Hole { .. }) || op.bool_op().is_some_and(|b| matches!(b, BoolOp::Remove | BoolOp::Intersect));
+    // 1: the largest piece of a part cut in several keeps its id, and a cut or split that removes nothing (or
+    // a whole part) says so
+    let cuts = |op: &Op| matches!(op, Op::Hole { .. } | Op::Split { .. } | Op::Boolean { kind: BooleanKind::Subtract, .. }) || op.bool_op().is_some_and(|b| matches!(b, BoolOp::Remove | BoolOp::Intersect));
     if doc.features.iter().any(|f| cuts(&f.op)) {
         out += "\ncuts 1";
     }
@@ -546,6 +547,8 @@ mod tests {
             with("extrude", &[("op", "remove".into())]),
             with("revolve", &[("op", "intersect".into())]),
             with("hole", &[]),
+            with("split", &[]),
+            with("boolean", &[("kind", "subtract".into())]),
             with("shell", &[]),
             with("extrude", &[("draft", "3".into()), ("end", "symmetric".into())]),
             with("extrude", &[("draft", "3".into()), ("second", true.into())]),

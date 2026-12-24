@@ -102,6 +102,9 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   `new_errors`, MCP marks it `isError`, and `run` counts the step as failed.
   Pass `"rollback": true` to undo the whole call instead. A call that fails
   outright changes nothing.
+- A feature that builds but probably isn't what was meant is in `warnings` with
+  `"kind": "note"`, the feature and a message: a cut that removes nothing or a
+  whole part, a split whose plane misses. It isn't an error.
   A sketch whose constraints can't all be met counts as failing too (it keeps its
   earlier shape).
   A `batch` that stopped at a failing call (`stopped_at`) counts as failed; the

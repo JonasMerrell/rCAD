@@ -446,3 +446,74 @@ fn a_shell_that_breaks_the_part_is_an_error() {
     assert_eq!(last_error(&r), None);
     assert!((volumes(&r)[0] - 13744.6104).abs() < 1e-3, "{:?}", volumes(&r));
 }
+
+fn last_note(r: &RebuildResult) -> String {
+    r.features.last().unwrap().note.clone().unwrap_or_default()
+}
+
+/// A cut that misses, or that takes a whole part, built without a word. It still builds, with a note.
+#[test]
+fn cuts_that_remove_nothing_or_everything_say_so() {
+    // two cubes, 0..20 and 40..60 along x
+    let two = || {
+        let mut doc = cube();
+        let s = sketch(&mut doc, top(), &[[40.0, 0.0, 60.0, 20.0]], &[]);
+        add(&mut doc, "extrude", json!({"profiles": [region(s, 50.0, 10.0)], "depth": "20", "op": "new"}));
+        doc
+    };
+    let cut = |mut doc: Document, rect: [f64; 4], op: &str, end: &str| {
+        let s = sketch(&mut doc, top(), &[rect], &[]);
+        let at = region(s, (rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
+        add(&mut doc, "extrude", json!({"profiles": [at], "depth": "20", "op": op, "end": end}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        r
+    };
+    for end in ["blind", "symmetric", "through_all"] {
+        // beside both (within their box or not), then an ordinary one
+        for rect in [[100.0, 0.0, 110.0, 20.0], [25.0, 0.0, 35.0, 20.0], [20.0, 0.0, 40.0, 20.0]] {
+            let r = cut(two(), rect, "remove", end);
+            assert!(last_note(&r).contains("removes nothing"), "{end} {rect:?}: {:?}", r.features);
+            assert_eq!(volumes(&r), vec![8000.0, 8000.0]);
+        }
+        let r = cut(two(), [5.0, 5.0, 10.0, 10.0], "remove", end);
+        assert_eq!(last_note(&r), "", "{end}");
+        // (a part cut in two, and one trimmed: no more faces than before)
+        assert_eq!(last_note(&cut(two(), [8.0, -5.0, 10.0, 25.0], "remove", end)), "");
+        assert_eq!(last_note(&cut(two(), [-5.0, -5.0, 5.0, 25.0], "remove", end)), "");
+    }
+    // all of one part, by its name, and of every part
+    let r = cut(two(), [35.0, -5.0, 65.0, 25.0], "remove", "through_all");
+    assert_eq!(last_note(&r), "this removes all of Part 2");
+    assert_eq!(volumes(&r), vec![8000.0]);
+    let mut named = two();
+    named.parts.insert(crate::doc::body_key((4, 0)), crate::doc::PartProps { name: Some("Lid".into()), ..Default::default() });
+    assert_eq!(last_note(&cut(named, [35.0, -5.0, 65.0, 25.0], "intersect", "blind")), "this removes all of Part 1");
+    let r = cut(two(), [-5.0, -5.0, 65.0, 25.0], "remove", "through_all");
+    assert!(last_note(&r).contains("removes everything"), "{:?}", r.features);
+    assert!(r.bodies.is_empty());
+
+    // a hole beside the parts, a split that misses, a subtraction that doesn't reach
+    let mut doc = cube();
+    let mut sk = Sketch::default();
+    let p = sk.add_point(DVec2::new(100.0, 10.0));
+    let s = doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])).unwrap(), sketch: sk, frame: Frame::TOP });
+    add(&mut doc, "hole", json!({"points": [{"kind": "sketch_point", "sketch": s, "point": p}], "diameter": "5", "through": true}));
+    assert!(last_note(&build(&doc)).contains("removes nothing"));
+    let body = |f: u64| json!({"kind": "body", "body": [f, 0]});
+    let mut doc = two();
+    let p = add(&mut doc, "plane", json!({"base": top(), "offset": "30"}));
+    add(&mut doc, "split", json!({"target": body(2), "plane": {"kind": "feature_plane", "feature": p}}));
+    assert!(last_note(&build(&doc)).contains("splits nothing"));
+    let mut doc = two();
+    add(&mut doc, "boolean", json!({"kind": "subtract", "target": body(2), "tools": [body(4)]}));
+    let r = build(&doc);
+    assert!(last_note(&r).contains("removes nothing"), "{:?}", r.features);
+
+    // a later build that carries on after it still has the note, one without it none; results without a
+    // note are written as they were
+    add(&mut doc, "plane", json!({"base": top(), "offset": "30"}));
+    let r = build(&doc);
+    assert!(r.features.iter().any(|f| f.note.is_some()) && last_note(&r).is_empty());
+    assert_eq!(serde_json::to_string(r.features.last().unwrap()).unwrap(), format!(r#"{{"id":{},"error":null}}"#, r.features.last().unwrap().id));
+}

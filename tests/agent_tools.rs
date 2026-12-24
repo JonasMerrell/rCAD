@@ -363,3 +363,16 @@ fn binary_stl_is_as_fine_as_the_text_one() {
         assert!(v < round * 1.0001 && v > round * (1.0 - 0.02 / radius), "{v} of {round}");
     }
 }
+
+/// A cut that misses builds, and its result says that it did nothing.
+#[test]
+fn a_cut_that_misses_is_in_the_warnings() {
+    let mut m = Mcp::start("miss");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": "top"}));
+    m.ok("sketch_add", json!({"sketch_id": 3, "items": [{"type": "circle", "center": [100, 0], "radius": 2}]}));
+    let v = m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 3}], "depth": 5, "op": "remove"}}));
+    assert!(v.get("ok") != Some(&json!(false)) && v["errors"] == json!([]), "{v}");
+    let w = &v["warnings"][0];
+    assert!(w["feature"] == 4 && w["kind"] == "note" && w["message"].as_str().unwrap().contains("removes nothing"), "{v}");
+}

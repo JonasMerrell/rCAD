@@ -154,6 +154,9 @@ pub struct CurveMesh {
 pub struct FeatureStatus {
     pub id: FeatId,
     pub error: Option<String>,
+    /// Something the user should know about a feature that did build (a cut that removed nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -296,6 +299,19 @@ pub struct Model<'a> {
     /// than one tool at a time: from there on faces are merged whatever their order. Without one, everything
     /// is built just as it always was.
     at_once: bool,
+    /// What the feature being built has cut so far.
+    cut: Option<Cut>,
+    /// Something else to say about it (see `FeatureStatus::note`).
+    note: Option<String>,
+}
+
+/// What a feature that cuts did to the parts, for `FeatureStatus::note`.
+#[derive(Default)]
+struct Cut {
+    /// It removed something.
+    removed: bool,
+    /// The parts it left nothing of, by name.
+    gone: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -364,6 +380,8 @@ impl<'a> Model<'a> {
             updates: Default::default(),
             file_props: HashMap::new(),
             at_once: false,
+            cut: None,
+            note: None,
         }
     }
 
@@ -672,6 +690,7 @@ impl<'a> Model<'a> {
                 }
                 let mut out: Vec<Body> = vec![];
                 let before: Vec<BodyId> = self.bodies.iter().map(|b| b.id).collect();
+                let mut log = self.cut.take().unwrap_or_default();
                 for b in std::mem::take(&mut self.bodies) {
                     // a cut that misses leaves the body as it was (checked by the cut itself:
                     // a separate overlap test costs as much as the cut on large parts)
@@ -687,6 +706,10 @@ impl<'a> Model<'a> {
                     let r = if op == BoolOp::Remove { occ::cut(&b.shape, &tool)? } else { occ::common(&b.shape, &tool)? };
                     let mut k = 0;
                     let mut pieces = solids_of(&r);
+                    if pieces.is_empty() {
+                        log.gone.push(self.part_name(b.id, &before));
+                    }
+                    log.removed = log.removed || op == BoolOp::Intersect || pieces.len() != solids_of(&b.shape).len() || cut_into(&b.shape, &r);
                     // the largest piece stays the part (its name, colour, and what refers to it)
                     let main = main_piece(&pieces);
                     if main > 0 {
@@ -710,9 +733,33 @@ impl<'a> Model<'a> {
                     }
                 }
                 self.bodies = out;
+                self.cut = Some(log);
             }
         }
         Ok(())
+    }
+
+    /// The part's name, or the one the parts list gives it by its place (`parts`, in order).
+    fn part_name(&self, id: BodyId, parts: &[BodyId]) -> String {
+        let own = self.doc.parts.get(&crate::doc::body_key(id)).and_then(|p| p.name.clone());
+        own.unwrap_or_else(|| format!("Part {}", parts.iter().position(|b| *b == id).unwrap_or(0) + 1))
+    }
+
+    /// What there is to say about the feature just built (`FeatureStatus::note`).
+    fn take_note(&mut self) -> Option<String> {
+        let note = self.note.take();
+        let cut = self.cut.take().and_then(|c| {
+            if !c.gone.is_empty() && self.bodies.iter().all(|b| solids_of(&b.shape).is_empty()) {
+                Some("this removes everything: no part is left".to_string())
+            } else if !c.gone.is_empty() {
+                Some(format!("this removes all of {}", c.gone.join(", ")))
+            } else if !c.removed {
+                Some("this removes nothing: there is no part where it cuts".to_string())
+            } else {
+                None
+            }
+        });
+        note.or(cut)
     }
 
     // ------------------------------------------------------------ features
@@ -721,6 +768,7 @@ impl<'a> Model<'a> {
     /// meshed), the parts are put back as they were. (A fillet that did some of its edges keeps those.)
     fn run_or_keep(&mut self, fid: FeatId) -> R<()> {
         let before: Vec<Body> = self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect();
+        (self.cut, self.note) = (None, None);
         let mut r = self.run(fid);
         let changed = |b: &Body| !before.iter().any(|o| o.id == b.id && occ::is_same(&o.shape, &b.shape));
         if r.is_ok() && self.bodies.iter().any(|b| changed(b) && occ::count(&b.shape, occ::FACE) == 0) {
@@ -871,8 +919,11 @@ impl<'a> Model<'a> {
                 self.apply(fid, tools, *op)?;
                 // (an intersect pointing away from the material leaves nothing at all)
                 let nothing_left = *op == BoolOp::Intersect && self.bodies.iter().all(|b| solids_of(&b.shape).is_empty());
-                if nothing_left || ((vol(&self.bodies) - v0).abs() <= 1e-9 * v0.abs().max(1.0) && self.bodies.len() == before.len()) {
+                let missed = (vol(&self.bodies) - v0).abs() <= 1e-9 * v0.abs().max(1.0) && self.bodies.len() == before.len();
+                // (with nothing to cut the other way either, it stays a cut that removes nothing)
+                if nothing_left || (missed && !empty(&flipped)) {
                     self.bodies = before;
+                    self.cut = None;
                     self.named.truncate(named);
                     self.name_extruded(fid, &flipped, &faces, &sketches, -sign);
                     return self.apply(fid, flipped, *op);
@@ -1637,6 +1688,9 @@ impl<'a> Model<'a> {
                         _ => "the parts don't overlap: their intersection is empty".into(),
                     });
                 }
+                if *kind == BooleanKind::Subtract && !cut_into(&self.bodies[t].shape, &shape) {
+                    self.note = Some("this removes nothing: the tools don't reach into the part".into());
+                }
                 // a union of parts that don't touch would make one part of separate solids: keep them apart
                 let pieces = if *kind == BooleanKind::Union { solids_of(&shape) } else { vec![] };
                 if pieces.len() > solids_of(&self.bodies[t].shape).len() {
@@ -1665,6 +1719,9 @@ impl<'a> Model<'a> {
                     let id = if k == 0 { b.id } else { (fid, k) };
                     self.bodies.push(Body { id, shape: s });
                     k += 1;
+                }
+                if k < 2 {
+                    self.note = Some("this splits nothing: the plane doesn't go through the part".into());
                 }
                 Ok(())
             }
@@ -2438,6 +2495,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
             }
             continue;
         }
+        let mut note = None;
         let error = if skip.contains(&f.id) {
             let slow = SLOW.lock().ok().filter(|s| s.0.contains(&f.id)).map(|s| s.1);
             Some(match slow {
@@ -2459,6 +2517,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
                 ffi::extra::ex_merge_harder(m.at_once);
                 let e = m.run_or_keep(f.id).err();
                 ffi::extra::ex_merge_harder(false);
+                note = m.take_note().filter(|_| e.is_none());
                 e
             };
             m.current.set(0);
@@ -2468,7 +2527,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
             prof::report(&format!("feature {} {}", f.id, f.op.kind()), t.elapsed(), c);
             e
         };
-        out.features.push(FeatureStatus { id: f.id, error });
+        out.features.push(FeatureStatus { id: f.id, error, note });
         if resume && chain.len() == i {
             chain.push((hashes[i], Some(Rc::new(m.save())), Rc::new(so_far(&out, &m))));
         }
@@ -3277,6 +3336,16 @@ fn taper_closes(profile: &Face, d: f64) -> bool {
         // (profiles it can't offset: the solid itself is checked)
         Err(_) => false,
     }
+}
+
+/// Whether a cut that made `after` of `before` removed anything. (More faces than before: it did, and there
+/// is no need to work out the volumes.)
+fn cut_into(before: &Shape, after: &Shape) -> bool {
+    if unique_faces(after).len() > unique_faces(before).len() {
+        return true;
+    }
+    let v = volume(before);
+    (volume(after) - v).abs() > 1e-9 * v.abs().max(1.0)
 }
 
 /// Pieces this close to the largest one's volume count as just as large (see `main_piece`).
