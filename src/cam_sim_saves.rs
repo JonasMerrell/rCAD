@@ -224,7 +224,7 @@ pub fn save_here(sim: &mut Sim) {
 pub fn links_key(path_key: u64, from: Option<glam::DVec3>) -> u64 {
     use std::hash::Hasher;
     let mut h = Fnv::default();
-    h.write(b"tighten_links");
+    h.write(b"tighten_links 2");
     h.write_u64(path_key);
     for x in from.map(|p| p.to_array()).into_iter().flatten() {
         h.write_u64(x.to_bits());
