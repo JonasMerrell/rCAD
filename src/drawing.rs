@@ -196,6 +196,13 @@ pub struct Anchor {
     pub t: f64,
 }
 
+impl DrawDim {
+    /// The points it measures, in the order of its anchors.
+    pub fn points(&self) -> Vec<[f64; 2]> {
+        [self.a, self.b].into_iter().chain(self.extra.iter().copied()).collect()
+    }
+}
+
 /// Dimension tolerance.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]

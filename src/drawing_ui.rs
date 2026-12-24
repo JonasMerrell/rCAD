@@ -345,14 +345,23 @@ pub fn next_letter(d: &Drawing) -> String {
     ('A'..='Z').filter(|c| !matches!(c, 'I' | 'O' | 'Q')).map(|c| c.to_string()).find(|c| !d.views.iter().any(|v| v.letter == *c)).unwrap_or_else(|| "Z".into())
 }
 
+/// The point of the projection shown at a view's position: the middle of a detail's circle, else the
+/// middle of the projection.
+fn view_centre(v: &DrawView, proj: Option<&ProjView>) -> [f64; 2] {
+    match v.detail {
+        Some((_, c, _)) => c,
+        None => proj.map(|pr| [(pr.bbox[0][0] + pr.bbox[1][0]) / 2.0, (pr.bbox[0][1] + pr.bbox[1][1]) / 2.0]).unwrap_or([0.0; 2]),
+    }
+}
+
 /// Where a view's model point lands on the sheet.
 fn to_sheet(v: &DrawView, proj: Option<&ProjView>, p: [f64; 2]) -> [f64; 2] {
-    let c = proj.map(|pr| [(pr.bbox[0][0] + pr.bbox[1][0]) / 2.0, (pr.bbox[0][1] + pr.bbox[1][1]) / 2.0]).unwrap_or([0.0; 2]);
+    let c = view_centre(v, proj);
     [v.pos[0] + (p[0] - c[0]) * v.scale, v.pos[1] + (p[1] - c[1]) * v.scale]
 }
 
 fn from_sheet(v: &DrawView, proj: Option<&ProjView>, s: [f64; 2]) -> [f64; 2] {
-    let c = proj.map(|pr| [(pr.bbox[0][0] + pr.bbox[1][0]) / 2.0, (pr.bbox[0][1] + pr.bbox[1][1]) / 2.0]).unwrap_or([0.0; 2]);
+    let c = view_centre(v, proj);
     [(s[0] - v.pos[0]) / v.scale + c[0], (s[1] - v.pos[1]) / v.scale + c[1]]
 }
 
@@ -400,40 +409,114 @@ fn polyline_at(pts: &[[f64; 2]], f: f64) -> [f64; 2] {
 /// The model edge point a view point lies on: a circle's centre, an edge end, a point on a
 /// circle (by angle) or along an edge (by length).
 pub fn anchor_at(p: &ProjView, q: [f64; 2]) -> Option<Anchor> {
+    [2, 0, 4, 3].into_iter().find_map(|at| anchor_as(p, q, at, None))
+}
+
+/// The model edge that has a view point as its centre (`at` 2), one of its ends (0 or 1), on its
+/// circle (4) or along it (3); on part `part` only, when given.
+fn anchor_as(p: &ProjView, q: [f64; 2], at: u8, part: Option<BodyId>) -> Option<Anchor> {
     let tol = anchor_tol(p);
     let qv = DVec2::from(q);
     let mk = |e: &crate::kernel::ProjEdge, at: u8, t: f64| Anchor { part: e.part, edge: e.index, kind: e.kind, at, t };
-    for e in &p.edges {
-        let c = e.circle.map(|c| [c[0], c[1]]).or(e.axis.map(|a| [a[0], a[1]]));
-        if c.map(|c| DVec2::from(c).distance(qv) < tol).unwrap_or(false) {
-            return Some(mk(e, 2, 0.0));
+    let mut edges = p.edges.iter().filter(|e| part.is_none_or(|b| e.part == b));
+    match at {
+        2 => edges.find(|e| e.circle.map(|c| [c[0], c[1]]).or(e.axis.map(|a| [a[0], a[1]])).is_some_and(|c| DVec2::from(c).distance(qv) < tol)).map(|e| mk(e, 2, 0.0)),
+        0 | 1 => edges.find_map(|e| {
+            if DVec2::from(e.pts[0]).distance(qv) < tol {
+                return Some(mk(e, 0, 0.0));
+            }
+            (DVec2::from(e.pts[e.pts.len() - 1]).distance(qv) < tol).then(|| mk(e, 1, 0.0))
+        }),
+        4 => edges.find_map(|e| {
+            let [cx, cy, r] = e.circle?;
+            let a = qv - DVec2::new(cx, cy);
+            ((a.length() - r).abs() < tol && polyline_nearest(&e.pts, qv).0 < tol + 0.02 * r).then(|| mk(e, 4, a.y.atan2(a.x)))
+        }),
+        _ => {
+            let mut best: Option<(f64, Anchor)> = None;
+            for e in edges {
+                let (dist, f) = polyline_nearest(&e.pts, qv);
+                if dist < tol && best.map(|b| dist < b.0).unwrap_or(true) {
+                    best = Some((dist, mk(e, 3, f)));
+                }
+            }
+            best.map(|b| b.1)
         }
     }
-    for e in &p.edges {
-        if DVec2::from(e.pts[0]).distance(qv) < tol {
-            return Some(mk(e, 0, 0.0));
-        }
-        if DVec2::from(e.pts[e.pts.len() - 1]).distance(qv) < tol {
-            return Some(mk(e, 1, 0.0));
-        }
-    }
-    for e in &p.edges {
-        if let Some([cx, cy, r]) = e.circle {
-            let c = DVec2::new(cx, cy);
-            if ((qv - c).length() - r).abs() < tol && polyline_nearest(&e.pts, qv).0 < tol + 0.02 * r {
-                let a = qv - c;
-                return Some(mk(e, 4, a.y.atan2(a.x)));
+}
+
+/// The same kind of place as `a` at view point `q`: on its own part when that has one there, else on any.
+fn anchor_like(p: &ProjView, a: &Anchor, q: [f64; 2]) -> Option<Anchor> {
+    anchor_as(p, q, a.at, Some(a.part)).or_else(|| anchor_as(p, q, a.at, None))
+}
+
+/// The parts whose edges are numbered differently from when the dimensions `dims` were attached: a
+/// feature that adds or removes edges (a fillet, a hole) shifts the numbers of the others, and following
+/// them would put dimensions on other edges. It shows in the places the dimensions were on: they are all
+/// still there, but on edges with other numbers. A size that changes moves the places themselves.
+fn renumbered(p: &ProjView, dims: &[&DrawDim]) -> Vec<BodyId> {
+    let tol = anchor_tol(p);
+    let mut votes: Vec<(BodyId, usize, usize)> = vec![];
+    for dm in dims {
+        for (a, q) in dm.anchors.iter().zip(dm.points()) {
+            let Some(a) = a else { continue };
+            let now = resolve(p, a);
+            if now.is_some_and(|n| DVec2::from(n).distance(q.into()) < tol) {
+                continue;
+            }
+            let there = anchor_like(p, a, q);
+            // (a point along an edge that grew is still on that edge)
+            if a.at == 3 && there.is_some_and(|t| t.part == a.part && t.edge == a.edge) {
+                continue;
+            }
+            let k = votes.iter().position(|v| v.0 == a.part).unwrap_or_else(|| {
+                votes.push((a.part, 0, 0));
+                votes.len() - 1
+            });
+            match there {
+                Some(_) => votes[k].1 += 1,
+                None if now.is_some() => votes[k].2 += 1,
+                None => {}
             }
         }
     }
-    let mut best: Option<(f64, Anchor)> = None;
-    for e in &p.edges {
-        let (dist, f) = polyline_nearest(&e.pts, qv);
-        if dist < tol && best.map(|b| dist < b.0).unwrap_or(true) {
-            best = Some((dist, mk(e, 3, f)));
-        }
+    votes.into_iter().filter(|v| v.1 > 0 && v.1 >= v.2).map(|v| v.0).collect()
+}
+
+/// Put a dimension where its anchors are in projection `p` now. False when one of them is gone (or the
+/// dimension has shrunk to nothing, its two ends on one point): it then stays where it was.
+fn follow(p: &ProjView, renumbered: &[BodyId], dm: &mut DrawDim) -> bool {
+    let was = dm.points();
+    let mut anchors = vec![];
+    let mut now = vec![];
+    for (a, q) in dm.anchors.iter().zip(&was) {
+        let Some(a) = a else { return false };
+        let at = if renumbered.contains(&a.part) { None } else { resolve(p, a) };
+        // an edge under another number, or a part under another item number of the assembly
+        let (a, at) = match at {
+            Some(at) => (*a, at),
+            None => match anchor_like(p, a, *q) {
+                Some(n) => (n, *q),
+                None => return false,
+            },
+        };
+        anchors.push(Some(a));
+        now.push(at);
     }
-    best.map(|b| b.1)
+    let size = |q: &[[f64; 2]]| match dm.kind {
+        1 => (q[1][0] - q[0][0]).abs(),
+        2 => (q[1][1] - q[0][1]).abs(),
+        _ => DVec2::from(q[0]).distance(q[1].into()),
+    };
+    if now.len() < 2 || size(&was) > 1e-6 && size(&now) < 1e-9 {
+        return false;
+    }
+    dm.anchors = anchors;
+    (dm.a, dm.b) = (now[0], now[1]);
+    for (q, n) in dm.extra.iter_mut().zip(&now[2..]) {
+        *q = *n;
+    }
+    true
 }
 
 /// Where an anchor is in a (new) projection; None when its edge is gone.
@@ -450,8 +533,7 @@ pub fn resolve(p: &ProjView, a: &Anchor) -> Option<[f64; 2]> {
 
 /// Attach a dimension's points to the model edges they lie on (all or nothing).
 pub fn anchor_dim(p: &ProjView, dm: &mut DrawDim) {
-    let pts: Vec<[f64; 2]> = [dm.a, dm.b].into_iter().chain(dm.extra.iter().copied()).collect();
-    let anchors: Vec<Option<Anchor>> = pts.iter().map(|q| anchor_at(p, *q)).collect();
+    let anchors: Vec<Option<Anchor>> = dm.points().iter().map(|q| anchor_at(p, *q)).collect();
     if anchors.iter().all(|a| a.is_some()) {
         dm.anchors = anchors;
         dm.dangling = false;
@@ -463,33 +545,28 @@ pub fn anchor_dim(p: &ProjView, dm: &mut DrawDim) {
 /// and regenerate auto-dimensions. Returns whether the drawing changed.
 pub fn refresh(app: &dyn DocCtx, d: &mut Drawing) -> bool {
     let before = serde_json::to_string(&(&d.dims, d.next_id)).unwrap_or_default();
-    let views: Vec<DrawView> = d.views.iter().filter(|v| v.detail.is_none()).cloned().collect();
+    let views: Vec<DrawView> = d.views.clone();
     for v in &views {
         let Some(p) = view_proj(app, d, v) else { continue };
-        if v.auto {
-            regen_auto(d, v, p);
+        if v.auto && v.detail.is_none() {
+            regen_auto(d, v, p, units_of(app, v.studio));
         }
+        let shifted = renumbered(p, &d.dims.iter().filter(|x| x.view == v.id && x.auto.is_empty()).collect::<Vec<_>>());
         for dm in d.dims.iter_mut().filter(|x| x.view == v.id && x.auto.is_empty()) {
             if dm.anchors.is_empty() {
                 // older dimensions: attach them while the geometry still matches
                 if !dm.dangling {
                     anchor_dim(p, dm);
+                } else if dm.points().iter().all(|q| [2, 0, 4].into_iter().any(|at| anchor_as(p, *q, at, None).is_some())) {
+                    // a lost one whose geometry is back (the change was undone)
+                    anchor_dim(p, dm);
                 }
                 continue;
             }
-            let got: Vec<Option<[f64; 2]>> = dm.anchors.iter().map(|a| a.as_ref().and_then(|a| resolve(p, a))).collect();
-            if got.iter().any(|g| g.is_none()) {
-                dm.dangling = true;
-                continue;
-            }
-            dm.dangling = false;
-            let got: Vec<[f64; 2]> = got.into_iter().flatten().collect();
-            dm.a = got[0];
-            dm.b = got[1];
-            for (k, q) in dm.extra.iter_mut().enumerate() {
-                if let Some(g) = got.get(2 + k) {
-                    *q = *g;
-                }
+            dm.dangling = !follow(p, &shifted, dm);
+            // the edge numbers of a part that was renumbered mean nothing now
+            if dm.dangling && dm.anchors.iter().flatten().any(|a| shifted.contains(&a.part)) {
+                dm.anchors.clear();
             }
         }
     }
@@ -498,9 +575,9 @@ pub fn refresh(app: &dyn DocCtx, d: &mut Drawing) -> bool {
 
 /// Replace a view's auto-dimensions with ones made from its current projection, keeping the
 /// ids and offsets of those that are still there.
-fn regen_auto(d: &mut Drawing, v: &DrawView, p: &ProjView) {
+fn regen_auto(d: &mut Drawing, v: &DrawView, p: &ProjView, units: crate::expr::Units) {
     let mut id = d.next_id;
-    let fresh = auto_dims(p, v, &mut id);
+    let fresh = auto_dims(p, v, units, &mut id);
     let mut out: Vec<DrawDim> = vec![];
     for mut n in fresh.into_iter().filter(|n| !v.auto_off.contains(&n.auto)) {
         if let Some(old) = d.dims.iter().find(|o| o.view == v.id && o.auto == n.auto) {
@@ -631,7 +708,7 @@ fn circle_centres(p: &ProjView) -> Vec<([f64; 2], f64)> {
 
 /// Auto-dimensions for a view: overall size, hole positions from the bottom-left corner, and
 /// one callout per kind of hole (from its Hole feature when there is one).
-pub fn auto_dims(p: &ProjView, v: &DrawView, next_id: &mut u64) -> Vec<DrawDim> {
+pub fn auto_dims(p: &ProjView, v: &DrawView, units: crate::expr::Units, next_id: &mut u64) -> Vec<DrawDim> {
     let mut out = vec![];
     let view = v.id;
     let [lo, hi] = p.bbox;
@@ -681,7 +758,7 @@ pub fn auto_dims(p: &ProjView, v: &DrawView, next_id: &mut u64) -> Vec<DrawDim> 
             centres.push(h.at);
         }
     }
-    let num = |v: f64| crate::expr::trim(v, 3);
+    let num = |mm: f64| units.fmt(mm);
     for (gi, (h, cs)) in groups.iter().enumerate() {
         let mut cs = cs.clone();
         cs.sort_by(|a, b| (a[0], a[1]).partial_cmp(&(b[0], b[1])).unwrap_or(std::cmp::Ordering::Equal));
@@ -690,7 +767,7 @@ pub fn auto_dims(p: &ProjView, v: &DrawView, next_id: &mut u64) -> Vec<DrawDim> 
         let mut suffix = if h.through { " THRU".to_string() } else if h.depth > 0.0 { format!(" ↧{}", num(h.depth)) } else { String::new() };
         match h.kind {
             1 => suffix.push_str(&format!("\n⌴Ø{} ↧{}", num(h.dia2), num(h.v2))),
-            2 => suffix.push_str(&format!("\n⌵Ø{} × {}°", num(h.dia2), num(h.v2))),
+            2 => suffix.push_str(&format!("\n⌵Ø{} × {}°", num(h.dia2), crate::expr::trim(h.v2, 3))),
             _ => {}
         }
         let on = outward(c, r);
@@ -3119,7 +3196,7 @@ mod tests {
         let p = plate(20.0, 2.5);
         let mut id = 0;
         let v = DrawView { id: 1, scale: 1.0, ..Default::default() };
-        let dims = auto_dims(&p, &v, &mut id);
+        let dims = auto_dims(&p, &v, crate::expr::Units::Mm, &mut id);
         // one counterbore callout from the Hole feature, not one per circle
         let callouts: Vec<&DrawDim> = dims.iter().filter(|x| x.kind == 4).collect();
         assert_eq!(callouts.len(), 1, "{dims:?}");
