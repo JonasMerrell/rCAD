@@ -977,3 +977,34 @@ fn documents_carry_their_machine() {
     assert!(!clean.join("cad-rust-app/machines/Mill").exists(), "opening the document installs nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A simulation of a Part Studio derived from another one solves again when the other one changes, and a load
+/// that points nowhere is refused rather than turned to -z.
+#[test]
+fn a_simulation_follows_the_studio_its_parts_come_from() {
+    let dir = scratch("sim-derived");
+    let load = |d: Value| json!([{"kind": "force", "value": 100, "direction": d, "faces": [{"point": [50, 5, 5], "normal": [1, 0, 0]}]}]);
+    let script = json!([
+        {"tool": "new_document", "args": {}},
+        {"tool": "create_sketch", "args": {"plane": "top"}},
+        {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [50, 10]}]}},
+        {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}}},
+        {"tool": "new_part_studio", "args": {}},
+        {"tool": "add_feature", "args": {"kind": "derived", "params": {"studio": 0}}},
+        {"tool": "create_simulation", "args": {"material": "Steel", "mesh_size": 5, "loads": load(json!("-z")),
+            "supports": [{"kind": "fixed", "faces": [{"point": [0, 5, 5], "normal": [-1, 0, 0]}]}]}},
+        {"tool": "solve_simulation", "args": {"simulation": 0}},
+        {"tool": "switch_part_studio", "args": {"index": 0}},
+        {"tool": "edit_feature", "args": {"id": 2, "params": {"depth": "20"}}},
+        {"tool": "solve_simulation", "args": {"simulation": 0}},
+        {"tool": "edit_simulation", "args": {"simulation": 0, "loads": load(json!([0, 0, 0]))}},
+    ]);
+    std::fs::write(dir.join("s.json"), script.to_string()).unwrap();
+    let o = Command::new(exe()).args(["run", "s.json"]).current_dir(&dir).output().unwrap();
+    let r: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let bend = |i: usize| r[i]["result"]["max_displacement_mm"].as_f64().unwrap_or_else(|| panic!("{}", r[i]));
+    // twice as deep: about an eighth of the deflection
+    assert!(bend(10) < 0.2 * bend(7), "{} then {}", bend(7), bend(10));
+    assert!(r[11]["error"].as_str().is_some_and(|e| e.contains("points nowhere")), "{}", r[11]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
