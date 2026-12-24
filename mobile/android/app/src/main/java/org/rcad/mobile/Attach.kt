@@ -14,7 +14,10 @@ import android.view.View
 import java.io.ByteArrayOutputStream
 
 /** A picture going with the next chat request: a photo, or the model with pencil strokes on it. */
-class Attachment(val jpeg: ByteArray, val thumb: Bitmap, val drawing: Boolean, val parts: List<String> = emptyList())
+class Attachment(val jpeg: ByteArray, val thumb: Bitmap, val drawing: Boolean, val parts: List<String> = emptyList()) {
+    /** Where the JPEG is kept while the activity may be recreated. */
+    var file: java.io.File? = null
+}
 
 /**
  * The pencil: strokes drawn over the 3D view while it is on (the view underneath doesn't turn
