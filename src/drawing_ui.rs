@@ -1015,23 +1015,63 @@ fn text_prims(out: &mut Vec<Prim>, at: [f64; 2], size: f64, text: &str, anchor: 
 /// Format a length for a dimension (mm in, document units out).
 pub fn fmt_len(d: &Drawing, units: crate::expr::Units, mm: f64) -> String {
     match d.decimals {
-        Some(n) => {
-            let s = format!("{:.*}", n as usize, mm / units.scale());
-            if s.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { s.trim_start_matches('-').to_string() } else { s }
-        }
+        Some(n) => fixed(mm / units.scale(), n as usize),
         None => units.fmt(mm),
     }
 }
 
-/// A dimension's value with its tolerance: (main text, stacked upper and lower lines).
+/// `v` with exactly `n` decimals, and no minus on a zero.
+fn fixed(v: f64, n: usize) -> String {
+    let s = format!("{v:.n$}");
+    if s.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { s.trim_start_matches('-').to_string() } else { s }
+}
+
+/// A dimension's value with its tolerance: (main text, stacked upper and lower lines). A tolerance
+/// finer than the drawing's decimals is written with those it needs: rounded it would say something else.
 fn dim_label(d: &Drawing, units: crate::expr::Units, mm: f64, tol: Option<DimTol>) -> (String, Option<(String, String)>) {
-    let f = |v: f64| fmt_len(d, units, v);
+    tol_label(mm / units.scale(), fmt_len(d, units, mm), d.decimals, tol, units.scale())
+}
+
+/// `value` (written `text`) with a tolerance given in steps of 1/`scale` of its unit.
+fn tol_label(value: f64, text: String, decimals: Option<u8>, tol: Option<DimTol>, scale: f64) -> (String, Option<(String, String)>) {
+    let Some(tol) = tol else { return (text, None) };
+    let (up, low) = match tol {
+        DimTol::Symmetric { value } => (value.abs() / scale, value.abs() / scale),
+        DimTol::Deviation { upper, lower } | DimTol::Limits { upper, lower } => (upper / scale, lower.abs() / scale),
+    };
+    let base = decimals.map(|n| n as usize).unwrap_or(3);
+    let needs = |v: f64| (base..4).find(|n| ((v * 10f64.powi(*n as i32)).round() / 10f64.powi(*n as i32) - v).abs() < 1e-6).unwrap_or(base.max(4));
+    let n = needs(up).max(needs(low));
+    let f = |v: f64| if decimals.is_some() { fixed(v, n) } else { crate::expr::trim(v, n) };
     let sign = |v: f64| if v >= 0.0 { format!("+{}", f(v)) } else { format!("−{}", f(-v)) };
     match tol {
-        None => (f(mm), None),
-        Some(DimTol::Symmetric { value }) => (format!("{} ±{}", f(mm), f(value.abs())), None),
-        Some(DimTol::Deviation { upper, lower }) => (f(mm), Some((sign(upper), sign(-lower.abs())))),
-        Some(DimTol::Limits { upper, lower }) => (String::new(), Some((f(mm + upper), f(mm - lower.abs())))),
+        DimTol::Symmetric { .. } => (format!("{text} ±{}", f(up)), None),
+        DimTol::Deviation { .. } => (text, Some((sign(up), sign(-low)))),
+        DimTol::Limits { .. } => (String::new(), Some((f(value + up), f(value - low)))),
+    }
+}
+
+/// A dimension's whole text: its value and tolerance between its prefix (and sign: Ø, R) and suffix,
+/// with a question mark when its geometry is lost. Two limits standing in the value's place keep them too.
+fn whole_label(dm: &DrawDim, sign: &str, (main, stack): (String, Option<(String, String)>)) -> (String, Option<(String, String)>) {
+    let lost = if dm.dangling { " ?" } else { "" };
+    match stack {
+        Some((up, low)) if main.is_empty() => {
+            let (first, rest) = dm.suffix.split_once('\n').map(|(a, b)| (a, format!("\n{b}"))).unwrap_or((dm.suffix.as_str(), String::new()));
+            (format!("{}{sign}{rest}", dm.prefix), Some((format!("{up}{first}{lost}"), low)))
+        }
+        // the first suffix line goes on the value's line, the rest underneath
+        stack => (format!("{}{sign}{main}{}{lost}", dm.prefix, dm.suffix), stack),
+    }
+}
+
+/// A dimension's text on one line, for the exporters' dimension definitions.
+fn one_line(main: &str, stack: &Option<(String, String)>) -> String {
+    let main = main.split('\n').next().unwrap_or("");
+    match stack {
+        Some((up, low)) if main.is_empty() => format!("{up}/{low}"),
+        Some((up, low)) => format!("{main} {up}/{low}"),
+        None => main.to_string(),
     }
 }
 
@@ -1157,23 +1197,23 @@ pub fn sheet_prims(app: &dyn DocCtx, d: &Drawing, sheet: usize) -> Vec<Prim> {
             3 | 4 => {
                 let dia = dm.kind == 4;
                 let r = DVec2::from(dm.a).distance(dm.b.into());
-                let (main, stack) = dim_label(d, units, r * if dia { 2.0 } else { 1.0 }, dm.tol);
-                let lost = if dm.dangling { " ?" } else { "" };
-                let mut text = format!("{}{}{}", dm.prefix, if dia { "Ø" } else { "R" }, main);
-                // the first suffix line goes on the value's line, the rest underneath
-                text.push_str(&dm.suffix);
-                text.push_str(lost);
+                let (text, stack) = whole_label(dm, if dia { "Ø" } else { "R" }, dim_label(d, units, r * if dia { 2.0 } else { 1.0 }, dm.tol));
                 let arc = (!dia).then(|| arc_of(p, dm.a, r)).flatten();
                 radial_prims(&mut out, a, b, dia, dm.offset, &text, &stack, color, arc, &mut info);
             }
             5 if dm.extra.len() == 2 => {
-                angle_prims(&mut out, [a, b], [to_sheet(v, p, dm.extra[0]), to_sheet(v, p, dm.extra[1])], dm.offset, color, &mut info);
+                angle_prims(&mut out, [a, b], [to_sheet(v, p, dm.extra[0]), to_sheet(v, p, dm.extra[1])], dm.offset, color, &mut info, |angle| {
+                    // (its tolerance is in degrees)
+                    let deg = |s: String| if s.is_empty() { s } else { s + "°" };
+                    let text = crate::expr::trim(angle, d.decimals.unwrap_or(1).max(1) as usize) + "°";
+                    let (main, stack) = tol_label(angle, text, None, dm.tol, 1.0);
+                    let main = if matches!(dm.tol, Some(DimTol::Symmetric { .. })) { deg(main) } else { main };
+                    whole_label(dm, "", (main, stack.map(|(up, low)| (deg(up), deg(low)))))
+                });
             }
             _ => {
-                let lost = if dm.dangling { " ?" } else { "" };
                 dim_prims(&mut out, a, b, dm.kind, dm.offset, color, &mut info, |len| {
-                    let (main, stack) = dim_label(d, units, len / v.scale, dm.tol);
-                    (if main.is_empty() { main } else { format!("{}{main}{}{lost}", dm.prefix, dm.suffix) }, stack)
+                    whole_label(dm, "", dim_label(d, units, len / v.scale, dm.tol))
                 });
             }
         }
@@ -1509,11 +1549,11 @@ fn radial_prims(out: &mut Vec<Prim>, c: [f64; 2], on: [f64; 2], diameter: bool, 
     info.pts = vec![c.into(), p.into()];
     info.line = end.into();
     info.text_at = at.into();
-    info.text = text.split('\n').next().unwrap_or("").to_string();
+    info.text = one_line(text, stack);
 }
 
 /// Angle between two lines, drawn as an arc of radius `r` about their intersection.
-fn angle_prims(out: &mut Vec<Prim>, l1: [[f64; 2]; 2], l2: [[f64; 2]; 2], r: f64, color: [u8; 3], info: &mut DimInfo) {
+fn angle_prims(out: &mut Vec<Prim>, l1: [[f64; 2]; 2], l2: [[f64; 2]; 2], r: f64, color: [u8; 3], info: &mut DimInfo, fmt: impl Fn(f64) -> (String, Option<(String, String)>)) {
     let (a0, a1, b0, b1) = (DVec2::from(l1[0]), DVec2::from(l1[1]), DVec2::from(l2[0]), DVec2::from(l2[1]));
     let (da, db) = (a1 - a0, b1 - b0);
     let den = da.perp_dot(db);
@@ -1544,12 +1584,12 @@ fn angle_prims(out: &mut Vec<Prim>, l1: [[f64; 2]; 2], l2: [[f64; 2]; 2], r: f64
         }
     }
     let mid = x + DVec2::from_angle(ang / 2.0).rotate(u) * (r + 2.5);
-    let text = format!("{}°", crate::expr::trim(ang.abs().to_degrees(), 1));
-    out.push(Prim::Text { at: (mid + DVec2::new(0.0, -1.2)).into(), size: 3.5, text: text.clone(), anchor: 1, color });
+    let (main, stack) = fmt(ang.abs().to_degrees());
+    label_prims(out, (mid + DVec2::new(0.0, -1.2)).into(), 1, &main, &stack, color);
     info.pts = vec![a0.into(), a1.into(), b0.into(), b1.into()];
     info.line = pts[n / 2].into();
     info.text_at = mid.into();
-    info.text = text;
+    info.text = one_line(&main, &stack);
 }
 
 const GDT_H: f64 = 7.0;
@@ -1834,7 +1874,7 @@ fn dim_prims(out: &mut Vec<Prim>, a: [f64; 2], b: [f64; 2], kind: u8, offset: f6
     info.pts = vec![a.into(), b.into()];
     info.line = pa.into();
     info.text_at = at.into();
-    info.text = if main.is_empty() { stack.map(|s| format!("{}/{}", s.0, s.1)).unwrap_or_default() } else { main.split('\n').next().unwrap_or("").to_string() };
+    info.text = one_line(&main, &stack);
 }
 
 
@@ -3210,7 +3250,7 @@ mod tests {
         // annotations draw without trouble
         let mut out = vec![];
         let mut info = DimInfo::default();
-        angle_prims(&mut out, [[0.0, 0.0], [10.0, 0.0]], [[0.0, 0.0], [10.0, 10.0]], 8.0, DIM_INK, &mut info);
+        angle_prims(&mut out, [[0.0, 0.0], [10.0, 0.0]], [[0.0, 0.0], [10.0, 10.0]], 8.0, DIM_INK, &mut info, |deg| (format!("{}°", crate::expr::trim(deg, 1)), None));
         assert!(out.iter().any(|p| matches!(p, Prim::Text { text, .. } if text == "45°")));
         for (k, _) in GDT_KINDS {
             gdt_prims(&mut out, &Gdt { id: 1, sheet: 0, pos: [0.0, 0.0], kind: k.to_string(), tol: "Ø0.1".into(), datums: "A B".into(), leader: Some([-5.0, -5.0]) });
