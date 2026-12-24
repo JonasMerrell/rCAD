@@ -763,6 +763,42 @@ impl Sketch {
 }
 
 impl Sketch {
+    /// Why the sketch as it stands isn't what its dimensions and constraints say, if it can't be:
+    /// a size that can't be worked out or can't be met. None for one that is met, or would solve.
+    pub fn trouble(&self, env: &Env) -> Option<String> {
+        let sys = System::build(self, env, &[], Some(true));
+        let named = |d: &Dim, kind: Kind| match expr::eval(&d.expr, kind, env) {
+            Ok(v) => {
+                let size = if kind == Kind::Angle { format!("{}°", expr::trim(v, 3)) } else { env.units.fmt_with(v) };
+                if d.expr.trim().parse::<f64>().is_ok() { format!("the {size} dimension") } else { format!("the dimension {} ({size})", d.expr.trim()) }
+            }
+            Err(_) => format!("the dimension {}", d.expr.trim()),
+        };
+        let kind = |k: &Constraint| if k.is_angle() { Kind::Angle } else { Kind::Length };
+        if let Some((k, d)) = sys.bad_dims.first().and_then(|&i| self.constraints.get(i)).and_then(|k| Some((k, k.dim()?))) {
+            let name = named(d, kind(k));
+            return Some(match expr::eval(&d.expr, kind(k), env) {
+                Err(e) => format!("{name} can't be worked out: {e}. The sketch keeps its last shape"),
+                Ok(v) if v <= 0.0 => format!("{name} has to be more than 0. The sketch keeps its last shape"),
+                Ok(_) => format!("{name} has lost the geometry it measured"),
+            });
+        }
+        if norm2(&sys.residuals(&sys.x0)) < 1e-8 || self.clone().solve(env, &[]).ok {
+            return None;
+        }
+        // the size that is furthest from what the kept shape measures
+        let off = |k: &Constraint| -> Option<(f64, String)> {
+            let d = k.dim().filter(|d| !d.driven)?;
+            let is = self.measure(k)?;
+            let want = expr::eval(&d.expr, kind(k), env).ok()?;
+            let by = if k.is_angle() { (want - is).to_radians().sin().abs() * 90.0 } else { (want.abs() - is.abs()).abs().max(if want < 0.0 { -want } else { 0.0 }) };
+            let now = if k.is_angle() { format!("{}°", expr::trim(is, 3)) } else { env.units.fmt_with(is) };
+            (by > 1e-4).then(|| (by, format!("{} can't be met: the sketch keeps its last shape, where it is {now}", named(d, kind(k)))))
+        };
+        let worst = self.constraints.iter().filter_map(off).max_by(|a, b| a.0.total_cmp(&b.0));
+        Some(worst.map_or_else(|| "its constraints conflict: the sketch keeps its last shape".into(), |w| w.1))
+    }
+
     /// The constraints that, each taken out on its own, let the sketch solve again: what
     /// stops a sketch that doesn't solve. Constraint `keep` (the one just changed) stays in.
     pub fn conflicts(&self, env: &Env, keep: usize) -> Vec<usize> {
@@ -2463,6 +2499,41 @@ mod tests {
         s.constraints.push(Constraint::Horizontal { l });
         s.constraints.push(Constraint::Tangent { a: l, b: sp, inner: false });
         assert_eq!(s.solve(&env, &[]).unsupported, vec![1]);
+    }
+
+    #[test]
+    fn a_sketch_says_why_it_cannot_follow_its_dimensions() {
+        let vars = |v: &str| crate::expr::resolve_vars(&[("w".to_string(), v.to_string())], Units::Mm).0;
+        let line = |s: &mut Sketch, a: Id, b: Id| s.add_curve(Geom::Line { a, b }, false);
+        let mut s = Sketch::default();
+        let [a, b, c] = [(0.0, 0.0), (40.0, 0.0), (0.0, 30.0)].map(|(x, y)| s.add_point(DVec2::new(x, y)));
+        let sides = [line(&mut s, a, b), line(&mut s, b, c), line(&mut s, c, a)];
+        for (l, e) in sides.iter().zip(["w", "50", "30"]) {
+            s.constraints.push(Constraint::Length { l: *l, dim: Dim::new(e, [0.0; 2]) });
+        }
+        let v = vars("40");
+        let env = Env { vars: &v, units: Units::Mm };
+        assert_eq!(s.trouble(&env), None);
+        // a size it isn't at yet, but can go to, is no trouble
+        let v = vars("45");
+        assert_eq!(s.trouble(&Env { vars: &v, units: Units::Mm }), None);
+        // 200 + 30 + 50 is no triangle: it stays as it was, and says so
+        let v = vars("200");
+        let long = Env { vars: &v, units: Units::Mm };
+        assert!(!s.solve(&long, &[]).ok);
+        let e = s.trouble(&long).unwrap();
+        assert!(e.contains("the dimension w (200 mm) can't be met") && e.contains("40 mm"), "{e}");
+        // its variable is gone
+        let none = crate::expr::Vars::default();
+        let e = s.trouble(&Env { vars: &none, units: Units::Mm }).unwrap();
+        assert!(e.contains("the dimension w can't be worked out") && e.contains("unknown variable 'w'"), "{e}");
+        // back at a size it can have
+        assert_eq!(s.trouble(&env), None);
+        // a reference dimension only measures
+        for k in &mut s.constraints {
+            k.dim_mut().unwrap().driven = true;
+        }
+        assert_eq!(s.trouble(&Env { vars: &none, units: Units::Mm }), None);
     }
 
     #[test]

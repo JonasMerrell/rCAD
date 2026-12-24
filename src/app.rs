@@ -38,6 +38,8 @@ pub fn vertical_tools() -> bool {
 
 /// Buttons whose label is shown on the desktop toolbar (`jm`).
 pub const PRIMARY: &[&str] = &["sketch"];
+/// What the message about sketches a new size got stuck says; it goes once none is.
+const SKETCH_STUCK: &str = "can't be solved at these sizes";
 
 pub fn shortcut(kind: &str) -> Option<&'static str> {
     Some(match kind {
@@ -158,6 +160,9 @@ pub struct App {
     pub kernel: KernelClient,
     pub result: RebuildResult,
     pub errors: HashMap<FeatId, String>,
+    /// The sketches of the live Part Studio that can't follow their dimensions, and why; with what
+    /// they were worked out from (see `check_sketches`).
+    sketch_errors: HashMap<FeatId, (u64, String)>,
     /// Document changed since the last rebuild request.
     pub dirty_model: bool,
     pub scene: Arc<SceneData>,
@@ -295,6 +300,7 @@ impl App {
             kernel: KernelClient::new(cc.egui_ctx.clone()),
             result: RebuildResult::default(),
             errors: HashMap::new(),
+            sketch_errors: HashMap::new(),
             dirty_model: true,
             scene: Arc::new(SceneData::default()),
             scene_dirty: true,
@@ -1013,7 +1019,8 @@ impl App {
                 self.undo = u;
                 self.redo = r;
                 self.cur_studio = j;
-                self.errors = self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect();
+                self.sketch_errors.clear();
+                self.check_sketches();
                 self.dirty_model = true;
             }
         }
@@ -1435,6 +1442,7 @@ impl App {
                     self.asm.scene_dirty = true;
                     self.dwg.dirty = true;
                     self.errors = r.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect();
+                    self.mark_sketch_errors();
                     // keep sketch frames in the document in sync (not an undoable edit, nor an unsaved change)
                     let clean = self.content_hash() == self.session.saved_hash;
                     // (whether this is the build of the document as it is, before the frames move: a frame
@@ -1528,6 +1536,10 @@ impl App {
             if self.toast.as_ref().map(|t| t.text.starts_with("Loading")).unwrap_or(false) {
                 self.toast = None;
             }
+        }
+        if self.dirty_model {
+            // (now, not when the rebuild is done: a sketch put right loses its mark at once)
+            self.check_sketches();
         }
         if self.dirty_model && self.kernel.state != KernelState::Error {
             self.dirty_model = false;
@@ -3563,6 +3575,48 @@ impl App {
         }
     }
 
+    /// Find the sketches that can't follow their dimensions as the document is now, whatever changed
+    /// it (an edit, undo, opening it), and mark them in the feature list like any failed feature.
+    fn check_sketches(&mut self) {
+        use std::hash::Hasher;
+        let (vars, _) = self.doc.var_values();
+        let env = crate::expr::Env { vars: &vars, units: self.doc.units };
+        let active = self.doc.rollback_index();
+        let mut found = HashMap::new();
+        for f in self.doc.features.iter().take(active).filter(|f| !f.suppressed) {
+            let Op::Sketch { sketch, .. } = &f.op else { continue };
+            // a stuck sketch takes the solver's full effort to tell: only when it or a size changed
+            let before = self.sketch_errors.get(&f.id);
+            let stamp = |s: &crate::sketch::Sketch| {
+                let mut h = crate::build_cache::FnvHasher::default();
+                h.write(serde_json::to_string(s).unwrap_or_default().as_bytes());
+                for k in s.constraints.iter().filter_map(|c| c.dim()) {
+                    for kind in [crate::expr::Kind::Length, crate::expr::Kind::Angle] {
+                        h.write_u64(crate::expr::eval(&k.expr, kind, &env).map_or(0, f64::to_bits));
+                    }
+                }
+                h.finish()
+            };
+            if let Some(b) = before.filter(|b| b.0 == stamp(sketch)) {
+                found.insert(f.id, b.clone());
+            } else if let Some(e) = sketch.trouble(&env) {
+                found.insert(f.id, (stamp(sketch), e));
+            }
+        }
+        self.sketch_errors = found;
+        self.errors = self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect();
+        self.mark_sketch_errors();
+        if self.sketch_errors.is_empty() && self.toast.as_ref().is_some_and(|t| t.text.contains(SKETCH_STUCK)) {
+            self.toast = None;
+        }
+    }
+
+    fn mark_sketch_errors(&mut self) {
+        for (id, (_, e)) in &self.sketch_errors {
+            self.errors.entry(*id).or_insert_with(|| e.clone());
+        }
+    }
+
     /// Re-solve every sketch after variables or units change, so dimensions that use them move the geometry.
     pub fn solve_sketches(&mut self) {
         let (vars, _) = self.doc.var_values();
@@ -3576,7 +3630,7 @@ impl App {
             }
         }
         if !stuck.is_empty() {
-            self.flash(format!("{} can't be solved at these sizes and keeps its last shape: its constraints conflict", stuck.join(", ")), ToastKind::Error);
+            self.flash(format!("{} {SKETCH_STUCK} and keeps its last shape: its constraints conflict", stuck.join(", ")), ToastKind::Error);
         }
     }
 
