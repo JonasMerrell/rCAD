@@ -270,6 +270,12 @@ pub fn sew(shapes: &[&Shape], solid: bool) -> R<Shape> {
     take(ex::ex_sew(&l, 1e-4, solid), "knit")
 }
 
+/// The faces of `s` knitted together, with a solid for every closed volume they make (and what stays open
+/// as surfaces).
+pub fn solids_from_faces(s: &Shape) -> R<Shape> {
+    take(ex::ex_solids_from_faces(&s.inner, 1e-4), "knit")
+}
+
 pub fn fill(edges: &[Edge]) -> R<Shape> {
     let l = list(edges.iter().map(edge_shape));
     take(ex::ex_fill(&l), "fill")

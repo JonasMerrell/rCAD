@@ -2664,7 +2664,11 @@ fn imported_named(step: &str, format: &str, data: &str, scale: f64, merge: bool)
                     .or_else(|_| Shape::read_step(&path).map_err(|e| format!("could not read the STEP file: {e:?}")))
             };
             let _ = std::fs::remove_file(&path);
-            let s = s?;
+            let mut s = s?;
+            // IGES files often hold only the faces: those that close a volume are a solid
+            if format == "iges" && solids_of(&s).is_empty() {
+                s = occ::solids_from_faces(&s)?;
+            }
             if (scale - 1.0).abs() > 1e-12 { occ::transform(&s, DMat3::from_diagonal(DVec3::splat(scale)), DVec3::ZERO)? } else { s }
         }
         "stl" | "obj" => {

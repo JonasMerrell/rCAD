@@ -247,3 +247,27 @@ fn references_follow_a_moved_part() {
     near(volumes(&r)[0], v);
     near(r.bodies[0].bbox[1][2], 324.0);
 }
+
+/// An IGES file holds the parts' faces: closed ones come in as solids, a hollow inside one as a hollow.
+#[test]
+fn iges_faces_that_close_are_solids() {
+    let outer = Shape::box_from_corners(DVec3::ZERO, DVec3::splat(20.0));
+    let hollow = occ::cut(&outer, &Shape::box_from_corners(DVec3::splat(5.0), DVec3::splat(10.0))).unwrap();
+    let beside = Shape::box_from_corners(DVec3::new(30.0, 0.0, 0.0), DVec3::new(40.0, 10.0, 10.0));
+    let both = occ::compound(&[&hollow, &beside]).unwrap();
+    let path = std::env::temp_dir().join(format!("rcad-iges-solids-{}.igs", std::process::id()));
+    both.write_iges(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut doc = Document::default();
+    let op = json!({"type": "import", "name": "both.igs", "step": text, "format": "iges", "data": "", "scale": "1", "merge": false});
+    doc.insert("Import".into(), serde_json::from_value(op).unwrap());
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    let mut v = volumes(&r);
+    v.sort_by(f64::total_cmp);
+    assert_eq!(v.len(), 2, "{v:?}");
+    near(v[0], 1000.0);
+    near(v[1], 8000.0 - 125.0);
+    assert!(r.bodies.iter().all(|b| !b.surface));
+}
