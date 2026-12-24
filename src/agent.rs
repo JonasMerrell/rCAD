@@ -412,6 +412,16 @@ impl Session {
         check_args(name, a)?;
         // a plugin's script reaches files only with the permission, whichever way it gets here (`batch`)
         crate::plugin::check_tool(name, a)?;
+        if self.defer && schema::MODELLING_TOOLS.contains(&name) && a.get("rollback").and_then(|r| r.as_bool()).unwrap_or(false) {
+            // to undo it when it fails to build, it has to be built now
+            if self.dirty {
+                self.flushed = self.flush()?;
+            }
+            self.defer = false;
+            let r = self.call(name, a);
+            self.defer = true;
+            return r;
+        }
         if self.dirty && !self.deferrable(name, a) {
             // this call reads the built Part Studio: build the deferred changes first
             self.flushed = self.flush()?;
@@ -789,6 +799,7 @@ impl Session {
                 }
                 let mut results = vec![];
                 let mut stopped = None;
+                let (cur, old) = (self.cur, self.errors_now());
                 for (i, c) in calls.iter().enumerate() {
                     let name = c.get("tool").and_then(|t| t.as_str()).unwrap_or("");
                     if name == "batch" {
@@ -813,8 +824,20 @@ impl Session {
                 let mut v = match built {
                     Ok(Some(b)) => b,
                     Ok(None) => self.status(),
-                    Err(e) => json!({"build_error": e}),
+                    Err(e) => json!({"ok": false, "build_error": e}),
                 };
+                if v.get("new_errors").is_none() && v.get("build_error").is_none() && !self.dirty {
+                    // built part way (a call that reads the geometry): what fails since the batch began
+                    let new = if self.cur == cur {
+                        self.errors_since(&old)
+                    } else {
+                        results.iter().filter_map(|r: &Value| r["result"]["new_errors"].as_array()).flatten().cloned().collect()
+                    };
+                    if !new.is_empty() {
+                        v["ok"] = json!(false);
+                        v["new_errors"] = json!(new);
+                    }
+                }
                 v["results"] = json!(results);
                 if let Some(st) = stopped {
                     v["ok"] = json!(false);
@@ -2446,9 +2469,22 @@ pub(crate) fn tools() -> Value {
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Whether a tool result reports a failure that the call itself survived (a feature that
-/// doesn't build).
+/// doesn't build, a batch that stopped).
 pub fn failed(v: &Value) -> bool {
-    v.get("ok") == Some(&json!(false)) && v.get("new_errors").is_some()
+    v.get("ok") == Some(&json!(false)) && ["new_errors", "stopped_at", "build_error"].iter().any(|k| v.get(*k).is_some())
+}
+
+/// What failed in a result that `failed`, in one line.
+pub fn failure_text(v: &Value) -> String {
+    let st = &v["stopped_at"];
+    if let Some(e) = st["error"].as_str() {
+        return format!("stopped at call {} ({}): {e}", st["call"], st["tool"].as_str().unwrap_or("batch"));
+    }
+    if let Some(e) = v["build_error"].as_str() {
+        return e.to_string();
+    }
+    let e = &v["new_errors"][0];
+    format!("{}: {}", e["name"].as_str().unwrap_or("feature"), e["error"].as_str().unwrap_or("failed"))
 }
 
 /// The environment variable that carries the chat panel's bridge token to `rcad mcp --bridge`.
@@ -2772,8 +2808,7 @@ pub fn run_script(path: &str, stop_on_error: bool, defer: bool, no_parts: bool) 
     let report_build = |i: usize, v: Value| -> bool {
         let bad = failed(&v);
         if bad {
-            let first = v["new_errors"][0].clone();
-            println!("{}", json!({"step": i, "tool": "(build)", "error": format!("{}: {}", first["name"].as_str().unwrap_or("feature"), first["error"].as_str().unwrap_or("failed")), "result": v}));
+            println!("{}", json!({"step": i, "tool": "(build)", "error": failure_text(&v), "result": v}));
         } else {
             println!("{}", json!({"step": i, "tool": "(build)", "result": v}));
         }
@@ -2794,8 +2829,7 @@ pub fn run_script(path: &str, stop_on_error: bool, defer: bool, no_parts: bool) 
         }
         let ok = match r {
             Ok((v, _)) if failed(&v) => {
-                let first = v["new_errors"][0].clone();
-                println!("{}", json!({"step": i, "tool": name, "error": format!("{}: {}", first["name"].as_str().unwrap_or("feature"), first["error"].as_str().unwrap_or("failed")), "result": v}));
+                println!("{}", json!({"step": i, "tool": name, "error": failure_text(&v), "result": v}));
                 false
             }
             Ok((v, _)) => {

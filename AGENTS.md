@@ -104,6 +104,8 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   outright changes nothing.
   A sketch whose constraints can't all be met counts as failing too (it keeps its
   earlier shape).
+  A `batch` that stopped at a failing call (`stopped_at`) counts as failed; the
+  calls before it stay.
 - Output paths are relative to the working directory, and missing folders are
   created. Input files (`import_file`, `open_document`, images) given as
   relative paths are looked for in the working directory and then, for `run`,

@@ -167,6 +167,24 @@ fn a_save_that_fails_keeps_the_file() {
 }
 
 #[test]
+fn a_batch_that_went_wrong_is_an_error() {
+    let mut m = Mcp::start("batch");
+    m.block(json!(true));
+    let big = json!({"tool": "add_feature", "args": {"kind": "fillet", "params": {"edges": [{"kind": "edge", "point": [20, 5, 5]}], "radius": 50}}});
+    // stopped at a call that fails outright
+    let e = m.err("batch", json!({"calls": [{"tool": "delete_feature", "args": {"id": 99}}]}));
+    assert!(e.contains("stopped_at"), "{e}");
+    // rollback on a call in the batch undoes that call
+    let mut undo = big.clone();
+    undo["args"]["rollback"] = json!(true);
+    m.call("batch", json!({"calls": [undo, {"tool": "set_variable", "args": {"name": "x", "expr": "1"}}]}));
+    assert_eq!(m.features(), 2);
+    // built part way, by the call after it
+    let (v, failed) = m.call("batch", json!({"calls": [big, {"tool": "list_geometry", "args": {}}]}));
+    assert!(failed && v["new_errors"][0]["error"].is_string(), "{v}");
+}
+
+#[test]
 fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
     let mut m = Mcp::start("grants");
     m.block(json!(true));

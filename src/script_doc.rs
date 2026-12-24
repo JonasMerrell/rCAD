@@ -83,8 +83,7 @@ impl Doc {
         let r = self.0.borrow_mut().call(tool, &args);
         match r {
             Ok((v, _)) if failed(&v) => {
-                let e = &v["new_errors"][0];
-                Err(format!("{tool}: {}: {}", e["name"].as_str().unwrap_or("feature"), e["error"].as_str().unwrap_or("failed")).into())
+                Err(format!("{tool}: {}", crate::agent::failure_text(&v)).into())
             }
             Ok((v, _)) => Ok(v),
             Err(e) => Err(format!("{tool}: {e}").into()),
