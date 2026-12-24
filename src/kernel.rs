@@ -1007,7 +1007,14 @@ impl<'a> Model<'a> {
                 if faces.is_empty() {
                     return Err("select faces to remove".into());
                 }
-                self.face_op(faces, |shape, fs| occ::shell(shape, fs, -t))
+                self.face_op(faces, |shape, fs| {
+                    let s = occ::shell(shape, fs, -t)?;
+                    // too thick for the part: OpenCascade gives it back as it was
+                    if unique_faces(&s).len() == unique_faces(shape).len() && (volume(&s) - volume(shape)).abs() <= 1e-9 * volume(shape).abs() {
+                        return Err(format!("the shell changed nothing (is {:.3} mm too thick for the part?)", t.abs()));
+                    }
+                    Ok(s)
+                })
             }
             Op::Draft { faces, neutral, angle } => {
                 let a = self.ang(angle)?.to_radians();
@@ -1015,7 +1022,13 @@ impl<'a> Model<'a> {
                 let (p, n) = (v3(fr.origin), fr.normal());
                 self.face_op(faces, |shape, fs| occ::draft(shape, fs, n, a, p, n))
             }
-            Op::DeleteFace { faces } => self.face_op(faces, occ::delete_faces),
+            Op::DeleteFace { faces } => self.face_op(faces, |shape, fs| {
+                let s = occ::delete_faces(shape, fs)?;
+                if unique_faces(&s).len() == unique_faces(shape).len() && (volume(&s) - volume(shape)).abs() <= 1e-9 * volume(shape).abs() {
+                    return Err("the face could not be deleted: the faces around it don't meet to close the part without it".into());
+                }
+                Ok(s)
+            }),
             Op::SurfaceExtrude { curves, depth, symmetric, opposite } => {
                 let d = self.len(depth)?;
                 let n = self.curves_normal(curves)? * if *opposite { -1.0 } else { 1.0 };

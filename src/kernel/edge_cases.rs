@@ -248,6 +248,21 @@ fn references_follow_a_moved_part() {
     near(r.bodies[0].bbox[1][2], 324.0);
 }
 
+/// Features that change nothing say so instead of looking as if they had worked.
+#[test]
+fn a_shell_or_deleted_face_that_does_nothing_is_an_error() {
+    let mut doc = cube();
+    add(&mut doc, "shell", json!({"faces": [face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])], "thickness": "25"}));
+    let r = build(&doc);
+    assert!(last_error(&r).is_some_and(|e| e.contains("changed nothing")), "{:?}", last_error(&r));
+    near(volumes(&r)[0], 8000.0);
+    let mut doc = cube();
+    add(&mut doc, "deleteFace", json!({"faces": [face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])]}));
+    let r = build(&doc);
+    assert!(last_error(&r).is_some_and(|e| e.contains("could not be deleted")), "{:?}", last_error(&r));
+    near(volumes(&r)[0], 8000.0);
+}
+
 /// An IGES file holds the parts' faces: closed ones come in as solids, a hollow inside one as a hollow.
 #[test]
 fn iges_faces_that_close_are_solids() {
