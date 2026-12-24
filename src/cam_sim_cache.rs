@@ -54,7 +54,7 @@ pub fn key(cam: &Cam, part: &Part, stock: (DVec3, DVec3), paths: &[Toolpath], st
     let mut h = Fnv::default();
     let f = |h: &mut Fnv, v: f64| h.write(&v.to_bits().to_le_bytes());
     let v3 = |h: &mut Fnv, v: DVec3| v.to_array().into_iter().for_each(|x| f(h, x));
-    h.write(format!("rcad {} cam sim {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
+    h.write(format!("rcad {} cam sim, cuts measured on the part {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
     h.write(serde_json::to_string(cam).unwrap_or_default().as_bytes());
     h.write(&(part.tris.len() as u64).to_le_bytes());
     for t in &part.tris {

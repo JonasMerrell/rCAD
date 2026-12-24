@@ -235,7 +235,7 @@ fn fit(fc: &crate::kernel::FaceInfo, tris: &[[DVec3; 3]]) -> Surf {
 }
 
 /// A bounding volume tree over triangles, for the nearest one to a point.
-struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
@@ -250,7 +250,7 @@ struct Node {
 }
 
 impl Bvh {
-    fn new(tris: &[[DVec3; 3]]) -> Bvh {
+    pub(crate) fn new(tris: &[[DVec3; 3]]) -> Bvh {
         let mut order: Vec<u32> = (0..tris.len() as u32).collect();
         let cent: Vec<DVec3> = tris.iter().map(|t| (t[0] + t[1] + t[2]) / 3.0).collect();
         let mut nodes = vec![Node { lo: DVec3::ZERO, hi: DVec3::ZERO, first: 0, count: 0 }];
@@ -287,8 +287,36 @@ impl Bvh {
         Bvh { nodes, order }
     }
 
+    /// Whether `x` is inside the solid the triangles bound: straight up from it, an odd number of them.
+    pub(crate) fn inside(&self, tris: &[[DVec3; 3]], x: DVec3) -> bool {
+        let mut n = 0;
+        let mut stack = if self.order.is_empty() { vec![] } else { vec![0usize] };
+        while let Some(ni) = stack.pop() {
+            let b = &self.nodes[ni];
+            if x.x < b.lo.x || x.x > b.hi.x || x.y < b.lo.y || x.y > b.hi.y || x.z > b.hi.z {
+                continue;
+            }
+            if b.count == 0 {
+                stack.extend([b.first as usize, b.first as usize + 1]);
+                continue;
+            }
+            for &t in &self.order[b.first as usize..(b.first + b.count) as usize] {
+                let [a, b, c] = tris[t as usize];
+                // (an edge shared by two triangles counts for the one it is half-open to)
+                let side = |p: DVec3, q: DVec3| (p.y > x.y) != (q.y > x.y) && x.x < (q.x - p.x) * (x.y - p.y) / (q.y - p.y) + p.x;
+                if side(a, b) ^ side(b, c) ^ side(c, a) {
+                    let m = (b - a).cross(c - a);
+                    if m.z.abs() > 1e-14 && a.z - (m.x * (x.x - a.x) + m.y * (x.y - a.y)) / m.z > x.z {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n % 2 == 1
+    }
+
     /// The nearest triangle within `within`: its index, the distance and the nearest point.
-    fn closest(&self, tris: &[[DVec3; 3]], x: DVec3, within: f64) -> Option<(u32, f64, DVec3)> {
+    pub(crate) fn closest(&self, tris: &[[DVec3; 3]], x: DVec3, within: f64) -> Option<(u32, f64, DVec3)> {
         if self.order.is_empty() {
             return None;
         }

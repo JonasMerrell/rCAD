@@ -1793,6 +1793,9 @@ pub(crate) struct Planner {
     pub step: f64,
     pub helix: f64,
     pub climb: bool,
+    /// Fixtures stand beside the level: what is left there stands in the open, where the way down to the next
+    /// level may be, not in a corner, so nothing the tool can reach is left (see `open_pass`).
+    pub fixtures: bool,
 }
 
 /// A level's passes planned (`Planner::clear`), not cut yet: the passes and rings of each growth in turn.
@@ -1858,7 +1861,8 @@ impl Planner {
         let mut pieces: Vec<(usize, Piece)> = vec![];
         for _ in 0..5000 {
             let remaining = opened(&difference(material, &offset(&free, r)), 0.02);
-            if shapes_area(&remaining) < 0.05 {
+            // (a crumb is not worth a pass)
+            if shapes_area(&remaining) < if self.fixtures { 0.01 } else { 0.05 } {
                 break;
             }
             // centres whose tool reaches the material that is left
@@ -1905,7 +1909,7 @@ impl Planner {
                 match roomiest(&intersect(a, &near), r) {
                     Some((c, room)) => {
                         let rh = self.helix.min(room * 0.9).max(0.0);
-                        rings.push(Ring { free: free.clone(), remaining: remaining.clone(), near: near.clone() });
+                        rings.push(Ring { free: free.clone(), remaining: remaining.clone(), near: near.clone(), fixtures: self.fixtures });
                         pieces.push((rings.len() - 1, Piece::Helix(c, rh)));
                         free = union_all(&[flat(&free), flat(&intersect(&vec![vec![circle(c, rh.max(0.02))]], a))].concat());
                         continue;
@@ -1919,7 +1923,7 @@ impl Planner {
                     segs.extend(crate::cam_contour::clip(&self.orient(c, i == 0), &near, h, bridge));
                 }
             }
-            rings.push(Ring { free: free.clone(), remaining: remaining.clone(), near: near.clone() });
+            rings.push(Ring { free: free.clone(), remaining: remaining.clone(), near: near.clone(), fixtures: self.fixtures });
             pieces.extend(segs.into_iter().map(|sg| (rings.len() - 1, Piece::Seg(sg))));
             free = grown;
         }
@@ -2021,6 +2025,8 @@ struct Ring {
     free: Shapes,
     remaining: Shapes,
     near: Shapes,
+    /// Fixtures stand beside the level (`Planner::fixtures`).
+    fixtures: bool,
 }
 
 /// A centre counts as clear of material when its tool misses it by this much.
@@ -2153,7 +2159,7 @@ impl Level<'_, '_> {
     /// round the part.
     /// The planning half of a level (no path builder: it can run beside other levels).
     pub(crate) fn planner(&self) -> Planner {
-        Planner { r: self.r, step: self.step, helix: self.helix, climb: self.climb }
+        Planner { r: self.r, step: self.step, helix: self.helix, climb: self.climb, fixtures: false }
     }
 
     /// Clear the level: `a` = where the centre may go, `material` = the stock there, `cleared` = centres the
@@ -2311,11 +2317,11 @@ impl Level<'_, '_> {
                             .unwrap_or(s.pts.len() / 2);
                         let first = s.pts[..=m].to_vec();
                         let second: Vec<P2> = s.pts[m..].iter().rev().copied().collect();
-                        self.open_pass(&first, &remaining, &free, a, &near, h);
-                        self.open_pass(&second, &remaining, &free, a, &near, h);
+                        self.open_pass(&first, &remaining, &free, a, &near, h, ring.fixtures);
+                        self.open_pass(&second, &remaining, &free, a, &near, h, ring.fixtures);
                     } else {
                         let backwards = if hit(fe) != hit(be) { hit(fe) } else if hit(fe) { be < fe } else { fs > bs + 0.5 * h };
-                        self.open_pass(if backwards { &rev } else { &s.pts }, &remaining, &free, a, &near, h);
+                        self.open_pass(if backwards { &rev } else { &s.pts }, &remaining, &free, a, &near, h, ring.fixtures);
                     }
                 }
             }
@@ -2323,7 +2329,7 @@ impl Level<'_, '_> {
     }
 
     /// Cut an open pass, eased onto from the cleared ground over its first stretch when it starts head-on.
-    fn open_pass(&mut self, pts: &[P2], remaining: &Shapes, free: &Shapes, a: &Shapes, near: &Shapes, h: f64) {
+    fn open_pass(&mut self, pts: &[P2], remaining: &Shapes, free: &Shapes, a: &Shapes, near: &Shapes, h: f64, fixtures: bool) {
         let r = self.r;
         if pts.len() < 2 {
             return;
@@ -2337,24 +2343,51 @@ impl Level<'_, '_> {
         // is meant to cut, and the ring it leaves there counts as cleared)
         let per: f64 = pts.windows(2).map(|w| DVec2::from(w[0]).distance(DVec2::from(w[1]))).sum();
         let ease = (4.0 * r).max(3.0 * self.step).min(0.4 * per);
-        let mut run: Vec<P2> = vec![];
-        let mut acc = 0.0;
-        for (i, q) in pts.iter().enumerate() {
-            if i > 0 {
-                acc += DVec2::from(pts[i - 1]).distance(DVec2::from(*q));
+        let reach = 1.5 * self.step + h;
+        // (`from`: how far on it is eased, `to`: where it ends)
+        let eased = |from: f64, to: f64| -> Vec<P2> {
+            let mut run: Vec<P2> = vec![];
+            let mut acc = 0.0;
+            for (i, q) in pts.iter().enumerate() {
+                if i > 0 {
+                    acc += DVec2::from(pts[i - 1]).distance(DVec2::from(*q));
+                }
+                if acc >= from {
+                    run.push(*q);
+                    if acc >= to {
+                        break;
+                    }
+                    continue;
+                }
+                let q = DVec2::from(*q);
+                let f = nearest_on(free, q).filter(|f| f.distance(q) <= reach).unwrap_or(q);
+                let t = acc / from;
+                run.push((f + (q - f) * (t * t * (3.0 - 2.0 * t))).to_array());
             }
-            if acc >= ease {
-                run.extend(pts[i..].iter().copied());
-                break;
-            }
-            let q = DVec2::from(*q);
-            let f = nearest_on(free, q).filter(|f| f.distance(q) <= 1.5 * self.step + h).unwrap_or(q);
-            let t = acc / ease;
-            run.push((f + (q - f) * (t * t * (3.0 - 2.0 * t))).to_array());
-        }
+            run
+        };
+        let run = eased(ease, f64::INFINITY);
         self.go_to(DVec2::from(run[0]), a, near, free);
         if run.len() > 1 {
             self.run(&run[1..], near);
+        }
+        // what it left between the easing and its line, in passes eased over less and less of it: beside a fixture
+        // it stands in the open, at the same place on every level, and a later way down would run into it
+        if fixtures {
+            let mut done = ease;
+            while done > 0.5 * r {
+                let from = if done > r { done / 2.0 } else { 0.0 };
+                let mut run = eased(from, done);
+                if from == 0.0 {
+                    let q = DVec2::from(pts[0]);
+                    if let Some(f) = nearest_on(free, q).filter(|f| f.distance(q) <= reach) {
+                        run.insert(0, f.to_array());
+                    }
+                }
+                self.go_to(DVec2::from(run[0]), a, near, free);
+                self.run(&run[1..], near);
+                done = from;
+            }
         }
     }
 }
@@ -2652,6 +2685,9 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
     // above it), then cut one after another, as they were when planned in turn
     let zs: Vec<f64> = levels(top, bottom, stepdown(op, t), &kept).into_iter().collect();
     // the part's outlines first, in the order the levels ask for them (the outline cache goes by height)
+    // what the fixtures keep the tool off, level by level: stock there stays, so no pass and no way down counts on it
+    // being gone
+    let fixed: Vec<Shapes> = zs.iter().map(|&z| crate::cam_paths::fixture_keep_out(ctx, t, z)).collect();
     let shadows: Vec<(Shapes, Option<Shapes>)> = zs.iter().map(|&z| (ctx.geo.shadow(z - op.leave_floor), stock.map(|_| ctx.geo.shadow(z)))).collect();
     let cam = ctx.cam;
     let planned: Vec<Option<(f64, f64, f64, Shapes, LevelPlan)>> = par_map(zs.len(), |i, _| {
@@ -2660,7 +2696,8 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
         // the floors less than leave_floor below this level stay covered
         let shadow = &shadows[i].0;
         // (without hairline slits: the part's outline can have cracks between its triangles that the offset keeps)
-        let a = opened(&difference(&bound, &offset(shadow, r + op.leave)), 0.1);
+        let open = opened(&difference(&bound, &offset(shadow, r + op.leave)), 0.1);
+        let a = if fixed[i].is_empty() { open } else { opened(&difference(&open, &fixed[i]), 0.1) };
         let material = match stock {
             // (with what hangs over the level: stock whose underside is above it but below the level before, which
             // the flutes take with their side as they pass under it. An earlier setup's cut from the other side
@@ -2681,7 +2718,7 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
             _ if deep > 1e-6 => step.min(AREA_SHARE * area_max.min(area_power) / deep).min(WIDTH_SHARE * widest(t.diameter, deep)),
             _ => step,
         };
-        let plan = Planner { r, step: level_step, helix, climb: op.climb }.clear(&a, &material, &vec![]);
+        let plan = Planner { r, step: level_step, helix, climb: op.climb, fixtures: !fixed[i].is_empty() }.clear(&a, &material, &vec![]);
         Some((z, z_prev, level_step, a, plan))
     });
     let mut done: Vec<(f64, Shapes)> = vec![];
@@ -2694,6 +2731,16 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
         let mut lv = Level { pb: &mut *pb, z, z_from, r, step: level_step, feed, fast, climb: op.climb, helix, slack, blocking: Default::default(), hop: Some(&|p, q| hop(&done, p, q)) };
         lv.cut(plan, &a);
         done.push((z, a));
+    }
+    if zs.iter().zip(&fixed).zip(&shadows).any(|((z, f), (shadow, _))| {
+        let left = match stock {
+            Some(m) => leftover_under_shadow(m, shadow, *z, *z, op.leave),
+            None => difference(&rect(lo, hi), &offset(shadow, op.leave.max(0.0))),
+        };
+        // (what a tool out there reaches in under it isn't left)
+        shapes_area(&intersect(&offset(f, -r), &left)) > 0.5
+    }) {
+        tp.warnings.push("leaves the stock beside the fixtures: the tool can't get in there".into());
     }
     if !any {
         tp.warnings.push("nothing to clear".into());
@@ -3635,6 +3682,85 @@ mod tests {
         let low = generate(&c, &part).remove(0);
         assert!(low.moves.iter().any(|m| matches!(m, Move::Feed(..))));
         assert!(low.moves.iter().all(|m| !matches!(m, Move::Feed(p, _) if p[2] < 9.0 - 1e-6)));
+    }
+
+    /// A surface over a rectangle, a triangle pair per millimetre, with its sides and underside.
+    fn surface(l: usize, w: usize, h: impl Fn(f64, f64) -> f64) -> Part {
+        let p = |i: usize, j: usize| DVec3::new(i as f64, j as f64, h(i as f64, j as f64) as f32 as f64);
+        let q = |i: usize, j: usize| DVec3::new(i as f64, j as f64, 0.0);
+        let mut t = vec![];
+        for j in 0..w {
+            for i in 0..l {
+                t.extend([[p(i, j), p(i + 1, j), p(i + 1, j + 1)], [p(i, j), p(i + 1, j + 1), p(i, j + 1)]]);
+                t.extend([[q(i, j), q(i + 1, j + 1), q(i + 1, j)], [q(i, j), q(i, j + 1), q(i + 1, j + 1)]]);
+            }
+        }
+        for i in 0..l {
+            t.extend([[q(i, 0), q(i + 1, 0), p(i + 1, 0)], [q(i, 0), p(i + 1, 0), p(i, 0)]]);
+            t.extend([[q(i + 1, w), q(i, w), p(i, w)], [q(i + 1, w), p(i, w), p(i + 1, w)]]);
+        }
+        for j in 0..w {
+            t.extend([[q(0, j + 1), q(0, j), p(0, j)], [q(0, j + 1), p(0, j), p(0, j + 1)]]);
+            t.extend([[q(l, j), q(l, j + 1), p(l, j + 1)], [q(l, j), p(l, j + 1), p(l, j)]]);
+        }
+        Part::new(&t, &[], "top")
+    }
+
+    /// Shrinking the area could leave a spike out to its old edge, and growing it again a half disc sticking out of
+    /// it as far as the tool's radius: the passes then ran round that, through the part.
+    #[test]
+    fn roughing_round_a_ridge_keeps_off_it() {
+        let a = 2.6886697934122963f64;
+        let part = surface(60, 60, |x, y| (16.0 - ((x - 30.0) * a.cos() + (y - 30.0) * a.sin()).abs() * 0.9).max(2.0));
+        let mut c = Cam::default();
+        let t = tool(&mut c, ToolKind::Flat, 8.0);
+        (c.stock.side, c.stock.top, c.stock.bottom) = (2.0, 1.0, 0.0);
+        let id = c.add_op(OpKind::Adaptive, t);
+        let o = c.op_mut(id).unwrap();
+        (o.stepdown, o.stepover, o.leave, o.leave_floor) = (Some(5.0), Some(0.5), 0.0, 0.0);
+        let (s, _) = sim(&c, &part);
+        let bad: Vec<_> = s.events.iter().filter(|e| matches!(e.kind, EventKind::Gouge | EventKind::Rapid)).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// The stock beside a clamp stays where the tool can't get in there, and the way down to the next level doesn't
+    /// take it for cleared.
+    #[test]
+    fn roughing_beside_a_clamp_knows_its_stock_is_still_there() {
+        let part = surface(60, 40, |x, _| 3.0 + 17.0 * x / 60.0);
+        for (depth, stepover) in [(1.5, 0.3), (3.0, 0.3), (5.0, 0.15)] {
+            let mut c = Cam::default();
+            let t = tool(&mut c, ToolKind::Flat, 6.0);
+            (c.stock.side, c.stock.top, c.stock.bottom) = (6.0, 1.0, 0.0);
+            c.origin = crate::cam::Origin::Model;
+            c.fixtures.push(crate::cam::Fixture { name: "clamp".into(), min: [-30.0, 16.0, 0.0], max: [8.0, 24.0, 24.0] });
+            let id = c.add_op(OpKind::Adaptive, t);
+            let o = c.op_mut(id).unwrap();
+            (o.stepdown, o.stepover) = (Some(depth), Some(stepover));
+            let (s, paths) = sim(&c, &part);
+            let bad: Vec<_> = s.events.iter().filter(|e| matches!(e.kind, EventKind::Gouge | EventKind::Rapid | EventKind::Fixture)).collect();
+            assert!(bad.is_empty(), "{depth} {stepover}: {bad:?}");
+            assert!(paths[0].warnings.iter().any(|w| w.contains("leaves the stock beside the fixtures")), "{:?}", paths[0].warnings);
+        }
+    }
+
+    /// A pass that starts head-on is eased out to its line; what that leaves beside a clamp is cut too, or it stands
+    /// there on every level until a way down runs into it.
+    #[test]
+    fn roughing_beside_a_clamp_leaves_nothing_it_can_reach() {
+        let cone = |x: f64, y: f64, u: f64, v: f64, r: f64, h: f64| h * (1.3 * (1.0 - (x - u).hypot(y - v) / r)).clamp(0.0, 1.0);
+        let part = surface(60, 40, |x, y| 2.0 + cone(x, y, 16.98, 29.4, 11.19, 8.57).max(cone(x, y, 15.15, 18.47, 14.66, 5.37)));
+        let mut c = Cam::default();
+        let t = tool(&mut c, ToolKind::Flat, 8.0);
+        (c.stock.side, c.stock.top, c.stock.bottom) = (0.0, 0.0, 0.0);
+        c.origin = crate::cam::Origin::Model;
+        c.fixtures.push(crate::cam::Fixture { name: "clamp".into(), min: [-30.0, 16.0, 0.0], max: [8.0, 24.0, 15.0] });
+        let id = c.add_op(OpKind::Adaptive, t);
+        let o = c.op_mut(id).unwrap();
+        (o.stepdown, o.stepover, o.leave, o.leave_floor) = (Some(1.5), Some(0.5), 0.0, 0.2);
+        let (s, _) = sim(&c, &part);
+        let bad: Vec<_> = s.events.iter().filter(|e| matches!(e.kind, EventKind::Gouge | EventKind::Rapid | EventKind::Fixture)).collect();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     #[test]
