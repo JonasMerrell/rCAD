@@ -508,13 +508,15 @@ fn generated(name: &str) -> Option<Footprint> {
         }
         let rows = n / 2;
         let h = (rows - 1) as f64 * 2.54;
+        // 300 mil between the rows, 600 mil from 32 pins up
+        let (x, w) = if n >= 32 { (7.62, 13.97) } else { (3.81, 6.35) };
         for i in 0..rows {
-            f.pads.push(tht(i + 1, [-3.81, h / 2.0 - i as f64 * 2.54], 1.6, 0.8));
+            f.pads.push(tht(i + 1, [-x, h / 2.0 - i as f64 * 2.54], 1.6, 0.8));
         }
         for i in 0..rows {
-            f.pads.push(tht(rows + i + 1, [3.81, -h / 2.0 + i as f64 * 2.54], 1.6, 0.8));
+            f.pads.push(tht(rows + i + 1, [x, -h / 2.0 + i as f64 * 2.54], 1.6, 0.8));
         }
-        let (w, l) = (6.35, h + 2.54);
+        let l = h + 2.54;
         f.silk = notch_outline(w, l);
         f.body = vec![Solid::Box { lo: [-w / 2.0, -l / 2.0, 0.5], hi: [w / 2.0, l / 2.0, 3.8] }];
         for p in &f.pads {
@@ -640,8 +642,9 @@ fn generated(name: &str) -> Option<Footprint> {
                 body_rect = ([-bw / 2.0, -4.0], [bw / 2.0, 4.2]);
             }
             "SW_6mm" => {
-                f.pads = vec![tht(1, [-3.25, 2.25], 2.0, 1.1), tht(2, [3.25, 2.25], 2.0, 1.1), tht(1, [-3.25, -2.25], 2.0, 1.1), tht(2, [3.25, -2.25], 2.0, 1.1)];
-                f.pads[2].shape = PadShape::Round;
+                // the switch joins the legs 6.5 mm apart (each row) and closes the 4.5 mm between rows
+                f.pads = vec![tht(1, [-3.25, 2.25], 2.0, 1.1), tht(1, [3.25, 2.25], 2.0, 1.1), tht(2, [-3.25, -2.25], 2.0, 1.1), tht(2, [3.25, -2.25], 2.0, 1.1)];
+                f.pads[1].shape = PadShape::Round;
                 f.silk = vec![G::Rect([-3.0, -3.0], [3.0, 3.0]), G::Circle([0.0, 0.0], 1.75)];
                 f.body = vec![Solid::Box { lo: [-3.0, -3.0, 0.0], hi: [3.0, 3.0, 3.5] }, Solid::Cyl { c: [0.0, 0.0], r: 1.75, z0: 3.5, h: 1.5 }];
                 body_rect = ([-3.0, -3.0], [3.0, 3.0]);
@@ -1086,6 +1089,25 @@ mod tests {
                     assert!(((v / GRID).round() * GRID - v).abs() < 1e-6, "{} pin {} at {:?}", s.key, p.num, p.at);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn buttons_and_wide_dips_match_the_real_parts() {
+        // a 6 mm tactile switch joins the legs that are 6.5 mm apart: they must be one pin, or
+        // the button is a permanent short (KiCad's SW_PUSH_6mm)
+        let f = footprint("SW_6mm").unwrap();
+        assert_eq!(f.pads.len(), 4);
+        for a in &f.pads {
+            for b in &f.pads {
+                assert_eq!(a.num == b.num, (a.at[1] - b.at[1]).abs() < 1e-9, "{a:?} {b:?}");
+            }
+        }
+        // rows 300 mil apart up to 28 pins, 600 mil from 32
+        for (name, w) in [("DIP-8", 7.62), ("DIP-28", 7.62), ("DIP-40", 15.24)] {
+            let f = footprint(name).unwrap();
+            assert!((f.pads.last().unwrap().at[0] - f.pads[0].at[0] - w).abs() < 1e-9, "{name}");
+            assert_eq!(f.pads[0].at[1], f.pads.last().unwrap().at[1]);
         }
     }
 }
