@@ -3607,13 +3607,16 @@ impl App {
                 ui.end_row();
             }
             ui.add(egui::TextEdit::singleline(&mut self.var_name).hint_text("name").desired_width(90.0));
-            ui.add(egui::TextEdit::singleline(&mut self.var_value).hint_text("value").desired_width(90.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.var_value).hint_text("value").desired_width(90.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let valid = is_ident(&self.var_name) && !self.var_value.trim().is_empty() && !self.doc.variables.iter().any(|v| v.name == self.var_name);
-            if ui.add_enabled(valid, egui::Button::new("Add")).clicked() {
+            if ui.add_enabled(valid, egui::Button::new("Add")).clicked() || (enter && valid) {
                 self.checkpoint();
                 self.doc.variables.push(doc::Variable { name: self.var_name.trim().into(), expr: self.var_value.trim().into() });
                 self.var_name.clear();
                 self.var_value.clear();
+                // a dimension may have been waiting for this name
+                self.solve_sketches();
                 self.changed();
             }
             ui.end_row();
@@ -3627,6 +3630,7 @@ impl App {
             };
             self.checkpoint();
             self.doc.variables.remove(i);
+            self.solve_sketches();
             self.changed();
         }
         ui.add_space(4.0);
