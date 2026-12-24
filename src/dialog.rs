@@ -197,26 +197,31 @@ pub fn seed_from_picks(op: &mut Op, picks: &[Ref], doc: &Document) {
 /// A viewport or tree pick while the dialog is open.
 pub fn add_pick(app: &mut App, r: Ref) {
     let Some(d) = &mut app.dialog else { return };
-    let fid = d.feature;
-    let mut active = d.active_field;
-    let Some(f) = app.doc.feature_mut(fid) else { return };
-    let mut fields = sel_fields(&mut f.op);
-    if fields.is_empty() {
-        return;
+    let Some(f) = app.doc.feature_mut(d.feature) else { return };
+    match put_pick(&mut f.op, d.active_field, r) {
+        Some(Ok(active)) => {
+            d.active_field = active;
+            app.changed();
+        }
+        Some(Err(hint)) => app.flash(format!("Select {hint}"), crate::app::ToastKind::Info),
+        None => {}
     }
+}
+
+/// Put `r` into (or take it back out of) field `active` of `op`, or the first field that takes it.
+/// Gives the field it went to, or what `active` wants when none takes it; None: no fields.
+fn put_pick(op: &mut Op, active: usize, r: Ref) -> Option<Result<usize, &'static str>> {
+    let mut fields = sel_fields(op);
+    // the field picked before may be gone (an "Up to face" set back to Blind)
+    let mut active = active.min(fields.len().checked_sub(1)?);
     // if the active field doesn't take this kind, try the others
-    if !fields[active.min(fields.len() - 1)].1.ok(&r) {
-        if let Some(i) = fields.iter().position(|f| f.1.ok(&r)) {
-            active = i;
-        } else {
-            let hint = fields[active.min(fields.len() - 1)].1.hint();
-            drop(fields);
-            app.flash(format!("Select {hint}"), crate::app::ToastKind::Info);
-            return;
+    if !fields[active].1.ok(&r) {
+        match fields.iter().position(|f| f.1.ok(&r)) {
+            Some(i) => active = i,
+            None => return Some(Err(fields[active].1.hint())),
         }
     }
-    let (_, _, slot) = &mut fields[active];
-    match slot {
+    match &mut fields[active].2 {
         Slot::Many(v) => {
             one_by_one(v, &r);
             if let Some(i) = v.iter().position(|x| *x == r) {
@@ -233,11 +238,7 @@ pub fn add_pick(app: &mut App, r: Ref) {
             }
         }
     }
-    drop(fields);
-    if let Some(d) = &mut app.dialog {
-        d.active_field = active;
-    }
-    app.changed();
+    Some(Ok(active))
 }
 
 /// Everything referenced by the open dialog (for highlighting).
@@ -293,6 +294,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.dialog = None;
         return;
     };
+    let active = active.min(sel_fields(&mut f.op.clone()).len().saturating_sub(1));
     let kind = f.op.kind();
     let name = f.name.clone();
     let error = app.errors.get(&fid).cloned();
@@ -922,5 +924,32 @@ fn hint_for(kind: &str) -> String {
         "fillet" | "chamfer" => "Click model edges, or faces for all their edges".into(),
         "hole" => "Click sketch points where holes go".into(),
         _ => format!("{} options", kind_label(kind)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(x: f64) -> Ref {
+        Ref::Face { point: [x, 0.0, 10.0], normal: [0.0, 0.0, 1.0], name: Default::default() }
+    }
+
+    #[test]
+    fn a_pick_goes_to_a_field_that_is_still_there() {
+        let mut op = Op::new_default("extrude").unwrap();
+        if let Op::Extrude { end, .. } = &mut op {
+            *end = EndType::UpToFace;
+        }
+        // "Up to face" is the second field; back to Blind there is only the first
+        assert_eq!(put_pick(&mut op, 1, face(1.0)), Some(Ok(1)));
+        if let Op::Extrude { end, .. } = &mut op {
+            *end = EndType::Blind;
+        }
+        assert_eq!(put_pick(&mut op, 1, face(2.0)), Some(Ok(0)));
+        let Op::Extrude { profiles, .. } = &op else { unreachable!() };
+        assert_eq!(profiles, &[face(2.0)]);
+        // what it can't take says what it wants
+        assert!(matches!(put_pick(&mut op, 1, Ref::Vertex { point: [0.0; 3] }), Some(Err(_))));
     }
 }
