@@ -2540,7 +2540,7 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
                 if resume && faces.len() < 1500 {
                     ffi::extra::ex_tris_keep(&b.shape.inner);
                 }
-                let mesh = mesh_body_in(&b.shape, bb).map(|mut m| {
+                let mesh = mesh_body_in(&b.shape, bb, f64::INFINITY).map(|mut m| {
                     m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     m
                 });
@@ -2635,6 +2635,58 @@ fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId
     (m.bodies.iter().map(|b| Body { id: b.id, shape: own(&b.shape) }).collect(), out.features, m.frames)
 }
 
+/// How far the triangles of an exported STL may be off the part (mm).
+const STL_TOL: f64 = 0.01;
+
+/// A body's triangles for a binary STL: meshed like the ones shown (their limit on the angle between
+/// triangles, their second try when there are gaps), but never more than [`STL_TOL`] off.
+fn stl_tris(shape: &Shape) -> R<Vec<[DVec3; 3]>> {
+    let m = mesh_body_in(shape, None, STL_TOL)?;
+    let timed_out = ffi::extra::ex_mesh_timed_out();
+    let again = |angular: f64| -> R<Vec<[DVec3; 3]>> {
+        if !ffi::extra::ex_refine_mesh(&shape.inner, STL_TOL, angular) {
+            return Err("meshing failed".into());
+        }
+        Ok(unique_faces(shape).iter().flat_map(face_tris).collect())
+    };
+    if m.faces.len() >= 1500 {
+        // a faceted shape keeps the triangles it has, and those may be coarser
+        return again(0.15);
+    }
+    let v = |i: u32| DVec3::from_array([0, 1, 2].map(|k| m.positions[3 * i as usize + k] as f64));
+    let tris = || m.indices.chunks(3).map(|t| [v(t[0]), v(t[1]), v(t[2])]).collect();
+    let gaps = if m.surface { 0 } else { mesh_open_edges(&m).len() };
+    if !timed_out && gaps == 0 {
+        return Ok(tris());
+    }
+    // out of time (that mesh is coarse), or gaps: the text STL's mesh, unless it is no better
+    ffi::extra::ex_clean_mesh(&shape.inner);
+    let plain = again(0.5)?;
+    let b = BodyMesh { positions: plain.iter().flatten().flat_map(|p| p.as_vec3().to_array()).collect(), indices: (0..3 * plain.len() as u32).collect(), ..Default::default() };
+    Ok(if timed_out || mesh_open_edges(&b).len() < gaps { plain } else { tris() })
+}
+
+fn stl_binary(shapes: &[&Shape]) -> R<Vec<u8>> {
+    let mut out = vec![0u8; 84];
+    out[..24].copy_from_slice(b"rCAD binary STL        \0");
+    let mut n = 0u32;
+    for s in shapes {
+        for t in stl_tris(s)? {
+            let nrm = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+            for q in [nrm, t[0], t[1], t[2]] {
+                q.as_vec3().to_array().iter().for_each(|c| out.extend(c.to_le_bytes()));
+            }
+            out.extend([0u8, 0]);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Err("the parts could not be meshed".into());
+    }
+    out[80..84].copy_from_slice(&n.to_le_bytes());
+    Ok(out)
+}
+
 /// Rebuild and write every body to a STEP or STL file.
 pub fn export(doc: &Document, format: &str, path: &str) -> Result<(), String> {
     let bodies = build_bodies(doc);
@@ -2661,7 +2713,9 @@ pub fn export(doc: &Document, format: &str, path: &str) -> Result<(), String> {
     let shape = occ::compound(&shapes)?;
     match format {
         "step" => shape.write_step(path).map_err(|e| format!("{e:?}")),
-        "stl" => shape.write_stl_with_tolerance(path, 0.01).map_err(|e| format!("{e:?}")),
+        "stl" => shape.write_stl_with_tolerance(path, STL_TOL).map_err(|e| format!("{e:?}")),
+        // binary, at least as fine as "stl"
+        "stl-binary" => std::fs::write(path, stl_binary(&shapes)?).map_err(|e| e.to_string()),
         // "stl@0.05": STL with that mesh tolerance (mm)
         f if f.starts_with("stl@") => {
             let tol: f64 = f[4..].parse().map_err(|_| "bad STL tolerance")?;
@@ -3626,19 +3680,20 @@ fn circle_from_points(pts: &[DVec3]) -> Option<(DVec3, DVec3)> {
 /// Triangulate a body face by face, keeping the face index of each triangle,
 /// and collect its edges as polylines.
 pub fn mesh_body(shape: &Shape) -> R<BodyMesh> {
-    mesh_body_in(shape, None)
+    mesh_body_in(shape, None, f64::INFINITY)
 }
 
-/// `mesh_body`, with the shape's box when it is known (it sets how finely it is meshed).
-fn mesh_body_in(shape: &Shape, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
-    let m = mesh_body_level(shape, 0, bb)?;
+/// `mesh_body`, with the shape's box when it is known (it sets how finely it is meshed),
+/// and at most `max_off` mm off.
+fn mesh_body_in(shape: &Shape, bb: Option<(DVec3, DVec3)>, max_off: f64) -> R<BodyMesh> {
+    let m = mesh_body_level(shape, 0, bb, max_off)?;
     // a mesh that ran out of time (and fell back to a coarse one) would only take longer again
     if m.faces.len() >= 1500 || m.surface || ffi::extra::ex_mesh_timed_out() || mesh_open_edges(&m).is_empty() {
         return Ok(m);
     }
     // the mesher left gaps (it struggles with tiny edges): try more careful settings
     for level in 1..=3 {
-        if let Ok(m2) = mesh_body_level(shape, level, None) {
+        if let Ok(m2) = mesh_body_level(shape, level, None, max_off) {
             if mesh_open_edges(&m2).is_empty() {
                 return Ok(m2);
             }
@@ -3670,13 +3725,13 @@ pub fn mesh_open_edges(m: &BodyMesh) -> Vec<([f64; 3], [f64; 3])> {
     count.into_iter().filter(|(_, v)| *v > 0).map(|((a, b), _)| (f(a), f(b))).collect()
 }
 
-fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>) -> R<BodyMesh> {
+fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>, max_off: f64) -> R<BodyMesh> {
     let (lo, hi) = bb.unwrap_or_else(|| {
         let b = opencascade::bounding_box::aabb(shape);
         (b.min(), b.max())
     });
     let diag = (hi - lo).length().max(1.0);
-    let tol = (diag * 0.0008).clamp(0.005, 0.5);
+    let tol = (diag * 0.0008).clamp(0.005, 0.5).min(max_off);
     // the angular limit keeps small and large curved faces smooth alike (~8.6°)
     let meshed = if level == 0 { ffi::extra::ex_mesh(&shape.inner, tol, 0.15) } else { ffi::extra::ex_mesh_careful(&shape.inner, tol, 0.15, level) };
     if !meshed {

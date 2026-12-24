@@ -17,6 +17,7 @@ mod inner {
         pub fn ex_fixed(s: &TopoDS_Shape) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_unify(s: &TopoDS_Shape) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_mesh(s: &TopoDS_Shape, linear: f64, angular: f64) -> bool;
+        pub fn ex_refine_mesh(s: &TopoDS_Shape, linear: f64, angular: f64) -> bool;
         pub fn ex_clean_mesh(s: &TopoDS_Shape);
         pub fn ex_mesh_timed_out() -> bool;
         pub fn ex_mesh_careful(s: &TopoDS_Shape, linear: f64, angular: f64, level: i32) -> bool;

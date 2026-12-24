@@ -718,6 +718,16 @@ inline bool ex_mesh(const TopoDS_Shape &s, double linear, double angular) {
   }
 }
 
+/// Mesh again the faces whose triangles are coarser than `linear`; the finer ones stay. No time limit.
+inline bool ex_refine_mesh(const TopoDS_Shape &s, double linear, double angular) {
+  try {
+    BRepMesh_IncrementalMesh m(s, linear, Standard_False, angular, Standard_True);
+    return m.IsDone();
+  } catch (...) {
+    return false;
+  }
+}
+
 // Drop the shape's triangulations (BRepTools::Clean).
 inline void ex_clean_mesh(const TopoDS_Shape &s) {
   try {
