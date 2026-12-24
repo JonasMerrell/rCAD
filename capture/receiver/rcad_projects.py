@@ -1162,6 +1162,34 @@ class Projects:
             threading.Timer(30, lambda: job.done or job.proc.poll() is not None or job.proc.terminate()).start()
         return True
 
+    def _edit_document(self, rcad, path, steps, timeout, results, stop_on_error=False):
+        """Open the document, run `steps` and save it: (error or None, why it wasn't put in place or
+        None). Rebuilding can take minutes, so it is saved beside the document first, and only
+        replaces it when nobody else (a save from a computer, a chat) changed it meanwhile."""
+        before = self.etag(path)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".rcad-upload-", suffix=".json")
+        os.close(fd)
+        try:
+            err = self._run_script(rcad, [{"tool": "open_document", "args": {"path": path}}, *steps,
+                                          {"tool": "save_document", "args": {"path": tmp}}],
+                                   os.path.dirname(path), timeout, results, stop_on_error=stop_on_error)
+            if not any(r.get("tool") == "save_document" and not r.get("error") for r in results):
+                return err, None
+            with self.lock:
+                running = self.busy.get(path)
+                if running and running in self.jobs and not self.jobs[running].done:
+                    return err, "Claude started on this document meanwhile, so nothing was changed: try again when it's done"
+                if self.etag(path) != before:
+                    return err, "the document changed on netdash meanwhile, so nothing was changed: load it again and retry"
+                keep_mode(tmp, path)
+                os.replace(tmp, path)
+            return err, None
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
     # ---------------------------------------------------------------- notes
 
     def note(self, did, body):
@@ -1197,14 +1225,15 @@ class Projects:
             return 503, {"error": "rcad is not installed on this computer"}
         with lk:
             results = []
-            err = self._run_script(rcad, [{"tool": "open_document", "args": {"path": path}}, {"tool": "note", "args": args},
-                                          {"tool": "save_document", "args": {"path": path}}], os.path.dirname(path), 300, results)
+            err, conflict = self._edit_document(rcad, path, [{"tool": "note", "args": args}], 300, results)
             step = next((r for r in results if r.get("tool") == "note"), {})
             res = step.get("result")
             if not isinstance(res, dict):
                 return (400 if step.get("error") else 500), {"error": step.get("error") or err or "rcad didn't change the note"}
             if err:
                 return 500, {"error": f"the note was made but not saved: {err}"}
+            if conflict:
+                return 409, {"error": conflict}
         # a project that commits on save gets the note committed (and synced) as the editor would
         if self._git_root(os.path.dirname(path), self.roots[int(did.split("-", 1)[0])]):
             threading.Thread(target=self.github, args=(["sync", "--doc", path, "--message", "A note from the rCAD phone app"], 180), daemon=True).start()
@@ -1411,9 +1440,7 @@ class Projects:
             return 503, {"error": "rcad is not installed on this computer"}, None
         with lk:
             results = []
-            err = self._run_script(rcad, [{"tool": "open_document", "args": {"path": path}}, *steps,
-                                          {"tool": "save_document", "args": {"path": path}}],
-                                   os.path.dirname(path), 600, results, stop_on_error=stop_on_error)
+            err, conflict = self._edit_document(rcad, path, steps, 600, results, stop_on_error)
             step = next((r for r in results if r.get("tool") == tool), {})
             res = step.get("result")
             saved = any(r.get("tool") == "save_document" and not r.get("error") for r in results)
@@ -1423,6 +1450,8 @@ class Projects:
                 return (400 if step.get("error") else 500), {"error": step.get("error") or err or "rcad didn't change it"}, step
             if not saved:
                 return 500, {"error": f"changed but not saved: {err}"}, step
+            if conflict:
+                return 409, {"error": conflict}, None
         if self._git_root(os.path.dirname(path), self.roots[int(did.split("-", 1)[0])]):
             threading.Thread(target=self.github, args=(["sync", "--doc", path, "--message", message], 180), daemon=True).start()
         return 200, res, step

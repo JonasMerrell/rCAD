@@ -36,6 +36,7 @@ STUB = textwrap.dedent('''\
             elif t == "new_document":
                 doc = {"format": "cad-rust-app/workspace-1", "studios": [{"name": "Part Studio 1", "doc": {}}], "assemblies": []}
             elif t == "save_document":
+                time.sleep(float(os.environ.get("STUB_SLOW_EDIT") or 0))
                 json.dump(doc, open(args["path"], "w"), indent=2)
             elif t == "export_web":
                 if "assembly" in args and os.environ.get("STUB_SLOW_EXPORT"):
@@ -755,6 +756,43 @@ class ProjectsTest(unittest.TestCase):
         for bad in ({"id": 4}, {"id": "4", "params": {"radius": "2"}}, {"id": 4, "params": {"radius": ""}}, {"id": 4, "params": {"radius": [1]}}):
             self.assertEqual(self.req("POST", f"/api/doc/{did}/feature", bad)[0], 400, bad)
         self.assertEqual(self.req("POST", f"/api/doc/{did}/feature", {"id": 42, "params": {"radius": "2"}})[0], 400)
+
+    def test_an_edit_never_undoes_what_was_saved_meanwhile(self):
+        os.environ["STUB_DIR"] = self.tmp
+        os.environ["STUB_SLOW_EDIT"] = "1.5"  # the rebuild
+        self.addCleanup(os.environ.pop, "STUB_DIR", None)
+        self.addCleanup(os.environ.pop, "STUB_SLOW_EDIT", None)
+        did = self.doc()[0]["id"]
+        path = os.path.join(self.projects_dir, "Bracket", "bracket.json")
+        for route, body in (("feature", {"id": 4, "params": {"radius": "5"}}), ("rollback", {"at": 1}),
+                            ("note", {"at": [1, 2, 3], "text": "Chamfer"})):
+            got = []
+            t = threading.Thread(target=lambda: got.append(self.req("POST", f"/api/doc/{did}/{route}", body)))
+            t.start()
+            time.sleep(0.6)
+            # a computer saves while rcad is still rebuilding for the phone
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            ws = json.load(open(path))
+            ws["studios"][0]["name"] = "From the PC, " + route
+            mine = json.dumps(ws)
+            c.request("PUT", f"/api/doc/{did}/content", mine, {"Authorization": "Bearer tok", "If-Match": "*"})
+            self.assertEqual(c.getresponse().status, 200)
+            c.close()
+            t.join()
+            self.assertEqual(open(path).read(), mine, route)
+            self.assertEqual(got[0][0], 409, got)
+            self.assertIn("nothing was changed", got[0][1]["error"])
+        # nor does it land in a document Claude has started on
+        got = []
+        t = threading.Thread(target=lambda: got.append(self.req("POST", f"/api/doc/{did}/feature", {"id": 4, "params": {"radius": "6"}})))
+        t.start()
+        time.sleep(0.6)
+        st, res = self.req("POST", f"/api/doc/{did}/chat", {"text": "slow"})
+        t.join()
+        self.assertEqual((got[0][0], open(path).read()), (409, mine))
+        self.req("POST", f"/api/jobs/{res['job']}/stop", {})
+        self.wait_job(res["job"])
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith(".rcad-upload")], [])
 
     def test_rollback_bar(self):
         did = self.doc()[0]["id"]
