@@ -102,6 +102,9 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   `new_errors`, MCP marks it `isError`, and `run` counts the step as failed.
   Pass `"rollback": true` to undo the whole call instead. A call that fails
   outright changes nothing.
+- A feature that builds but probably isn't what was meant is in `warnings` with
+  `"kind": "note"`, the feature and a message: a cut that removes nothing or a
+  whole part, a split whose plane misses. It isn't an error.
   A sketch whose constraints can't all be met counts as failing too (it keeps its
   earlier shape).
   A `batch` that stopped at a failing call (`stopped_at`) counts as failed; the
@@ -244,7 +247,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `ray_cast` / `classify_points` | surface crossings along rays; whether points are in, on or out of the parts |
 | `list_geometry` | faces and edges with refs, normals, lengths, circle centres; filter by type, box, normal or planar |
 | `render` | shaded PNG from any standard or iso view (`iso_front_left`, `iso_back_right`, …) or a `direction`; sketches used by features are hidden unless `sketches: "all"` |
-| `export` | STEP, IGES, STL (binary unless `ascii: true`), OBJ; with `assembly`, that assembly as STEP, and `single_body: true` fuses its parts into one solid (falls back to one compound, with a `note`) |
+| `export` | STEP, IGES, STL (binary unless `ascii: true`; within 0.01 mm of the part either way), OBJ; with `assembly`, that assembly as STEP, and `single_body: true` fuses its parts into one solid (falls back to one compound, with a `note`) |
 | `define_custom_feature` | scripted feature types (Rhai): parameters + selection in, solids out; use with `add_feature` kind `custom` |
 | `plugins` / `plugin_install` / `plugin_manage` | installed plugins (features, commands, exporters, permissions), the plugin index; install from the index, a git URL, a .zip or a folder; enable, disable, trust, remove, update |
 | `plugin_run` / `plugin_update_document` | run a plugin's command on the document or an exporter to a file; take the installed plugin's copy of its features into the document |

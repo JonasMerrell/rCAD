@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::doc::{Document, Op};
+use crate::doc::{BoolOp, BooleanKind, Document, EndType, Op};
 use crate::kernel::RebuildResult;
 
 /// Bump when the kernel's output changes in a way the app version doesn't capture.
@@ -90,6 +90,7 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
     let _ = serde_json::to_writer(&mut h, &*keyed(doc));
+    let _ = h.write_all(revisions(doc).as_bytes());
     if derives(doc) {
         let _ = h.write_all(b"\nstudios\n");
         let text = studios();
@@ -97,6 +98,7 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
         match serde_json::from_str::<Vec<Document>>(&text) {
             Ok(docs) => docs.iter().for_each(|d| {
                 let _ = serde_json::to_writer(&mut h, &*keyed(d));
+                let _ = h.write_all(revisions(d).as_bytes());
                 let _ = h.write_all(b"\n");
             }),
             Err(_) => {
@@ -105,6 +107,32 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
         }
     }
     h.0.max(1)
+}
+
+/// What a studio's key has besides, for the kinds of feature that build differently than they did under this
+/// app version and [`FORMAT`]: the studios with none keep the entries they have.
+fn revisions(doc: &Document) -> String {
+    let mut out = String::new();
+    // 1: the largest piece of a part cut in several keeps its id, and a cut or split that removes nothing (or
+    // a whole part) says so
+    let cuts = |op: &Op| matches!(op, Op::Hole { .. } | Op::Split { .. } | Op::Boolean { kind: BooleanKind::Subtract, .. }) || op.bool_op().is_some_and(|b| matches!(b, BoolOp::Remove | BoolOp::Intersect));
+    if doc.features.iter().any(|f| cuts(&f.op)) {
+        out += "\ncuts 1";
+    }
+    // 1: a draft angle works on symmetric and through-all extrudes, and is an error where it can't
+    let drafted = |op: &Op| matches!(op, Op::Extrude { draft, end, second, .. } if !matches!(draft.trim(), "0" | "0.0" | "") && (*second || !matches!(end, EndType::Blind | EndType::UpToNext | EndType::UpToVertex)));
+    if doc.features.iter().any(|f| drafted(&f.op)) {
+        out += "\ndraft 1";
+    }
+    // 1: an extrude up to a curved face ends in its shape
+    if doc.features.iter().any(|f| matches!(f.op, Op::Extrude { end: EndType::UpToFace, .. })) {
+        out += "\nup to face 1";
+    }
+    // 1: a shell that makes invalid geometry is an error
+    if doc.features.iter().any(|f| matches!(f.op, Op::Shell { .. })) {
+        out += "\nshell 1";
+    }
+    out
 }
 
 /// A studio as its key sees it: without what doesn't change the geometry (notes, the view filter), and
@@ -495,6 +523,57 @@ mod tests {
         assert_eq!(keys(&[d.clone(), a2])[0], keys(&[d.clone(), b2.clone()])[0]);
         set(&mut b2, &|fr| fr.x[1] = 0.01);
         assert_ne!(keys(&[d.clone(), a.clone()])[0], keys(&[d, b2])[0]);
+    }
+
+    /// A studio with a feature that builds differently than it did isn't given what an earlier build made of
+    /// it; the others keep the keys (and so the entries) they had.
+    #[test]
+    fn changed_features_get_new_keys() {
+        // the key as it was before
+        let old = |d: &Document| {
+            let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+            let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
+            let _ = serde_json::to_writer(&mut h, &*keyed(d));
+            h.0.max(1)
+        };
+        let with = |kind: &str, set: &[(&str, serde_json::Value)]| {
+            let mut v = serde_json::to_value(Op::new_default(kind).unwrap()).unwrap();
+            set.iter().for_each(|(k, x)| v[*k] = x.clone());
+            let mut d = studio("10");
+            d.insert("Feature 1".into(), serde_json::from_value(v).unwrap());
+            d
+        };
+        let same = [with("extrude", &[]), with("revolve", &[]), with("extrude", &[("draft", "3".into())]), with("extrude", &[("end", "symmetric".into())]), with("fillet", &[]), with("linearPattern", &[])];
+        for d in same {
+            assert_eq!(key(&d, String::new), old(&d), "{:?}", d.features[0].op);
+        }
+        let changed = [
+            with("extrude", &[("op", "remove".into())]),
+            with("revolve", &[("op", "intersect".into())]),
+            with("hole", &[]),
+            with("split", &[]),
+            with("boolean", &[("kind", "subtract".into())]),
+            with("shell", &[]),
+            with("extrude", &[("end", "up_to_face".into())]),
+            with("extrude", &[("draft", "3".into()), ("end", "symmetric".into())]),
+            with("extrude", &[("draft", "3".into()), ("second", true.into())]),
+        ];
+        for d in changed {
+            assert_ne!(key(&d, String::new), old(&d), "{:?}", d.features[0].op);
+            // also where its parts are derived from: the key of the studios as they are has the change in it
+            let mut by = studio("1");
+            by.insert("Derived 1".into(), Op::Derived { studio: 1, bodies: vec![] });
+            let docs = [by.clone(), d.clone()];
+            let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+            let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
+            let _ = serde_json::to_writer(&mut h, &*keyed(&by));
+            let _ = h.write_all(b"\nstudios\n");
+            for d in &docs {
+                let _ = serde_json::to_writer(&mut h, &*keyed(d));
+                let _ = h.write_all(b"\n");
+            }
+            assert_ne!(keys(&docs)[0], h.0.max(1));
+        }
     }
 
     #[test]

@@ -377,13 +377,20 @@ impl Session {
         Ok(Some(v))
     }
 
+    /// Problems found in the parts, and what features that did build have to say (a cut that removes nothing).
+    fn warnings_json(&self) -> Vec<Value> {
+        let notes = self.result.features.iter().filter_map(|f| f.note.as_ref().map(|n| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "kind": "note", "message": n})));
+        let issues = self.result.issues.iter().map(|i| json!({"body": [i.body.0, i.body.1], "kind": i.kind, "message": i.describe(), "at": i.at.map(round)}));
+        notes.chain(issues).collect()
+    }
+
     fn status(&self) -> Value {
         if self.dirty {
             return json!({"deferred": true});
         }
         let errors = self.errors_json(self.errors_now());
         if self.brief {
-            return json!({"part_count": self.result.bodies.len(), "errors": errors, "warnings": self.result.issues.iter().map(|i| json!({"body": [i.body.0, i.body.1], "kind": i.kind, "message": i.describe(), "at": i.at.map(round)})).collect::<Vec<_>>()});
+            return json!({"part_count": self.result.bodies.len(), "errors": errors, "warnings": self.warnings_json()});
         }
         json!({
             "parts": self.result.bodies.iter().map(|b| json!({
@@ -395,7 +402,7 @@ impl Session {
                 "centroid_mm": b.centroid.map(round),
             })).collect::<Vec<_>>(),
             "errors": errors,
-            "warnings": self.result.issues.iter().map(|i| json!({"body": [i.body.0, i.body.1], "kind": i.kind, "message": i.describe(), "at": i.at.map(round)})).collect::<Vec<_>>(),
+            "warnings": self.warnings_json(),
         })
     }
 
@@ -1279,10 +1286,11 @@ impl Session {
                     return Err(format!("nothing was written to {path}: the active Part Studio has no parts"));
                 }
                 match format.as_str() {
-                    "stl" if !ascii => write_out(&path, stl_binary(&self.result))?,
                     "step" | "stl" | "iges" => {
                         make_parent(&path)?;
-                        self.kernel.export_blocking(&self.doc, &format, path.clone()).map_err(|e| format!("can't write {path}: {e}"))?
+                        // (binary STL is at least as fine as text STL and as the triangles shown)
+                        let format = if format == "stl" && !ascii { "stl-binary" } else { &format };
+                        self.kernel.export_blocking(&self.doc, format, path.clone()).map_err(|e| format!("can't write {path}: {e}"))?
                     }
                     "obj" => write_out(&path, obj(&self.result))?,
                     _ => return Err("format must be step, stl, iges or obj".into()),
@@ -2538,28 +2546,6 @@ fn merge_coincident(sk: &mut Sketch) -> Vec<(Id, Id)> {
     pairs
 }
 
-/// Binary STL of the parts' meshes.
-fn stl_binary(r: &RebuildResult) -> Vec<u8> {
-    let n: usize = r.bodies.iter().map(|b| b.indices.len() / 3).sum();
-    let mut out = vec![0u8; 80];
-    out[..24].copy_from_slice(b"rCAD binary STL        \0");
-    out.extend((n as u32).to_le_bytes());
-    for b in &r.bodies {
-        for t in b.indices.chunks(3) {
-            let v = |i: u32| glam::Vec3::new(b.positions[3 * i as usize], b.positions[3 * i as usize + 1], b.positions[3 * i as usize + 2]);
-            let (p0, p1, p2) = (v(t[0]), v(t[1]), v(t[2]));
-            let nrm = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-            for q in [nrm, p0, p1, p2] {
-                for c in [q.x, q.y, q.z] {
-                    out.extend(c.to_le_bytes());
-                }
-            }
-            out.extend([0u8, 0]);
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- tool catalogue
 
 pub(crate) fn tools() -> Value {
@@ -2575,7 +2561,7 @@ pub(crate) fn tools() -> Value {
         {"name": "sketch_add", "description": "Add geometry to a sketch; coordinates are [x, y] in mm in the sketch plane. Item types: point{at}, line{from,to}, polyline{points,closed}, rect{corner1,corner2}, center_rect{center,corner}, circle{center,radius}, arc{center,start,end} (counter-clockwise), ellipse{center,major_end,minor_radius}, elliptical_arc{center,major_end,minor_radius,start_angle,end_angle} (degrees, from the major axis), spline{points,closed}, polygon{center,radius,sides}, text{at,text,height}. Any item may set construction:true. dims makes the item's sizes driving dimensions the user can edit: true dimensions them as drawn, or give expressions (may use variables) that also resize it: line{length}, rect/center_rect{width,height}, circle{diameter or radius}, arc{radius}, polyline{lengths:[...]}; e.g. {type:'center_rect', center:[0,0], corner:[30,20], dims:{width:'w', height:'h'}}. Points at the same position (within 1 µm), also across items and with existing points, are merged into one. Returns created ids and the sketch summary with regions.", "inputSchema": obj(json!({"sketch_id": {"type": "integer"}, "items": {"type": "array"}}), &["sketch_id", "items"])},
         {"name": "sketch_constrain", "description": "Add constraints by point/curve ids. Types: coincident{a,b} (points, or point a on curve b), horizontal{l}, vertical{l}, horizontal_pts{a,b}, vertical_pts{a,b}, parallel{a,b}, perpendicular{a,b}, tangent{a,b}, equal{a,b}, midpoint{p,l}, symmetric{a,b,l}, fix{p,x,y}; dimensions take value (number or expression): distance{a,b}, axis_distance{a,b,axis:0|1}, point_line_distance{p,l}, length{l}, radius{c}, diameter{c}, radial_distance{a,b} (gap between concentric circles/arcs: radius of b minus radius of a), angle{a,b} (degrees); driven:true makes a dimension a reference that only measures. equal_distance{p,l,q,m}: point p as far from line l as point q from line m.", "inputSchema": obj(json!({"sketch_id": {"type": "integer"}, "constraints": {"type": "array"}}), &["sketch_id", "constraints"])},
         {"name": "sketch_info", "description": "Points, curves, degrees of freedom and closed regions (with ready-made region refs) of a sketch.", "inputSchema": obj(json!({"sketch_id": {"type": "integer"}}), &["sketch_id"])},
-        {"name": "add_feature", "description": "Add a feature. kind: extrude, revolve, sweep, loft, fillet, chamfer, shell, hole, draft, thicken, rib, moveFace, deleteFace, helix, plane, linearPattern, circularPattern, curvePattern {kind:'part'|'feature', bodies, path:[curve refs], count, align}, pointPattern {kind, bodies, points:[sketch_point refs], first point = where the original is}, mirror, boolean, split, transform, deleteBody, sheetMetal, heal {bodies, tolerance}, custom. params override the defaults (see describe for the shape). Refs: {kind:'region',sketch,point}, or {sketch:id} for every region of a sketch except holes ({sketch:id, all:true} includes holes); {kind:'face',point,normal}; {kind:'edge',point}; {kind:'body',body:[f,i]}; {kind:'axis',axis:0|1|2}; {kind:'origin_plane',plane:'Top'|'Front'|'Right'}; {kind:'sketch_curve',sketch,curve}; {kind:'sketch_point',sketch,point}; {kind:'feature',feature}; {kind:'curve',feature}. Values are expressions in document units. Examples: extrude {profiles:[{sketch:3}], depth:10, op:'new'|'add'|'remove'|'intersect', end:'blind'|'symmetric'|'through_all'|'up_to_face'|'up_to_next'|'up_to_vertex', up_to:ref, draft:deg}; fillet {edges:[edge or face refs; a face stands for all its edges, found again at each rebuild], radius:2}; chamfer {edges (edge or face refs), distance, mode:'equal'|'two'|'angle', distance2, angle}; hole {points:[sketch_point refs], diameter:5, through:true}. feature_defaults gives any kind's params and defaults; unknown param names are rejected. A feature that fails to build stays in the history (as in the editor) and the result has ok:false and new_errors; rollback:true undoes the call instead.", "inputSchema": obj(json!({"kind": {"type": "string"}, "params": {"type": "object"}, "name": {"type": "string"}}), &["kind"])},
+        {"name": "add_feature", "description": "Add a feature. kind: extrude, revolve, sweep, loft, fillet, chamfer, shell, hole, draft, thicken, rib, moveFace, deleteFace, helix, plane, linearPattern, circularPattern, curvePattern {kind:'part'|'feature', bodies, path:[curve refs], count, align}, pointPattern {kind, bodies, points:[sketch_point refs], first point = where the original is}, mirror, boolean, split, transform, deleteBody, sheetMetal, heal {bodies, tolerance}, custom. params override the defaults (see describe for the shape). Refs: {kind:'region',sketch,point}, or {sketch:id} for every region of a sketch except holes ({sketch:id, all:true} includes holes); {kind:'face',point,normal}; {kind:'edge',point}; {kind:'body',body:[f,i]}; {kind:'axis',axis:0|1|2}; {kind:'origin_plane',plane:'Top'|'Front'|'Right'}; {kind:'sketch_curve',sketch,curve}; {kind:'sketch_point',sketch,point}; {kind:'feature',feature}; {kind:'curve',feature}. Values are expressions in document units. Examples: extrude {profiles:[{sketch:3}], depth:10, op:'new'|'add'|'remove'|'intersect', end:'blind'|'symmetric'|'through_all'|'up_to_face'|'up_to_next'|'up_to_vertex', up_to:ref, draft:deg (tapers the sides from the profile, both ways when symmetric; not with up_to_face or second)}; up_to_face ends in the face's own shape, curved ones too; fillet {edges:[edge or face refs; a face stands for all its edges, found again at each rebuild], radius:2}; chamfer {edges (edge or face refs), distance, mode:'equal'|'two'|'angle', distance2, angle}; hole {points:[sketch_point refs], diameter:5, through:true}. feature_defaults gives any kind's params and defaults; unknown param names are rejected. A feature that fails to build stays in the history (as in the editor) and the result has ok:false and new_errors; rollback:true undoes the call instead. A cut that removes nothing, or all of a part, builds but says so in warnings (kind note).", "inputSchema": obj(json!({"kind": {"type": "string"}, "params": {"type": "object"}, "name": {"type": "string"}}), &["kind"])},
         {"name": "feature_defaults", "description": "A feature kind's params with their default values, the shape add_feature params and edit_feature take; without kind, the list of kinds.", "inputSchema": obj(json!({"kind": {"type": "string"}}), &[])},
         {"name": "edit_feature", "description": "Change a feature's params (same format as add_feature) or suppressed flag.", "inputSchema": obj(json!({"id": {"type": "integer"}, "params": {"type": "object"}, "suppressed": {"type": "boolean"}}), &["id"])},
         {"name": "set_rollback", "description": "Move the rollback bar, as in the editor's feature tree: only the first `at` features are built (later ones stay in the history, unbuilt), and new features go in at the bar. Omit at (or null) to build everything. describe gives the bar's place as rollback (null: at the end).", "inputSchema": obj(json!({"at": {"type": ["integer", "null"]}}), &[])},
@@ -2590,7 +2576,7 @@ pub(crate) fn tools() -> Value {
         {"name": "add_decal", "description": "Lay a PNG/JPEG image on a flat face (a label or logo), centred on face.point. width in mm (height keeps the image's proportions), angle turns it about the face normal. Shown in the editor; not exported.", "inputSchema": obj(json!({"image": {"type": "string"}, "face": {"type": "object"}, "width": {"type": "number"}, "angle": {"type": "number"}}), &["image", "face"])},
         {"name": "list_geometry", "description": "Faces and edges of the parts with refs ready for add_feature (fillet edges, shell faces, sketch on a face, …), plus normals, lengths and circle centres. Filters: type 'faces'|'edges', body [f,i], box [[xmin,ymin,zmin],[xmax,ymax,zmax]] (ref point inside), normal [x,y,z] (faces facing that way), planar true/false.", "inputSchema": obj(json!({"body": {"type": "array"}, "type": {"type": "string"}, "box": {"type": "array"}, "normal": {"type": "array"}, "planar": {"type": "boolean"}}), &[])},
         {"name": "render", "description": "Render a shaded PNG of the model. view: front, top, right, back, bottom, left, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, or any of those + '_below'. direction [x,y,z] (from the part towards the camera, front is -Y) overrides view. sketches: 'unused' (default: hide sketches a feature consumed), 'all' or 'none'; sketches hidden in the editor (one by one or with Hide all sketches) stay hidden. Returns the image; optionally saves it to path.", "inputSchema": obj(json!({"view": {"type": "string"}, "direction": {"type": "array"}, "sketches": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "path": {"type": "string"}}), &[])},
-        {"name": "export", "description": "Export the parts of the active Part Studio: format step, iges, stl (binary; ascii:true for text) or obj. With assembly (index, format step): that assembly's parts in sight, each placed as its own part; single_body:true fuses them all into one solid body (if fusing fails they are written as one compound and the result has a note saying so).", "inputSchema": obj(json!({"format": {"type": "string"}, "path": {"type": "string"}, "ascii": {"type": "boolean"}, "assembly": {"type": "integer"}, "single_body": {"type": "boolean"}}), &["format", "path"])},
+        {"name": "export", "description": "Export the parts of the active Part Studio: format step, iges, stl (binary; ascii:true for text; within 0.01 mm of the part either way) or obj. With assembly (index, format step): that assembly's parts in sight, each placed as its own part; single_body:true fuses them all into one solid body (if fusing fails they are written as one compound and the result has a note saying so).", "inputSchema": obj(json!({"format": {"type": "string"}, "path": {"type": "string"}, "ascii": {"type": "boolean"}, "assembly": {"type": "integer"}, "single_body": {"type": "boolean"}}), &["format", "path"])},
         {"name": "export_drawing", "description": "Export a drawing as pdf (all sheets), svg, dxf or png (one sheet: sheet 1, 2, …). With drawing (index from create_drawing) it exports that Drawing tab with its dimensions, notes and GD&T; without, a quick sheet with front, top, right and iso views of the active Part Studio (optional sheet size A4/A3/A2/A1/Letter/Tabloid, scale, title).", "inputSchema": obj(json!({"path": {"type": "string"}, "format": {"type": "string"}, "drawing": {"type": "integer"}, "sheet": {}, "scale": {"type": "number"}, "title": {"type": "string"}, "width": {"type": "integer"}}), &["path"])},
         {"name": "stock_size", "description": "The raw stock each part of the active Part Studio is machined from: the smallest standard plate, flat or square bar, or round bar (metric or imperial sizes) that holds it with a machining allowance, boxed square to the part's own faces; with its size, directions, stock mass and how much is machined away. stock {shape, standard, side, face} tries other settings without saving them (set_part stock saves them on a part). bodies limits it to some parts.", "inputSchema": obj(json!({"bodies": {"type": "array"}, "stock": {"type": "object"}}), &[])},
         {"name": "mass_properties", "description": "Exact mass properties of the active Part Studio's parts: volume, mass, centre of gravity and inertia tensor about the centre of gravity (g·mm²), from each part's material (set_part) or a material or density (g/cm³) for all; with several parts also their total. bodies limits it to some parts.", "inputSchema": obj(json!({"bodies": {"type": "array"}, "material": {"type": "string"}, "density": {"type": "number"}}), &[])},

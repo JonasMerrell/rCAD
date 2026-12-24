@@ -336,3 +336,43 @@ fn a_broken_plugin_can_be_removed() {
     assert!(!dir.exists());
     m.err("plugin_manage", json!({"id": "../gone", "action": "remove"}));
 }
+
+/// Binary STL (the default) was written from the triangles shown on screen, coarser than the text one's on a
+/// big part and finer on a small one: it is never coarser than either.
+#[test]
+fn binary_stl_is_as_fine_as_the_text_one() {
+    let mut m = Mcp::start("stl");
+    for radius in [200.0, 2.0] {
+        m.ok("new_document", json!({}));
+        m.ok("create_sketch", json!({"plane": "top"}));
+        m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "circle", "center": [0, 0], "radius": radius}]}));
+        m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}}));
+        m.ok("export", json!({"format": "stl", "path": "a.stl", "ascii": true}));
+        m.ok("export", json!({"format": "stl", "path": "b.stl"}));
+        let text = std::fs::read_to_string(m.dir.join("a.stl")).unwrap().matches("facet normal").count();
+        let bin = std::fs::read(m.dir.join("b.stl")).unwrap();
+        assert!(!bin.starts_with(b"solid"));
+        let n = u32::from_le_bytes(bin[80..84].try_into().unwrap()) as usize;
+        assert_eq!(bin.len(), 84 + 50 * n);
+        // the screen's angle limit gives a circle 2π / 0.15 = 42 sides: two triangles each, and 40 at each end
+        assert!(n >= text && n >= 164, "{n} triangles, {text} in text");
+        let b: Vec<f64> = (0..n).flat_map(|t| (3..12).map(move |k| 84 + 50 * t + 4 * k)).map(|i| f32::from_le_bytes(bin[i..i + 4].try_into().unwrap()) as f64).collect();
+        let v: f64 = b.chunks(9).map(|t| (t[0] * (t[4] * t[8] - t[5] * t[7]) - t[1] * (t[3] * t[8] - t[5] * t[6]) + t[2] * (t[3] * t[7] - t[4] * t[6])) / 6.0).sum();
+        let round = std::f64::consts::PI * radius * radius * 10.0;
+        // no further off than a polygon 0.01 mm inside the circle
+        assert!(v < round * 1.0001 && v > round * (1.0 - 0.02 / radius), "{v} of {round}");
+    }
+}
+
+/// A cut that misses builds, and its result says that it did nothing.
+#[test]
+fn a_cut_that_misses_is_in_the_warnings() {
+    let mut m = Mcp::start("miss");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": "top"}));
+    m.ok("sketch_add", json!({"sketch_id": 3, "items": [{"type": "circle", "center": [100, 0], "radius": 2}]}));
+    let v = m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 3}], "depth": 5, "op": "remove"}}));
+    assert!(v.get("ok") != Some(&json!(false)) && v["errors"] == json!([]), "{v}");
+    let w = &v["warnings"][0];
+    assert!(w["feature"] == 4 && w["kind"] == "note" && w["message"].as_str().unwrap().contains("removes nothing"), "{v}");
+}
