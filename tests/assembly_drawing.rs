@@ -295,6 +295,125 @@ fn dimensions_keep_to_their_edges() {
     assert_eq!(after(json!(["sketch_constrain", {"sketch_id": 1, "constraints": [{"type": "diameter", "c": 10, "value": 10}]}])).len(), 5);
 }
 
+/// The dimensions of a saved document's first drawing.
+fn saved_dims(dir: &Path, file: &str) -> Vec<Value> {
+    let d: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(file)).unwrap()).unwrap();
+    d["drawings"][0]["dims"].as_array().unwrap().clone()
+}
+
+/// A plate as wide as variable `w` with two holes, dimensioned in its top view, saved as d.json.
+fn dimensioned_plate() -> Vec<Value> {
+    let mut s = vec![json!(["new_document", {}]), json!(["set_variable", {"name": "w", "expr": "60"}])];
+    s.extend([
+        json!(["create_sketch", {"plane": "top"}]),
+        json!(["sketch_add", {"sketch_id": 1, "items": [
+            {"type": "rect", "corner1": [0, 0], "corner2": [60, 40], "dims": {"width": "w", "height": "40"}},
+            {"type": "circle", "center": [15, 20], "radius": 4},
+            {"type": "circle", "center": [45, 20], "radius": 6},
+        ]}]),
+        json!(["add_feature", {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": "8"}}]),
+        json!(["create_drawing", {}]),
+        json!(["drawing_add", {"drawing": 0, "items": [
+            {"type": "dimension", "view": 2, "kind": "diameter", "a": [15, 20], "radius": 4},
+            {"type": "dimension", "view": 2, "kind": "diameter", "a": [45, 20], "radius": 6},
+            {"type": "dimension", "view": 2, "kind": "horizontal", "a": [0, 0], "b": [60, 0]},
+            {"type": "dimension", "view": 1, "kind": "vertical", "a": [0, 0], "b": [0, 8]},
+        ]}]),
+        json!(["save_document", {"path": "d.json"}]),
+    ]);
+    s
+}
+
+/// A dimension knows its edge by name: it stays on it when the part's edges are renumbered and move at the
+/// same time, and is lost with it.
+#[test]
+fn dimensions_know_their_edges_by_name() {
+    let dir = scratch("names");
+    let fillet = |at: [f64; 3]| json!(["add_feature", {"kind": "fillet", "params": {"edges": [{"kind": "edge", "point": at}], "radius": 5}}]);
+    let o = run(&dir, &dimensioned_plate());
+    assert!(o.iter().all(|r| error(r).is_empty()), "{o:?}");
+    for d in saved_dims(&dir, "d.json") {
+        for a in d["anchors"].as_array().unwrap() {
+            assert_eq!(a["name"]["faces"].as_array().map(|f| f.len()), Some(2), "{d}");
+        }
+    }
+    let after = |change: &[Value]| {
+        let mut s = vec![json!(["open_document", {"path": "d.json"}])];
+        s.extend(change.iter().cloned());
+        s.push(json!(["drawing_info", {"drawing": 0}]));
+        let o = run(&dir, &s);
+        assert!(o.iter().all(|r| error(r).is_empty()), "{o:?}");
+        dims(&o[o.len() - 1])
+    };
+    let is = |t: &[(&str, bool)]| t.iter().map(|(t, l)| (t.to_string(), *l)).collect::<Vec<_>>();
+    let wider = json!(["set_variable", {"name": "w", "expr": "80"}]);
+    assert_eq!(after(&[]), is(&[("Ø8", false), ("Ø12", false), ("60", false), ("8", false)]));
+    // corners none of them is on are rounded, and the plate gets wider, all at once
+    let both = [fillet([60.0, 40.0, 4.0]), fillet([0.0, 40.0, 4.0]), wider.clone()];
+    assert_eq!(after(&both), is(&[("Ø8", false), ("Ø12", false), ("80", false), ("8", false)]));
+    // the corner at the origin goes, and with it one end of the width and the edge the height is on
+    assert_eq!(after(&[fillet([0.0, 0.0, 4.0]), wider]), is(&[("Ø8", false), ("Ø12", false), ("60", true), ("8", true)]));
+    // the first hole goes: its dimension doesn't move on to the other
+    let gone = json!(["add_feature", {"kind": "deleteFace", "params": {"faces": [{"kind": "face", "point": [19, 20, 4], "normal": [-1, 0, 0]}]}}]);
+    assert_eq!(after(&[gone]), is(&[("Ø8", true), ("Ø12", false), ("60", false), ("8", false)]));
+    // and is back on its own edge with it
+    let mut s = vec![json!(["open_document", {"path": "d.json"}]), fillet([0.0, 0.0, 4.0]), json!(["drawing_info", {"drawing": 0}])];
+    s.extend([json!(["delete_feature", {"id": 3}]), json!(["drawing_info", {"drawing": 0}])]);
+    let o = run(&dir, &s);
+    assert_eq!(dims(&o[o.len() - 1]), is(&[("Ø8", false), ("Ø12", false), ("60", false), ("8", false)]), "{o:?}");
+}
+
+/// A drawing from before edges had names: opening and saving it changes nothing on it, and it follows the
+/// numbers as it did.
+#[test]
+fn drawings_without_edge_names_stay_as_they_are() {
+    let dir = scratch("old");
+    run(&dir, &dimensioned_plate());
+    let mut d: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("d.json")).unwrap()).unwrap();
+    for x in d["drawings"][0]["dims"].as_array_mut().unwrap() {
+        for a in x["anchors"].as_array_mut().unwrap() {
+            a.as_object_mut().unwrap().remove("name");
+        }
+    }
+    std::fs::write(dir.join("old.json"), serde_json::to_string(&d).unwrap()).unwrap();
+    let o = run(&dir, &[
+        json!(["open_document", {"path": "old.json"}]),
+        json!(["drawing_info", {"drawing": 0}]),
+        json!(["save_document", {"path": "again.json"}]),
+        json!(["set_variable", {"name": "w", "expr": "80"}]),
+        json!(["drawing_info", {"drawing": 0}]),
+    ]);
+    assert!(o.iter().all(|r| error(r).is_empty()), "{o:?}");
+    // (several edges come to every one of these places, so none can be named for certain)
+    assert_eq!(json!(saved_dims(&dir, "again.json")), d["drawings"][0]["dims"]);
+    let t: Vec<String> = dims(&o[4]).into_iter().map(|d| d.0).collect();
+    assert_eq!(t, ["Ø8", "Ø12", "80", "8"]);
+}
+
+/// In a drawing of an assembly a dimension stays on its own part when another comes or goes before it.
+#[test]
+fn dimensions_keep_to_their_part_of_an_assembly() {
+    let dir = scratch("asm-names");
+    let mut s = boxes(&[(20.0, "5")]);
+    s.push(json!(["create_assembly", {}]));
+    for x in [0, 100, 200] {
+        s.push(json!(["assembly_insert", {"assembly": 0, "studio": 0, "position": [x, 0, 0]}]));
+    }
+    s.push(json!(["create_drawing", {"standard_views": false}]));
+    s.push(json!(["drawing_add", {"drawing": 0, "items": [
+        {"type": "view", "assembly": 0, "dir": "top"},
+        {"type": "dimension", "view": 1, "kind": "horizontal", "a": [200, 0], "b": [220, 0]},
+    ]}]));
+    // the first part goes (the third is now number 2), and the third moves on
+    s.push(json!(["assembly_move", {"assembly": 0, "instance": 1, "hidden": true}]));
+    s.push(json!(["assembly_move", {"assembly": 0, "instance": 3, "position": [250, 0, 0]}]));
+    s.push(json!(["drawing_info", {"drawing": 0}]));
+    let o = run(&dir, &s);
+    assert!(o.iter().all(|r| error(r).is_empty()), "{o:?}");
+    let d = &o[o.len() - 1]["result"]["dimensions"][0];
+    assert!(d["dangling"].is_null() && d["a"][0] == json!(250.0) && d["b"][0] == json!(270.0), "{d}");
+}
+
 #[test]
 fn callouts_and_tolerances_say_what_they_mean() {
     let dir = scratch("text");

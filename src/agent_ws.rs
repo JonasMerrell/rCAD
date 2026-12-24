@@ -667,6 +667,7 @@ impl Session {
                 d.next_id -= 1;
                 self.project_drawing(di)?;
                 let p = drawing_ui::view_proj(self, &self.ws.drawings[di], &v).cloned();
+                let items = drawing_ui::view_items(&self.ws, &self.ws.drawings[di], &v);
                 let d = &mut self.ws.drawings[di];
                 d.next_id += 1;
                 let b = match kind {
@@ -707,7 +708,7 @@ impl Session {
                 let mut warn = None;
                 match &p {
                     Some(p) => {
-                        drawing_ui::anchor_dim(p, &mut dm);
+                        drawing_ui::attach(p, &items, &v, &mut dm);
                         if dm.anchors.is_empty() {
                             warn = Some("these points are not on the view's edges, so the dimension will not follow model changes (use points, circle centres or line ends from drawing_info)");
                         }

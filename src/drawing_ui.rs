@@ -8,9 +8,9 @@ use glam::{DVec2, DVec3};
 
 use crate::app::{App, ToastKind};
 use crate::asm_ui::checkpoint;
-use crate::doc::BodyId;
-use crate::drawing::{Anchor, DimTol, DrawDim, DrawView, Drawing, Gdt, Note, GDT_KINDS};
-use crate::kernel::{ProjReq, ProjView};
+use crate::doc::{BodyId, FaceName};
+use crate::drawing::{Anchor, DimTol, DrawDim, DrawView, Drawing, EdgeName, Gdt, Note, GDT_KINDS};
+use crate::kernel::{ProjEdge, ProjReq, ProjView};
 use crate::theme;
 use crate::workspace::{Tab, Workspace};
 
@@ -106,6 +106,11 @@ pub fn dir_vectors(dir: &str) -> ([f64; 3], [f64; 3]) {
     }
 }
 
+/// Whether a view is not square to the model (isometric): lengths in it are foreshortened.
+pub fn tilted(dir: &str) -> bool {
+    dir_vectors(dir).0.iter().all(|c| c.abs() < 0.999)
+}
+
 /// The view's 2D axes in model space: (x, y, towards the viewer).
 fn view_axes(dir: &str) -> (glam::DVec3, glam::DVec3, glam::DVec3) {
     let (d, u) = dir_vectors(dir);
@@ -173,6 +178,13 @@ pub fn asm_items(ws: &Workspace, ai: usize) -> Vec<(usize, BodyId, [f64; 12])> {
         }
     }
     items
+}
+
+/// The instances to go through to each part a view of an assembly shows, in the order of `asm_items`; none
+/// for a view of a Part Studio.
+pub fn view_items(ws: &Workspace, d: &Drawing, v: &DrawView) -> Vec<Vec<u64>> {
+    let Some(a) = source_view(d, v).assembly.and_then(|ai| ws.assemblies.get(ai)) else { return vec![] };
+    a.instances.iter().filter(|x| !x.hidden).flat_map(|x| crate::assembly::ways(&ws.assemblies, x)).collect()
 }
 
 /// What to ask the kernel for to draw a view.
@@ -465,36 +477,200 @@ pub fn anchor_at(p: &ProjView, q: [f64; 2]) -> Option<Anchor> {
     [2, 0, 4, 3].into_iter().find_map(|at| anchor_as(p, q, at, None))
 }
 
+/// The centres of circles seen at an angle that are at a view point (no such view is square to the model).
+fn tilted_centres(p: &ProjView, q: [f64; 2]) -> Vec<Anchor> {
+    let there = p.edges.iter().filter(|e| e.round.is_some_and(|c| DVec2::new(c[0], c[1]).distance(q.into()) < anchor_tol(p)));
+    there.map(|e| Anchor { part: e.part, edge: e.index, kind: e.kind, at: 2, t: 0.0, name: None }).collect()
+}
+
+/// As `anchor_at`, for a dimension being placed: an edge with a name before one without, called by it. In a
+/// view not square to the model (`front`) edges at different depths have different lengths there, so it is
+/// the one nearest the viewer (what is seen and picked).
+fn pick_at(p: &ProjView, items: &[Vec<u64>], front: bool, q: [f64; 2]) -> Option<Anchor> {
+    let mut all = [2, 0, 4, 3].into_iter().map(|at| anchors_as(p, q, at, None)).chain([tilted_centres(p, q)]).find(|a| !a.is_empty())?;
+    let depth = |a: &Anchor| resolve3(p, a).map(|x| x[2]).unwrap_or(f64::NEG_INFINITY);
+    if all[0].at == 3 && !front {
+        all = vec![anchor_as(p, q, 3, None)?];
+    }
+    if front {
+        // an edge running towards the viewer has both its ends there: the nearer one
+        for a in all.iter_mut().filter(|a| a.at == 0) {
+            let far = Anchor { at: 1, ..a.clone() };
+            let there = resolve(p, &far).is_some_and(|x| DVec2::from(x).distance(q.into()) < anchor_tol(p));
+            if there && depth(&far) > depth(a) {
+                *a = far;
+            }
+        }
+        let top = all.iter().map(depth).fold(f64::NEG_INFINITY, f64::max);
+        all.retain(|a| depth(a) >= top - anchor_tol(p));
+    }
+    let named = |a: &Anchor| p.edges.iter().any(|e| e.part == a.part && e.index == a.edge && e.names.is_some());
+    let mut best = all.iter().find(|a| named(a)).or(all.first())?.clone();
+    best.name = name_of(p, items, &best);
+    Some(best)
+}
+
+/// The places on edges called `name` in the view: the same kind of place as `a`, on the parts `on` says.
+fn places(p: &ProjView, a: &Anchor, name: &EdgeName, on: impl Fn(BodyId) -> bool) -> Vec<(Anchor, [f64; 2])> {
+    let [f, g] = &name.faces[..] else { return vec![] };
+    let mut out = vec![];
+    for e in p.edges.iter().filter(|e| on(e.part)) {
+        let Some(n) = &e.names else { continue };
+        let [x, y] = &n.sides;
+        if !(x.contains(f) && y.contains(g) || x.contains(g) && y.contains(f)) {
+            continue;
+        }
+        let runs = |k: usize, into: &Option<FaceName>| into.as_ref().is_none_or(|w| n.ends[k].contains(w));
+        let spots: Vec<(u8, f64)> = match a.at {
+            0 | 1 => {
+                let into = name.ends.first().cloned().flatten();
+                // (one end when they are the same point: a full circle)
+                let full = DVec2::from(e.pts[0]).distance(e.pts[e.pts.len() - 1].into()) < 1e-9 && e.depth.first() == e.depth.last();
+                (0..if full { 1 } else { 2 }).filter(|k| runs(*k, &into)).map(|k| (k as u8, 0.0)).collect()
+            }
+            3 => match &name.ends[..] {
+                // the edge may run the other way now
+                [s, t] if !(runs(0, s) && runs(1, t)) && runs(0, t) && runs(1, s) => vec![(3, 1.0 - a.t)],
+                _ => vec![(3, a.t)],
+            },
+            at => vec![(at, a.t)],
+        };
+        for (at, t) in spots {
+            let n = Anchor { part: e.part, edge: e.index, kind: e.kind, at, t, name: None };
+            if let Some(q) = resolve(p, &n) {
+                out.push((n, q));
+            }
+        }
+    }
+    out
+}
+
+/// Which of `all` (by its place in the list) is number `k` by where they are in the view: from left to
+/// right, then upwards, then towards the viewer.
+fn by_place(p: &ProjView, all: &[(Anchor, [f64; 2])]) -> Vec<usize> {
+    let tol = anchor_tol(p);
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    let step = |v: f64| (v / (10.0 * tol)).round() as i64;
+    let key = |i: usize| (step(all[i].1[0]), step(all[i].1[1]), step(resolve3(p, &all[i].0).map(|x| x[2]).unwrap_or(0.0)), i);
+    order.sort_by_key(|i| key(*i));
+    order
+}
+
+/// The name of the edge an anchor is on, for finding it again; None when it has none.
+fn name_of(p: &ProjView, items: &[Vec<u64>], a: &Anchor) -> Option<EdgeName> {
+    let n = p.edges.iter().find(|e| e.part == a.part && e.index == a.edge)?.names.as_ref()?;
+    let f = n.sides[0].first()?.clone();
+    let g = n.sides[1].iter().find(|g| **g != f)?.clone();
+    let end = |k: usize| n.ends[k].first().cloned();
+    let ends = match a.at {
+        0 | 1 => vec![end(a.at as usize)],
+        3 => vec![end(0), end(1)],
+        _ => vec![],
+    };
+    let item = if items.is_empty() { vec![] } else { items.get(a.part.0 as usize)?.clone() };
+    let mut name = EdgeName { faces: vec![f, g], ends: if ends.iter().all(|e| e.is_none()) { vec![] } else { ends }, same: None, item };
+    let all = places(p, a, &name, |b| b == a.part);
+    let i = all.iter().position(|(x, _)| x.edge == a.edge && x.at == a.at)?;
+    if all.len() > 1 {
+        name.same = Some([all.len() as u32, i as u32, by_place(p, &all).iter().position(|k| *k == i)? as u32]);
+    }
+    Some(name)
+}
+
+/// Where a named anchor (last at `q`) is in projection `p`, with its edge's number now. None when the edge is
+/// gone, or it can't be told which of several it is.
+fn find_named(p: &ProjView, items: &[Vec<u64>], a: &Anchor, name: &EdgeName, q: [f64; 2]) -> Option<(Anchor, [f64; 2])> {
+    let tol = anchor_tol(p);
+    let done = |(n, at): (Anchor, [f64; 2])| Some((Anchor { name: Some(name.clone()), ..n }, at));
+    let part = if name.item.is_empty() { a.part } else { (items.iter().position(|w| *w == name.item)? as u64, 0) };
+    let all = places(p, a, name, |b| b == part);
+    if all.is_empty() {
+        // on another body of the Part Studio, where it was: the part was cut in two, or joined to another
+        let other = if name.item.is_empty() { places(p, a, name, |b| b != part) } else { vec![] };
+        return match &other[..] {
+            [one] if DVec2::from(one.1).distance(q.into()) < tol => done(one.clone()),
+            _ => None,
+        };
+    }
+    // (the arcs of a circle have one centre: any will do)
+    if all.iter().all(|x| DVec2::from(x.1).distance(all[0].1.into()) < 1e-9 && resolve3(p, &x.0).zip(resolve3(p, &all[0].0)).is_none_or(|(x, y)| (x[2] - y[2]).abs() < 1e-9)) {
+        return done(all.iter().find(|x| x.0.edge == a.edge && x.0.at == a.at).unwrap_or(&all[0]).clone());
+    }
+    let [n, i, j] = name.same.unwrap_or([1, 0, 0]).map(|k| k as usize);
+    if all.len() == n && by_place(p, &all).get(j) == Some(&i) {
+        return done(all[i].clone());
+    }
+    // still at the very place it was, and as many as there were
+    if let Some(k) = by_place(p, &all).get(j).filter(|k| all.len() == n && DVec2::from(all[**k].1).distance(q.into()) < tol) {
+        return done(all[*k].clone());
+    }
+    // the same number still at the same place
+    all.into_iter().find(|x| x.0.edge == a.edge && x.0.at == a.at && DVec2::from(x.1).distance(q.into()) < tol).and_then(done)
+}
+
+/// Call an anchor of an older drawing by its edge's name when it can only be that edge: its number is of an
+/// edge at the very place the dimension measures, and no other edge comes there.
+fn name_if_certain(p: &ProjView, items: &[Vec<u64>], a: &mut Anchor, q: [f64; 2]) {
+    let tol = anchor_tol(p);
+    if a.name.is_some() || !resolve(p, a).is_some_and(|n| DVec2::from(n).distance(q.into()) < tol) {
+        return;
+    }
+    let mut there: Vec<(BodyId, u32)> = [2, 0, 4, 3].into_iter().flat_map(|at| anchors_as(p, q, at, None)).map(|x| (x.part, x.edge)).collect();
+    there.sort_unstable();
+    there.dedup();
+    if there == [(a.part, a.edge)] {
+        a.name = name_of(p, items, a);
+    }
+}
+
 /// The model edge that has a view point as its centre (`at` 2), one of its ends (0 or 1), on its
 /// circle (4) or along it (3); on part `part` only, when given.
 fn anchor_as(p: &ProjView, q: [f64; 2], at: u8, part: Option<BodyId>) -> Option<Anchor> {
+    let all = anchors_as(p, q, at, part);
+    if at != 3 {
+        return all.into_iter().next();
+    }
+    // the nearest edge
+    let off = |a: &Anchor| p.edges.iter().find(|e| e.part == a.part && e.index == a.edge).map_or(f64::MAX, |e| polyline_nearest(&e.pts, q.into()).0);
+    let mut best: Option<(f64, Anchor)> = None;
+    for a in all {
+        let dist = off(&a);
+        if best.as_ref().is_none_or(|b| dist < b.0) {
+            best = Some((dist, a));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// As `anchor_as`, every such edge.
+fn anchors_as(p: &ProjView, q: [f64; 2], at: u8, part: Option<BodyId>) -> Vec<Anchor> {
     let tol = anchor_tol(p);
     let qv = DVec2::from(q);
-    let mk = |e: &crate::kernel::ProjEdge, at: u8, t: f64| Anchor { part: e.part, edge: e.index, kind: e.kind, at, t };
-    let mut edges = p.edges.iter().filter(|e| part.is_none_or(|b| e.part == b));
+    let near = |x: [f64; 2]| DVec2::from(x).distance(qv) < tol;
+    let mk = |e: &ProjEdge, at: u8, t: f64| Anchor { part: e.part, edge: e.index, kind: e.kind, at, t, name: None };
+    let edges = p.edges.iter().filter(|e| part.is_none_or(|b| e.part == b));
     match at {
-        2 => edges.find(|e| e.circle.map(|c| [c[0], c[1]]).or(e.axis.map(|a| [a[0], a[1]])).is_some_and(|c| DVec2::from(c).distance(qv) < tol)).map(|e| mk(e, 2, 0.0)),
-        0 | 1 => edges.find_map(|e| {
-            if DVec2::from(e.pts[0]).distance(qv) < tol {
-                return Some(mk(e, 0, 0.0));
-            }
-            (DVec2::from(e.pts[e.pts.len() - 1]).distance(qv) < tol).then(|| mk(e, 1, 0.0))
-        }),
-        4 => edges.find_map(|e| {
-            let [cx, cy, r] = e.circle?;
-            let a = qv - DVec2::new(cx, cy);
-            ((a.length() - r).abs() < tol && polyline_nearest(&e.pts, qv).0 < tol + 0.02 * r).then(|| mk(e, 4, a.y.atan2(a.x)))
-        }),
-        _ => {
-            let mut best: Option<(f64, Anchor)> = None;
-            for e in edges {
+        2 => edges.filter(|e| e.circle.map(|c| [c[0], c[1]]).or(e.axis.map(|a| [a[0], a[1]])).is_some_and(near)).map(|e| mk(e, 2, 0.0)).collect(),
+        0 | 1 => edges
+            .filter_map(|e| match (near(e.pts[0]), near(e.pts[e.pts.len() - 1])) {
+                (true, _) => Some(mk(e, 0, 0.0)),
+                (_, true) => Some(mk(e, 1, 0.0)),
+                _ => None,
+            })
+            .collect(),
+        4 => edges
+            .filter_map(|e| {
+                let [cx, cy, r] = e.circle?;
+                let a = qv - DVec2::new(cx, cy);
+                ((a.length() - r).abs() < tol && polyline_nearest(&e.pts, qv).0 < tol + 0.02 * r).then(|| mk(e, 4, a.y.atan2(a.x)))
+            })
+            .collect(),
+        _ => edges
+            .filter_map(|e| {
                 let (dist, f) = polyline_nearest(&e.pts, qv);
-                if dist < tol && best.map(|b| dist < b.0).unwrap_or(true) {
-                    best = Some((dist, mk(e, 3, f)));
-                }
-            }
-            best.map(|b| b.1)
-        }
+                (dist < tol).then(|| mk(e, 3, f))
+            })
+            .collect(),
     }
 }
 
@@ -507,19 +683,27 @@ fn anchor_like(p: &ProjView, a: &Anchor, q: [f64; 2]) -> Option<Anchor> {
 /// feature that adds or removes edges (a fillet, a hole) shifts the numbers of the others, and following
 /// them would put dimensions on other edges. It shows in the places the dimensions were on: they are all
 /// still there, but on edges with other numbers. A size that changes moves the places themselves.
-fn renumbered(p: &ProjView, dims: &[&DrawDim]) -> Vec<BodyId> {
+fn renumbered(p: &ProjView, items: &[Vec<u64>], dims: &[&DrawDim]) -> Vec<BodyId> {
     let tol = anchor_tol(p);
     let mut votes: Vec<(BodyId, usize, usize)> = vec![];
+    // a named edge that has another number says so by itself
+    let mut sure: Vec<BodyId> = vec![];
     for dm in dims {
         for (a, q) in dm.anchors.iter().zip(dm.points()) {
             let Some(a) = a else { continue };
+            if let Some(name) = &a.name {
+                if find_named(p, items, a, name, q).is_some_and(|(n, _)| n.part == a.part && n.edge != a.edge) {
+                    sure.push(a.part);
+                }
+                continue;
+            }
             let now = resolve(p, a);
             if now.is_some_and(|n| DVec2::from(n).distance(q.into()) < tol) {
                 continue;
             }
             let there = anchor_like(p, a, q);
             // (a point along an edge that grew is still on that edge)
-            if a.at == 3 && there.is_some_and(|t| t.part == a.part && t.edge == a.edge) {
+            if a.at == 3 && there.as_ref().is_some_and(|t| t.part == a.part && t.edge == a.edge) {
                 continue;
             }
             let k = votes.iter().position(|v| v.0 == a.part).unwrap_or_else(|| {
@@ -533,21 +717,28 @@ fn renumbered(p: &ProjView, dims: &[&DrawDim]) -> Vec<BodyId> {
             }
         }
     }
-    votes.into_iter().filter(|v| v.1 > 0 && v.1 >= v.2).map(|v| v.0).collect()
+    votes.into_iter().filter(|v| v.1 > 0 && v.1 >= v.2).map(|v| v.0).chain(sure).collect()
 }
 
 /// Put a dimension where its anchors are in projection `p` now. False when one of them is gone (or the
 /// dimension has shrunk to nothing, its two ends on one point): it then stays where it was.
-fn follow(p: &ProjView, renumbered: &[BodyId], dm: &mut DrawDim) -> bool {
+fn follow(p: &ProjView, items: &[Vec<u64>], renumbered: &[BodyId], dm: &mut DrawDim) -> bool {
     let was = dm.points();
     let mut anchors = vec![];
     let mut now = vec![];
     for (a, q) in dm.anchors.iter().zip(&was) {
         let Some(a) = a else { return false };
+        if let Some(name) = &a.name {
+            // on its own edge or on none
+            let Some((n, at)) = find_named(p, items, a, name, *q) else { return false };
+            anchors.push(Some(n));
+            now.push(at);
+            continue;
+        }
         let at = if renumbered.contains(&a.part) { None } else { resolve(p, a) };
         // an edge under another number, or a part under another item number of the assembly
         let (a, at) = match at {
-            Some(at) => (*a, at),
+            Some(at) => (a.clone(), at),
             None => match anchor_like(p, a, *q) {
                 Some(n) => (n, *q),
                 None => return false,
@@ -564,6 +755,11 @@ fn follow(p: &ProjView, renumbered: &[BodyId], dm: &mut DrawDim) -> bool {
     if now.len() < 2 || size(&was) > 1e-6 && size(&now) < 1e-9 {
         return false;
     }
+    for (a, q) in anchors.iter_mut().zip(&now) {
+        if let Some(a) = a {
+            name_if_certain(p, items, a, *q);
+        }
+    }
     dm.anchors = anchors;
     (dm.a, dm.b) = (now[0], now[1]);
     for (q, n) in dm.extra.iter_mut().zip(&now[2..]) {
@@ -578,15 +774,57 @@ pub fn resolve(p: &ProjView, a: &Anchor) -> Option<[f64; 2]> {
     match a.at {
         0 => Some(e.pts[0]),
         1 => Some(e.pts[e.pts.len() - 1]),
-        2 => e.circle.map(|c| [c[0], c[1]]).or(e.axis.map(|x| [x[0], x[1]])),
+        2 => e.circle.map(|c| [c[0], c[1]]).or(e.axis.map(|x| [x[0], x[1]])).or(e.round.map(|c| [c[0], c[1]])),
         4 => e.circle.map(|c| [c[0] + c[2] * a.t.cos(), c[1] + c[2] * a.t.sin()]),
         _ => Some(polyline_at(&e.pts, a.t)),
     }
 }
 
+/// Where an anchor is in the model, as the view's coordinates and how far towards the viewer (mm).
+fn resolve3(p: &ProjView, a: &Anchor) -> Option<[f64; 3]> {
+    let q = resolve(p, a)?;
+    let e = p.edges.iter().find(|e| e.part == a.part && e.index == a.edge && e.kind == a.kind)?;
+    let depth = match a.at {
+        2 if e.round.is_some() => e.round?[2],
+        2 if e.circle.is_none() => return None,
+        0 => *e.depth.first()?,
+        // (a circle seen square on is all at one depth)
+        2 | 4 => *e.depth.first()?,
+        1 => *e.depth.last()?,
+        _ => depth_at(e, q)?,
+    };
+    Some([q[0], q[1], depth])
+}
+
+/// How far towards the viewer an edge is where it passes view point `q`.
+fn depth_at(e: &ProjEdge, q: [f64; 2]) -> Option<f64> {
+    let q = DVec2::from(q);
+    let mut best: Option<(f64, f64)> = None;
+    for (w, z) in e.pts.windows(2).zip(e.depth.windows(2)) {
+        let (a, b) = (DVec2::from(w[0]), DVec2::from(w[1]));
+        let l = b - a;
+        let t = if l.length_squared() < 1e-24 { 0.0 } else { ((q - a).dot(l) / l.length_squared()).clamp(0.0, 1.0) };
+        let dist = (a + l * t - q).length();
+        if best.is_none_or(|b| dist < b.0) {
+            best = Some((dist, z[0] + (z[1] - z[0]) * t));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// Attach a dimension's points to the model edges they lie on (all or nothing).
 pub fn anchor_dim(p: &ProjView, dm: &mut DrawDim) {
     let anchors: Vec<Option<Anchor>> = dm.points().iter().map(|q| anchor_at(p, *q)).collect();
+    if anchors.iter().all(|a| a.is_some()) {
+        dm.anchors = anchors;
+        dm.dangling = false;
+    }
+}
+
+/// Attach a dimension being placed to the edges picked for it (all or nothing), by name.
+pub fn attach(p: &ProjView, items: &[Vec<u64>], v: &DrawView, dm: &mut DrawDim) {
+    let front = tilted(&v.dir);
+    let anchors: Vec<Option<Anchor>> = dm.points().iter().map(|q| pick_at(p, items, front, *q)).collect();
     if anchors.iter().all(|a| a.is_some()) {
         dm.anchors = anchors;
         dm.dangling = false;
@@ -604,7 +842,8 @@ pub fn refresh(app: &dyn DocCtx, d: &mut Drawing) -> bool {
         if v.auto && v.detail.is_none() {
             regen_auto(d, v, p, units_of(app, v.studio));
         }
-        let shifted = renumbered(p, &d.dims.iter().filter(|x| x.view == v.id && x.auto.is_empty()).collect::<Vec<_>>());
+        let items = view_items(app.ws(), d, v);
+        let shifted = renumbered(p, &items, &d.dims.iter().filter(|x| x.view == v.id && x.auto.is_empty()).collect::<Vec<_>>());
         for dm in d.dims.iter_mut().filter(|x| x.view == v.id && x.auto.is_empty()) {
             if dm.anchors.is_empty() {
                 // older dimensions: attach them while the geometry still matches
@@ -616,10 +855,16 @@ pub fn refresh(app: &dyn DocCtx, d: &mut Drawing) -> bool {
                 }
                 continue;
             }
-            dm.dangling = !follow(p, &shifted, dm);
+            dm.dangling = !follow(p, &items, &shifted, dm);
             // the edge numbers of a part that was renumbered mean nothing now
-            if dm.dangling && dm.anchors.iter().flatten().any(|a| shifted.contains(&a.part)) {
-                dm.anchors.clear();
+            let stale = |a: &Anchor| a.name.is_none() && shifted.contains(&a.part);
+            if dm.dangling && dm.anchors.iter().flatten().any(stale) {
+                if dm.anchors.iter().flatten().any(|a| a.name.is_some()) {
+                    // (its other end knows its edge)
+                    dm.anchors.iter_mut().filter(|a| a.as_ref().is_some_and(stale)).for_each(|a| *a = None);
+                } else {
+                    dm.anchors.clear();
+                }
             }
         }
     }
@@ -2662,8 +2907,8 @@ fn dim_props(app: &mut App, ui: &mut Ui, di: usize, id: u64) {
 
 /// A new dimension's points attached to the view's model edges.
 fn place_dim(app: &mut App, d: &Drawing, mut dm: DrawDim) -> u64 {
-    if let Some(p) = d.views.iter().find(|v| v.id == dm.view).and_then(|v| view_proj(app, d, v)) {
-        anchor_dim(p, &mut dm);
+    if let Some((v, p)) = d.views.iter().find(|v| v.id == dm.view).and_then(|v| Some((v, view_proj(app, d, v)?))) {
+        attach(p, &view_items(app.ws(), d, v), v, &mut dm);
     }
     checkpoint(app);
     let mut id = 0;
@@ -3318,7 +3563,7 @@ mod tests {
     fn plate(thick: f64, r: f64) -> ProjView {
         let tau = std::f64::consts::TAU;
         let mut edges = vec![];
-        let mut add = |index: u32, kind: u8, pts: Vec<[f64; 2]>, circle: Option<[f64; 3]>| edges.push(ProjEdge { part: (2, 0), index, kind, pts, circle, axis: None });
+        let mut add = |index: u32, kind: u8, pts: Vec<[f64; 2]>, circle: Option<[f64; 3]>| edges.push(ProjEdge { part: (2, 0), index, kind, pts, circle, ..Default::default() });
         add(0, 0, vec![[0.0, 0.0], [40.0, 0.0]], None);
         add(1, 0, vec![[40.0, 0.0], [40.0, thick]], None);
         add(2, 1, circle([10.0, 10.0], r, 0.0, tau), Some([10.0, 10.0, r]));
@@ -3388,8 +3633,8 @@ mod tests {
         assert_eq!(dm.anchors.len(), 2);
         let mut dia = DrawDim { view: 1, a: [10.0, 10.0], b: [10.0 + 2.5 * 0.6, 10.0 + 2.5 * 0.8], kind: 4, ..Default::default() };
         anchor_dim(&before, &mut dia);
-        assert_eq!(dia.anchors[0].unwrap().at, 2);
-        assert_eq!(dia.anchors[1].unwrap().at, 4);
+        assert_eq!(dia.anchors[0].as_ref().unwrap().at, 2);
+        assert_eq!(dia.anchors[1].as_ref().unwrap().at, 4);
         // the plate gets thicker and the holes bigger
         let after = plate(28.0, 3.0);
         let got: Vec<[f64; 2]> = dm.anchors.iter().map(|a| resolve(&after, a.as_ref().unwrap()).unwrap()).collect();

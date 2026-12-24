@@ -17,7 +17,7 @@
 use glam::{DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape};
 
-use super::{prof, face_distance, face_geom, face_tris, mesh_faces, polyline_distance, unique_edges, unique_faces, v3, Model, R};
+use super::{prof, face_distance, face_geom, face_tris, mesh_faces, polyline_distance, unique_edges, unique_faces, v3, EdgeFaces, Model, R};
 use crate::doc::{FaceName, FeatId, Ref, RefUpdate, TopoName};
 use crate::occ;
 
@@ -216,6 +216,76 @@ impl<'a> Curves<'a> {
 
 fn fmt_point(p: DVec3) -> String {
     format!("[{:.3}, {:.3}, {:.3}]", p.x, p.y, p.z)
+}
+
+/// The name, in a section view, of the face the cutting plane made.
+pub const CUT: &str = "cut";
+
+/// What the edges of `shape` (in the order of `unique_edges`) are called: the names of the faces each is
+/// between and runs into. `cut` is a section's plane (a point and its normal). The faces get triangles, so
+/// give it a copy nothing else uses.
+pub fn edge_names(shape: &Shape, named: &[Named], cut: Option<(DVec3, DVec3)>) -> Vec<Option<EdgeFaces>> {
+    let _p = prof::scope("naming");
+    let faces = unique_faces(shape);
+    // (as many as a rebuild names)
+    if faces.len() > 600 || named.is_empty() {
+        return vec![];
+    }
+    mesh_faces(&faces);
+    let names: Vec<Vec<FaceName>> = faces
+        .iter()
+        .map(|f| {
+            let Some(s) = find_surf(f) else { return vec![] };
+            if let Some((p, d)) = cut {
+                if s.kind == PLANE && s.normal.dot(d) > 0.999 && (s.at - p).dot(d).abs() < 1e-4 {
+                    return vec![FaceName { feature: 0, role: CUT.into(), n: 0 }];
+                }
+            }
+            // a fillet's place in its feature's list is no name to keep: it moves on to another edge
+            let mut on: Vec<&Named> = named.iter().filter(|m| (!matches!(m.name.role.as_str(), "fillet" | "chamfer") || m.name.n >= KEYED) && overlap(&s, f, &m.surf, &m.face)).collect();
+            // where two parts touch, a part's own face is the one that faces the same way
+            on.sort_by_key(|m| s.kind == PLANE && m.surf.normal.dot(s.normal) < 0.0);
+            let mut out: Vec<FaceName> = vec![];
+            for m in on {
+                if !out.contains(&m.name) {
+                    out.push(m.name.clone());
+                }
+            }
+            out
+        })
+        .collect();
+    let adj = occ::edge_faces(shape);
+    let ends: Vec<Option<[DVec3; 2]>> = unique_edges(shape)
+        .iter()
+        .map(|e| {
+            let pts: Vec<DVec3> = e.approximation_segments().collect();
+            Some([*pts.first()?, *pts.last()?])
+        })
+        .collect();
+    (0..ends.len())
+        .map(|i| {
+            let [a, b] = adj.get(i)?[..] else { return None };
+            if names[a].is_empty() || names[b].is_empty() {
+                return None;
+            }
+            // the other faces around an end of it
+            let around = |p: DVec3| {
+                let mut out: Vec<FaceName> = vec![];
+                for (e, fs) in ends.iter().zip(&adj) {
+                    if e.is_some_and(|e| e.iter().any(|q| q.distance(p) < TOL)) {
+                        for n in fs.iter().filter(|f| **f != a && **f != b).flat_map(|f| &names[*f]) {
+                            if !out.contains(n) {
+                                out.push(n.clone());
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let [p, q] = ends[i]?;
+            Some(EdgeFaces { sides: [names[a].clone(), names[b].clone()], ends: [around(p), around(q)] })
+        })
+        .collect()
 }
 
 impl Model<'_> {
