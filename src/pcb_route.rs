@@ -100,6 +100,31 @@ impl Grid {
             }
         }
     }
+
+    /// Keep new vias' centres `r` from a drilled hole, whatever its net: holes too close to each
+    /// other break into one another. (A cell right on `at` stays as it is: the net may use the
+    /// via that is there.)
+    fn wall_drill(&mut self, at: P, r: f64) {
+        let maps: Vec<usize> = (0..self.maps.len()).filter(|&i| self.maps[i].via).collect();
+        let cells = |v: f64, lo: f64, n: usize| (((v - r - lo) / self.g).floor().max(0.0) as usize, (((v + r - lo) / self.g).ceil().max(0.0) as usize).min(n));
+        let ((x0, x1), (y0, y1)) = (cells(at[0], self.lo[0], self.nx), cells(at[1], self.lo[1], self.ny));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if (1e-6..r).contains(&pcb::dist(self.centre(x, y), at)) {
+                    for &mi in &maps {
+                        for m in &mut self.maps[mi].m {
+                            m[y * self.nx + x] = WALL;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The largest via drill the nets route with.
+fn via_drill(p: &Pcb, nl: &pcb::Netlist) -> f64 {
+    nl.nets.iter().map(|n| p.net_rules(nl, &n.name).via_drill).fold(p.board.rules.via_drill, f64::max)
 }
 
 fn free(v: i32, net: i32) -> bool {
@@ -135,6 +160,11 @@ pub fn autoroute(p: &mut Pcb, only: Option<&str>) -> Outcome {
         let base: Vec<Item> = pcb::items(p, &nl, &pads, &[]);
         let mut grid = build_in(p, &nl, &base, &[], None, region(p, &base));
         let ids: HashMap<String, i32> = nl.nets.iter().enumerate().map(|(i, n)| (n.name.clone(), i as i32)).collect();
+        let (gap, vd) = (p.board.rules.hole_gap, via_drill(p, &nl));
+        let drilled = pads.iter().filter(|x| x.drill > 0.0).map(|x| (x.at, x.drill));
+        for (at, d) in drilled.chain(p.board.vias.iter().map(|v| (v.at, v.drill))).chain(p.board.holes.iter().map(|h| (h.at, h.d))) {
+            grid.wall_drill(at, (d + vd) / 2.0 + gap);
+        }
         for a in &air {
             tried.push(key(a));
             // a net the schematic doesn't have can't be told apart from walls: leave it
@@ -155,7 +185,7 @@ pub fn autoroute(p: &mut Pcb, only: Option<&str>) -> Outcome {
                 let mi = grid.find(w / 2.0, nr.clearance, false);
                 let la = layers_at(p, &pads, a.a, &a.net);
                 let lb = layers_at(p, &pads, a.b, &a.net);
-                if let Some(pth) = search(&grid, mi, Some(vmi), net, a.a, &la, a.b, &lb, 4_000_000) {
+                if let Some(pth) = search_apart(&mut grid, mi, vmi, net, a, &la, &lb, nr.via_drill + gap) {
                     path = Some((pth, w));
                     break;
                 }
@@ -164,12 +194,15 @@ pub fn autoroute(p: &mut Pcb, only: Option<&str>) -> Outcome {
                 out.failed.push(a.net.clone());
                 continue;
             };
-            let (tracks, vias) = to_copper(&grid, &pth, a.a, a.b, w, &nr, &a.net);
+            let (tracks, mut vias) = to_copper(&grid, &pth, a.a, a.b, w, &nr, &a.net);
             for t in &tracks {
                 grid.mark(&Cu::Seg { a: t.a, b: t.b, r: t.width / 2.0 }, Some(t.layer), net, nr.clearance);
             }
+            // a via of the net already there does for both
+            vias.retain(|v| !p.board.vias.iter().any(|x| x.net == v.net && x.kind() == "through" && pcb::dist(x.at, v.at) < 1e-6));
             for v in &vias {
                 grid.mark(&Cu::Seg { a: v.at, b: v.at, r: v.d / 2.0 }, None, net, nr.clearance);
+                grid.wall_drill(v.at, (v.drill + vd) / 2.0 + gap);
             }
             out.routed += 1;
             out.tracks += tracks.len();
@@ -181,6 +214,45 @@ pub fn autoroute(p: &mut Pcb, only: Option<&str>) -> Outcome {
     out.failed.sort();
     out.failed.dedup();
     out
+}
+
+/// `search`, with the path's own vias at least `apart` from each other: a via too close to an
+/// earlier one of the path is walled off and the search run again.
+#[allow(clippy::too_many_arguments)]
+fn search_apart(grid: &mut Grid, mi: usize, vmi: usize, net: i32, a: &pcb::Airwire, la: &[Layer], lb: &[Layer], apart: f64) -> Option<Vec<(usize, usize, usize)>> {
+    let mut walled: Vec<(usize, usize, i32)> = vec![];
+    let mut found = None;
+    for _ in 0..8 {
+        let Some(path) = search(grid, mi, Some(vmi), net, a.a, la, a.b, lb, 4_000_000) else { break };
+        let vias: Vec<(usize, usize)> = path.windows(2).filter(|w| w[0].2 != w[1].2).map(|w| (w[0].0, w[0].1)).collect();
+        let g = grid.g;
+        let near = |p: (usize, usize), q: (usize, usize)| g * pcb::dist([p.0 as f64, p.1 as f64], [q.0 as f64, q.1 as f64]) < apart;
+        let Some(j) = (1..vias.len()).find(|&j| vias[..j].iter().any(|&q| near(vias[j], q))) else {
+            found = Some(path);
+            break;
+        };
+        // every cell round that via that is too close to an earlier one
+        let k = (apart / grid.g).ceil() as usize;
+        let (vx, vy) = vias[j];
+        for y in vy.saturating_sub(k)..=(vy + k).min(grid.ny - 1) {
+            for x in vx.saturating_sub(k)..=(vx + k).min(grid.nx - 1) {
+                if !vias[..j].iter().any(|&q| near((x, y), q) && q != (x, y)) {
+                    continue;
+                }
+                let c = y * grid.nx + x;
+                for (l, m) in grid.maps[vmi].m.iter_mut().enumerate() {
+                    if m[c] != WALL {
+                        walled.push((l, c, m[c]));
+                        m[c] = WALL;
+                    }
+                }
+            }
+        }
+    }
+    for (l, c, v) in walled {
+        grid.maps[vmi].m[l][c] = v;
+    }
+    found
 }
 
 /// Layers the net has copper on at a point.
@@ -964,6 +1036,39 @@ mod tests {
         }
         let issues = pcb::drc(&p, &nl, &pads, &[]);
         assert!(issues.iter().all(|i| !i.error), "{issues:?}");
+    }
+
+    #[test]
+    fn vias_keep_their_holes_apart() {
+        // each time one pad gets two tracks, both through vias beside it (boards a search found)
+        type Parts<'a> = &'a [(&'a str, &'a str, P, f64, bool)];
+        let boards: [(Parts, &[(&str, &[(usize, &str)])]); 2] = [
+            (
+                &[("LED", "LED_0805", [9.95, 34.675], 90.0, true), ("U", "SOIC-14", [24.725, 34.995], 0.0, false), ("U", "SOT-223", [16.0, 34.9], 0.0, false), ("C", "C_0603", [16.975, 41.725], 270.0, false)],
+                &[("N14", &[(1, "4"), (2, "2")]), ("N6", &[(0, "2"), (3, "2"), (2, "3")])],
+            ),
+            (
+                &[("C", "C_0603", [52.475, 43.225], 0.0, false), ("U", "TSSOP-16", [43.65, 34.875], 90.0, true), ("U", "SOIC-14", [35.225, 34.995], 0.0, true)],
+                &[("N1", &[(1, "12"), (2, "4")]), ("N3", &[(0, "1"), (2, "2"), (1, "15")]), ("N5", &[(1, "5"), (2, "3")])],
+            ),
+        ];
+        for (parts, nets) in boards {
+            let mut p = Pcb::new("t");
+            p.board.outline = vec![[0.0, 0.0], [70.0, 0.0], [70.0, 70.0], [0.0, 70.0]];
+            for (k, &(sym, fp, at, rot, bottom)) in parts.iter().enumerate() {
+                let i = p.add_part(sym, Some(fp), None, [k as f64 * 30.48, 0.0]).unwrap();
+                (p.parts[i].at, p.parts[i].rot, p.parts[i].bottom) = (at, rot, bottom);
+            }
+            for (net, pins) in nets {
+                let pins: Vec<(usize, String)> = pins.iter().map(|(i, n)| (*i, n.to_string())).collect();
+                crate::agent::pcb_connect(&mut p, net, &pins);
+            }
+            let out = autoroute(&mut p, None);
+            assert!(out.failed.is_empty() && out.vias > 1, "{:?}", out.failed);
+            let nl = p.netlist();
+            let issues = pcb::drc(&p, &nl, &p.pads(&nl), &[]);
+            assert!(issues.iter().all(|x| x.rule != "hole_gap"), "{issues:?}");
+        }
     }
 
     #[test]
