@@ -788,6 +788,10 @@ impl Session {
                 let id = id_arg(a, "id")?;
                 let i = self.doc.index_of(id).ok_or("no such feature")?;
                 self.doc.features.remove(i);
+                // the bar stays between the same features, as in the editor
+                if let Some(rb) = self.doc.rollback.filter(|&rb| i < rb) {
+                    self.doc.rollback = Some(rb - 1);
+                }
                 self.rebuild()?;
                 self.status()
             }

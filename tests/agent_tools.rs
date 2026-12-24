@@ -213,6 +213,20 @@ fn a_batch_that_went_wrong_is_an_error() {
 }
 
 #[test]
+fn deleting_above_the_rollback_bar_moves_it() {
+    let mut m = Mcp::start("bar");
+    m.block(json!(true));
+    for r in [1, 2] {
+        m.ok("create_sketch", json!({"plane": "top"}));
+        m.ok("sketch_add", json!({"sketch_id": r + 2, "items": [{"type": "circle", "center": [50 * r, 0], "radius": 5}]}));
+    }
+    m.ok("set_rollback", json!({"at": 3}));
+    m.ok("delete_feature", json!({"id": 3}));
+    let v = m.ok("describe", json!({}));
+    assert!(v["rollback"].to_string().contains('2'), "{}", v["rollback"]);
+}
+
+#[test]
 fn a_call_that_fails_leaves_the_assembly_alone() {
     let mut m = Mcp::start("assembly");
     m.block(json!(true));
