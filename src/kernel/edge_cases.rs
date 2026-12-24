@@ -313,3 +313,43 @@ fn faceted_parts_have_inertia() {
     close(i.x_axis.y, 0.0);
     close(i.x_axis.z, 0.0);
 }
+
+/// Ids and volumes of the parts, in the order of the parts list.
+fn ids(r: &RebuildResult) -> Vec<(u32, f64)> {
+    r.bodies.iter().map(|b| (b.id.1, (b.volume * 1e3).round() / 1e3)).collect()
+}
+
+/// A part cut in several: the largest piece keeps its id (so its name, colour, ...). It was whichever piece
+/// OpenCascade happened to list first.
+#[test]
+fn the_largest_piece_of_a_cut_part_keeps_its_id() {
+    // a 100 x 20 x 10 bar with a 2 mm slot across it, from `at`
+    let bar = |at: f64, along_y: bool| {
+        let mut doc = Document::default();
+        let r = |a: [f64; 4]| if along_y { [a[1], a[0], a[3], a[2]] } else { a };
+        let s = sketch(&mut doc, top(), &[r([0.0, 0.0, 100.0, 20.0])], &[]);
+        let p = region(s, 10.0, 10.0);
+        add(&mut doc, "extrude", json!({"profiles": [p], "depth": "10", "op": "new"}));
+        let s = sketch(&mut doc, top(), &[r([at, -5.0, at + 2.0, 25.0])], &[]);
+        let p = if along_y { region(s, 10.0, at + 1.0) } else { region(s, at + 1.0, 10.0) };
+        add(&mut doc, "extrude", json!({"profiles": [p], "end": "through_all", "op": "remove"}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        r
+    };
+    for along_y in [false, true] {
+        let min = |r: &RebuildResult, k: usize| r.bodies[k].bbox[0][along_y as usize];
+        // the left piece, then the right one, is the larger
+        let r = bar(80.0, along_y);
+        assert_eq!(ids(&r), vec![(0, 16000.0), (1000, 3600.0)]);
+        let r = bar(18.0, along_y);
+        assert_eq!(ids(&r), vec![(0, 16000.0), (1000, 3600.0)]);
+        assert_eq!(min(&r, 0).round(), 20.0);
+        // halves, or nearly: always the left one, whichever is a little larger
+        for at in [48.0, 48.5, 48.999, 49.0, 49.001, 49.5, 50.0] {
+            let r = bar(at, along_y);
+            assert_eq!(r.bodies.iter().map(|b| b.id.1).collect::<Vec<_>>(), vec![0, 1000]);
+            assert_eq!(min(&r, 0).round(), 0.0, "slot at {at}");
+        }
+    }
+}

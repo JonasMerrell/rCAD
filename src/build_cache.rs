@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::doc::{Document, Op};
+use crate::doc::{BoolOp, Document, Op};
 use crate::kernel::RebuildResult;
 
 /// Bump when the kernel's output changes in a way the app version doesn't capture.
@@ -90,6 +90,7 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
     let _ = serde_json::to_writer(&mut h, &*keyed(doc));
+    let _ = h.write_all(revisions(doc).as_bytes());
     if derives(doc) {
         let _ = h.write_all(b"\nstudios\n");
         let text = studios();
@@ -97,6 +98,7 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
         match serde_json::from_str::<Vec<Document>>(&text) {
             Ok(docs) => docs.iter().for_each(|d| {
                 let _ = serde_json::to_writer(&mut h, &*keyed(d));
+                let _ = h.write_all(revisions(d).as_bytes());
                 let _ = h.write_all(b"\n");
             }),
             Err(_) => {
@@ -105,6 +107,18 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
         }
     }
     h.0.max(1)
+}
+
+/// What a studio's key has besides, for the kinds of feature that build differently than they did under this
+/// app version and [`FORMAT`]: the studios with none keep the entries they have.
+fn revisions(doc: &Document) -> String {
+    let mut out = String::new();
+    // 1: the largest piece of a part cut in several keeps its id
+    let cuts = |op: &Op| matches!(op, Op::Hole { .. }) || op.bool_op().is_some_and(|b| matches!(b, BoolOp::Remove | BoolOp::Intersect));
+    if doc.features.iter().any(|f| cuts(&f.op)) {
+        out += "\ncuts 1";
+    }
+    out
 }
 
 /// A studio as its key sees it: without what doesn't change the geometry (notes, the view filter), and
@@ -495,6 +509,51 @@ mod tests {
         assert_eq!(keys(&[d.clone(), a2])[0], keys(&[d.clone(), b2.clone()])[0]);
         set(&mut b2, &|fr| fr.x[1] = 0.01);
         assert_ne!(keys(&[d.clone(), a.clone()])[0], keys(&[d, b2])[0]);
+    }
+
+    /// A studio with a feature that builds differently than it did isn't given what an earlier build made of
+    /// it; the others keep the keys (and so the entries) they had.
+    #[test]
+    fn changed_features_get_new_keys() {
+        // the key as it was before
+        let old = |d: &Document| {
+            let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+            let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
+            let _ = serde_json::to_writer(&mut h, &*keyed(d));
+            h.0.max(1)
+        };
+        let with = |kind: &str, set: &[(&str, serde_json::Value)]| {
+            let mut v = serde_json::to_value(Op::new_default(kind).unwrap()).unwrap();
+            set.iter().for_each(|(k, x)| v[*k] = x.clone());
+            let mut d = studio("10");
+            d.insert("Feature 1".into(), serde_json::from_value(v).unwrap());
+            d
+        };
+        let same = [with("extrude", &[]), with("revolve", &[]), with("fillet", &[]), with("linearPattern", &[])];
+        for d in same {
+            assert_eq!(key(&d, String::new), old(&d), "{:?}", d.features[0].op);
+        }
+        let changed = [
+            with("extrude", &[("op", "remove".into())]),
+            with("revolve", &[("op", "intersect".into())]),
+            with("hole", &[]),
+        ];
+        for d in changed {
+            assert_ne!(key(&d, String::new), old(&d), "{:?}", d.features[0].op);
+            // also where its parts are derived from: the key of the studios as they are has the change in it
+            let mut by = studio("1");
+            by.insert("Derived 1".into(), Op::Derived { studio: 1, bodies: vec![] });
+            let docs = [by.clone(), d.clone()];
+            let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+            let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
+            let _ = serde_json::to_writer(&mut h, &*keyed(&by));
+            let _ = h.write_all(b"\nstudios\n");
+            for d in &docs {
+                let _ = serde_json::to_writer(&mut h, &*keyed(d));
+                let _ = h.write_all(b"\n");
+            }
+            assert_ne!(keys(&docs)[0], h.0.max(1));
+        }
     }
 
     #[test]

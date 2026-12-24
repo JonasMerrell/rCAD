@@ -646,6 +646,21 @@ impl Op {
 }
 
 impl Op {
+    /// How the feature's solids combine with the parts, for the features that let you choose.
+    pub fn bool_op(&self) -> Option<BoolOp> {
+        match self {
+            Op::Extrude { op, .. }
+            | Op::Revolve { op, .. }
+            | Op::Sweep { op, .. }
+            | Op::Wire { op, .. }
+            | Op::Loft { op, .. }
+            | Op::Thicken { op, .. }
+            | Op::Custom { op, .. }
+            | Op::SheetMetal { op, .. } => Some(*op),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Op::Sketch { .. } => "sketch",

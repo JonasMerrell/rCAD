@@ -675,7 +675,13 @@ impl<'a> Model<'a> {
                     }
                     let r = if op == BoolOp::Remove { occ::cut(&b.shape, &tool)? } else { occ::common(&b.shape, &tool)? };
                     let mut k = 0;
-                    for (i, s) in solids_of(&r).into_iter().enumerate() {
+                    let mut pieces = solids_of(&r);
+                    // the largest piece stays the part (its name, colour, and what refers to it)
+                    let main = main_piece(&pieces);
+                    if main > 0 {
+                        pieces.swap(0, main);
+                    }
+                    for (i, s) in pieces.into_iter().enumerate() {
                         // pieces after the first: b + 1000, + 2000, ..., skipping ids a piece of an
                         // earlier split already has (a body split twice would otherwise repeat one)
                         let id = if i == 0 {
@@ -3162,6 +3168,24 @@ fn join_touching(shapes: Vec<Shape>) -> R<Vec<Shape>> {
         out.extend(solids);
     }
     Ok(out)
+}
+
+/// Pieces this close to the largest one's volume count as just as large (see `main_piece`).
+const PIECE_TIE: f64 = 0.05;
+
+/// Which piece of a part cut in several stays the part: the largest. Pieces nearly as large as that (halves
+/// of a part cut down the middle) are told apart by where they are instead, so they don't change places
+/// when a dimension moves the cut a little: the one furthest to the left, front and bottom. That is along one
+/// slanted direction, in no simple proportion to the axes: pieces side by side along an axis or a diagonal
+/// are never level along it, as they could be along the axes one by one.
+fn main_piece(pieces: &[Shape]) -> usize {
+    if pieces.len() < 2 {
+        return 0;
+    }
+    let v: Vec<f64> = pieces.iter().map(|s| volume(s).abs()).collect();
+    let most = v.iter().cloned().fold(0.0, f64::max);
+    let along = |s: &Shape| centroid(s).dot(DVec3::new(1.0, 0.618, 0.271));
+    (0..pieces.len()).filter(|&i| v[i] >= most * (1.0 - PIECE_TIE)).map(|i| (along(&pieces[i]), i)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |x| x.1)
 }
 
 /// The holes (inner boundaries) of a face.
