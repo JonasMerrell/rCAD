@@ -5365,9 +5365,9 @@ impl Model<'_> {
             let faces = self.profile_faces(profile)?;
             let mut tools = vec![];
             let mut flat = FlatPattern { feature: fid, ..Default::default() };
-            for (f, fr) in &faces {
+            for ((f, fr), of) in faces.iter().zip(profile) {
                 tools.push(occ::prism(&Shape::from(f), fr.normal() * if flip { -t } else { t })?);
-                if let Ref::Region { sketch, point, .. } = &profile[0] {
+                if let Ref::Region { sketch, point, .. } = of {
                     let (sk, _) = self.sketch(*sketch)?;
                     if let Some(reg) = find_regions(sk).into_iter().find(|g| g.contains(DVec2::from(*point))) {
                         flat.outline.push(reg.outer.poly.iter().map(|p| [p.x, p.y]).collect());

@@ -212,3 +212,15 @@ fn a_sheet_metal_segment_too_short_for_two_bends() {
     let r = u(6.0);
     assert!(last_error(&r).unwrap().contains("too short for the bends at both its ends"), "{:?}", last_error(&r));
 }
+
+/// Two plates in one feature: the flat pattern has both outlines (it had the first one twice).
+#[test]
+fn the_flat_pattern_of_two_plates() {
+    let mut doc = Document::default();
+    let s = sketch(&mut doc, top(), &[[0.0, 0.0, 40.0, 20.0], [50.0, 0.0, 60.0, 20.0]], &[]);
+    add(&mut doc, "sheetMetal", json!({"profile": [region(s, 20.0, 10.0), region(s, 55.0, 10.0)], "thickness": "1", "op": "new"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    assert_eq!(r.flats[0].outline.len(), 2);
+    near(r.flats[0].size[0], 60.0);
+}
