@@ -130,6 +130,11 @@ impl Session {
     pub(super) fn build_for_assembly(&mut self, ai: usize) -> R<()> {
         let a = self.ws.assemblies.get(ai).ok_or_else(|| format!("no assembly {ai}"))?;
         let mut studios: Vec<usize> = a.instances.iter().flat_map(|x| assembly::leaves(&self.ws.assemblies, x)).map(|l| l.studio).collect();
+        // and the hidden parts its mates are on
+        for c in a.mates.iter().flat_map(|m| [m.a, m.b]).flatten() {
+            let leaf = c.on.map(|on| on.leaf as usize).unwrap_or(0);
+            studios.extend(a.instance(c.inst).and_then(|x| assembly::leaves_with(&self.ws.assemblies, x, true).get(leaf).map(|l| l.studio)));
+        }
         let mut seen = std::collections::HashSet::new();
         studios.retain(|s| seen.insert(*s));
         // those still to build, with a progress line on stderr for each (the phone app shows the
@@ -169,8 +174,12 @@ impl Session {
         let lost = self.refresh_connectors(ai);
         let centers: Vec<(u64, DVec3)> = self.ws.assemblies[ai].instances.iter().map(|x| (x.id, self.centroid_local(x))).collect();
         let r = assembly::solve(&mut self.ws.assemblies[ai], hold, &|x: &Instance| centers.iter().find(|c| c.0 == x.id).map(|c| c.1).unwrap_or(DVec3::ZERO));
-        let mut failed = r.failed;
-        for m in lost {
+        self.with_limits(ai, r.failed, lost)
+    }
+
+    /// The failed mates, with those whose geometry is gone and those held outside their limits.
+    fn with_limits(&self, ai: usize, mut failed: Vec<u64>, lost: Vec<u64>) -> Vec<u64> {
+        for m in lost.into_iter().chain(assembly::over_limit(&self.ws.assemblies[ai])) {
             if !failed.contains(&m) {
                 failed.push(m);
             }
@@ -185,24 +194,35 @@ impl Session {
     }
 
     fn refresh_connectors(&mut self, ai: usize) -> Vec<u64> {
-        let meshes: std::collections::HashMap<(usize, BodyId), BodyMesh> = self.ws.assemblies[ai]
-            .instances
-            .iter()
-            .flat_map(|x| assembly::leaves(&self.ws.assemblies, x))
-            .filter_map(|l| self.mesh(l.studio, l.body).map(|m| ((l.studio, l.body), m.clone())))
-            .collect();
-        assembly::refresh_connectors(&mut self.ws.assemblies, ai, &|s, b| meshes.get(&(s, b)))
+        let mut all = self.ws.assemblies.clone();
+        let lost = assembly::refresh_connectors(&mut all, ai, &|s, b| self.mesh(s, b));
+        self.ws.assemblies = all;
+        lost
     }
 
     /// Bring an assembly up to date with its parts: connectors follow the geometry and the
     /// mates are solved again when anything moved.
     pub(super) fn settle(&mut self, ai: usize) -> Vec<u64> {
+        if self.ws.assemblies[ai].instances.iter().any(|x| x.sub.is_some()) {
+            let mut all = self.ws.assemblies.clone();
+            assembly::settle_subs(&mut all, ai, &|s, b| self.mesh(s, b));
+            self.ws.assemblies = all;
+        }
         let before = serde_json::to_string(&self.ws.assemblies[ai].mates).unwrap_or_default();
         let lost = self.refresh_connectors(ai);
         if serde_json::to_string(&self.ws.assemblies[ai].mates).unwrap_or_default() != before || !lost.is_empty() {
             return self.solve(ai, &[]);
         }
-        assembly::failed_mates(&self.ws.assemblies[ai])
+        let centers: Vec<(u64, DVec3)> = self.ws.assemblies[ai].instances.iter().map(|x| (x.id, self.centroid_local(x))).collect();
+        assembly::solve_if_failing(&mut self.ws.assemblies[ai], &|x: &Instance| centers.iter().find(|c| c.0 == x.id).map(|c| c.1).unwrap_or(DVec3::ZERO));
+        self.with_limits(ai, assembly::failed_mates(&self.ws.assemblies[ai]), vec![])
+    }
+
+    /// Build an assembly's parts and settle it on them, before it is exported or drawn: a part may have
+    /// changed since it was last looked at. The mates that fail.
+    pub(super) fn ready_assembly(&mut self, ai: usize) -> R<Vec<u64>> {
+        self.build_for_assembly(ai)?;
+        Ok(self.settle(ai))
     }
 
     /// A mate connector from {instance, face:[x,y,z]} / {instance, edge:[x,y,z]} (points in the
@@ -212,8 +232,11 @@ impl Session {
         let a = &self.ws.assemblies[ai];
         let x = a.instance(id).ok_or_else(|| format!("no instance {id}"))?;
         if let (Some(o), Some(z)) = (v.get("origin").and_then(arr3), v.get("z").and_then(arr3)) {
-            let z = z.normalize();
-            let xx = v.get("x").and_then(arr3).map(|x| x.normalize()).unwrap_or_else(|| DVec3::from(crate::kernel::frame_from(o, z).x));
+            let z = z.try_normalize().filter(|_| o.is_finite()).ok_or("z can't be [0, 0, 0]: it is the direction of the connector's axis")?;
+            let xx = match v.get("x").and_then(arr3) {
+                Some(x) => (x - z * x.dot(z)).try_normalize().filter(|n| n.dot(x).abs() > 1e-9 * x.length()).ok_or("x must be a direction across z, not along it")?,
+                None => DVec3::from(crate::kernel::frame_from(o, z).x),
+            };
             return Ok(Connector { inst: id, origin: o.into(), z: z.into(), x: xx.into(), on: None });
         }
         let (pt, is_edge) = match (v.get("face").and_then(arr3), v.get("edge").and_then(arr3)) {
@@ -565,6 +588,7 @@ impl Session {
         }
         d.next_id += 1;
         let id = d.next_id;
+        let scale_ok = |s: f64| if s > 0.0 && s.is_finite() { Ok(()) } else { Err(format!("scale {s}: a view's scale must be more than 0 (0.5 is 1:2)")) };
         let view_of = |d: &Drawing| -> R<DrawView> {
             let v = it.get("view").and_then(|v| v.as_u64()).ok_or("give view (a view id)")?;
             d.views.iter().find(|x| x.id == v).cloned().ok_or_else(|| format!("no view {v}"))
@@ -591,6 +615,7 @@ impl Session {
                 let (dv, _) = drawing_ui::dir_vectors(&dir);
                 let cut = it.get("through").and_then(arr3).map(|p| p.dot(DVec3::from(dv))).or_else(|| it.get("cut").and_then(|c| c.as_f64()));
                 let scale = it.get("scale").and_then(|s| s.as_f64()).or_else(|| d.views.first().map(|v| v.scale)).unwrap_or(1.0);
+                scale_ok(scale)?;
                 let size = drawing_ui::sheet_size(&d.sheet);
                 let pos = it.get("position").and_then(arr2).unwrap_or([size[0] / 2.0, size[1] / 2.0]);
                 let hidden_lines = it.get("hidden_lines").and_then(|h| h.as_bool()).unwrap_or(false);
@@ -614,6 +639,7 @@ impl Session {
                 }
                 let cut = (vx * at[0] + vy * at[1]).dot(ds);
                 let scale = it.get("scale").and_then(|s| s.as_f64()).unwrap_or(src.scale);
+                scale_ok(scale)?;
                 let size = drawing_ui::sheet_size(&d.sheet);
                 let pos = it.get("position").and_then(arr2).unwrap_or([size[0] / 2.0, size[1] / 2.0]);
                 let letter = it.get("letter").and_then(|l| l.as_str()).map(String::from).unwrap_or_else(|| drawing_ui::next_letter(d));
@@ -626,6 +652,7 @@ impl Session {
                 let c = it.get("center").and_then(arr2).ok_or("give center (view model coordinates)")?;
                 let r = it.get("radius").and_then(|r| r.as_f64()).ok_or("give radius")?;
                 let scale = it.get("scale").and_then(|s| s.as_f64()).unwrap_or(src.scale * 2.0);
+                scale_ok(scale)?;
                 let pos = it.get("position").and_then(arr2).ok_or("give position")?;
                 let letter = it.get("letter").and_then(|l| l.as_str()).map(String::from).unwrap_or_else(|| drawing_ui::next_letter(d));
                 let hidden_lines = it.get("hidden_lines").and_then(|h| h.as_bool()).unwrap_or(src.hidden_lines);
@@ -923,12 +950,15 @@ impl Session {
                         .unwrap_or_default(),
                 };
                 let pose = pose_arg(a, Pose::default());
+                let carried = assembly::carry(&self.ws.assemblies);
                 let asm = &mut self.ws.assemblies[ai];
                 let id = asm.new_id();
                 let n = asm.instances.iter().filter(|x| x.sub == sub && (sub.is_some() || (x.studio == studio && x.body == body))).count() + 1;
                 let fixed = a.get("fixed").and_then(|f| f.as_bool()).unwrap_or(asm.instances.is_empty());
                 let name = a.get("name").and_then(|n| n.as_str()).map(String::from).unwrap_or(format!("{base_name} <{n}>"));
                 asm.instances.push(Instance { id, name, studio, body, pose, fixed, hidden: false, sub });
+                // (the parts of a sub-assembly are numbered for the mates on it: they keep to theirs)
+                assembly::put_back(&mut self.ws.assemblies, &carried, &Some);
                 json!({"instance": id, "fixed": fixed})
             }
             "assembly_move" => {
@@ -936,6 +966,7 @@ impl Session {
                 self.build_for_assembly(ai)?;
                 let id = id_arg(a, "instance")?;
                 let old = self.ws.assemblies[ai].instance(id).ok_or("no such instance")?.pose;
+                let carried = assembly::carry(&self.ws.assemblies);
                 // the rest of its group comes along
                 self.ws.assemblies[ai].move_rigid(id, pose_arg(a, old));
                 let x = self.ws.assemblies[ai].instances.iter_mut().find(|x| x.id == id).ok_or("no such instance")?;
@@ -948,10 +979,11 @@ impl Session {
                 if a.get("delete").and_then(|d| d.as_bool()).unwrap_or(false) {
                     let asm = &mut self.ws.assemblies[ai];
                     asm.instances.retain(|x| x.id != id);
-                    asm.mates.retain(|m| m.a.map(|c| c.inst != id).unwrap_or(true) && m.b.map(|c| c.inst != id).unwrap_or(true));
-                    asm.prune_groups();
+                    asm.prune();
                 }
                 let failed = self.solve(ai, &[id]);
+                // mates of other assemblies on parts in this one stay on those parts
+                assembly::put_back(&mut self.ws.assemblies, &carried, &Some);
                 let mut v = self.asm_info(ai, false)?;
                 v["failed_mates"] = json!(failed);
                 v
@@ -966,7 +998,11 @@ impl Session {
                     return Err("a mate joins two different instances".into());
                 }
                 let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let limits = a.get("limits").and_then(arr2);
+                let limits = match a.get("limits") {
+                    None | Some(Value::Null) => None,
+                    Some(l) => Some(arr2(l).ok_or("limits: [lowest, highest], two numbers")?),
+                };
+                let carried = assembly::carry(&self.ws.assemblies);
                 let asm = &mut self.ws.assemblies[ai];
                 let id = asm.new_id();
                 let n = asm.mates.iter().filter(|m| m.kind == kind).count() + 1;
@@ -987,6 +1023,7 @@ impl Session {
                 // the instance with fewer mates (or inserted later) moves to meet the other
                 let hold = assembly::mate_anchor(&self.ws.assemblies[ai], id);
                 let failed = self.solve(ai, &hold);
+                assembly::put_back(&mut self.ws.assemblies, &carried, &Some);
                 let mut v = self.asm_info(ai, false)?;
                 v["mate"] = json!(id);
                 v["failed_mates"] = json!(failed);
@@ -1025,6 +1062,29 @@ impl Session {
                         }
                     } else if mc.is_some() {
                         return Err("mate_c is for belt relations".into());
+                    }
+                    // a relation between other mates would do nothing
+                    let turns = |id: u64| kind_of(id).map(|k| matches!(k, MateKind::Revolute | MateKind::Cylindrical));
+                    match kind {
+                        RelationKind::Gear | RelationKind::Rack => {
+                            let b = mb.ok_or(if kind == RelationKind::Gear { "gear: give mate_b, the mate of the other gear" } else { "rack: give mate_b, the slider the rack moves on" })?;
+                            if b == ma {
+                                return Err("mate_a and mate_b must be two different mates".into());
+                            }
+                            if !turns(ma)? {
+                                return Err(format!("mate_a: mate {ma} must be a revolute or cylindrical mate"));
+                            }
+                            if kind == RelationKind::Gear && !turns(b)? {
+                                return Err(format!("gear: mate {b} must be a revolute or cylindrical mate"));
+                            }
+                            if kind == RelationKind::Rack && !matches!(kind_of(b)?, MateKind::Slider | MateKind::Cylindrical) {
+                                return Err(format!("rack: mate {b} must be a slider or cylindrical mate"));
+                            }
+                        }
+                        RelationKind::Screw if kind_of(ma)? != MateKind::Cylindrical => {
+                            return Err(format!("screw: mate {ma} must be a cylindrical mate (it turns and slides)"));
+                        }
+                        _ => {}
                     }
                 }
                 let ratio = a.get("ratio").and_then(|v| v.as_f64()).unwrap_or(1.0);
@@ -1152,10 +1212,11 @@ impl Session {
             "export_web" => {
                 let path = std::path::PathBuf::from(super::str_arg(a, "path")?);
                 let inline = a.get("inline").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut asm_failed = vec![];
                 let (scene, meshes, notes) = match a.get("assembly").and_then(|v| v.as_u64()) {
                     Some(ai) => {
                         let ai = ai as usize;
-                        self.build_for_assembly(ai)?;
+                        asm_failed = self.ready_assembly(ai)?;
                         self.sync();
                         crate::web_asm::assembly_scene(self, ai)?
                     }
@@ -1179,6 +1240,9 @@ impl Session {
                 super::make_parent(&path.to_string_lossy())?;
                 let w = crate::web_export::write(&scene, &meshes, &path, inline).map_err(|e| format!("can't write {}: {e}", path.display()))?;
                 let mut r = json!({"exported": path, "bytes": w.bytes, "parts": scene.parts.len(), "meshes": w.meshes, "triangles": w.triangles, "joints": joints, "notes": notes});
+                if !asm_failed.is_empty() {
+                    r["failed_mates"] = json!(asm_failed);
+                }
                 if let Some(full) = thinned {
                     r["thinned_from_triangles"] = json!(full);
                 }
@@ -1198,11 +1262,16 @@ impl Session {
                     }
                     None => None,
                 };
+                let failed = self.ready_assembly(ai)?;
                 let png = self.render_assembly_in(ai, a, fit)?;
                 if let Some(p) = a.get("path").and_then(|p| p.as_str()) {
                     super::write_out(p, &png)?;
                 }
-                return Ok((json!({"assembly": ai, "saved": a.get("path")}), Some(png)));
+                let mut v = json!({"assembly": ai, "saved": a.get("path")});
+                if !failed.is_empty() {
+                    v["failed_mates"] = json!(failed);
+                }
+                return Ok((v, Some(png)));
             }
             "create_drawing" => {
                 self.sync();

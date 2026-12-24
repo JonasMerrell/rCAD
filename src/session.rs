@@ -640,6 +640,7 @@ impl App {
         #[cfg(feature = "pcb")]
         let pcb_before = crate::pcb_ui::history_pcb(self);
         self.ws = s.ws;
+        self.asm.carried = None;
         self.studio_undo.retain(|k, _| *k < n);
         self.cur_studio = s.cur_studio.min(n - 1);
         let (u, r) = self.studio_undo.remove(&self.cur_studio).unwrap_or_default();
@@ -1030,15 +1031,8 @@ pub fn delete_effects(app: &App, t: Tab) -> Vec<String> {
 
 /// Drop mates, relations and explode steps that point at instances no longer there.
 pub fn prune_orphans(a: &mut crate::assembly::Assembly) -> usize {
-    let ids: HashSet<u64> = a.instances.iter().map(|x| x.id).collect();
     let n = a.mates.len();
-    a.mates.retain(|m| [&m.a, &m.b].iter().all(|c| c.map(|c| ids.contains(&c.inst)).unwrap_or(true)));
-    let mates: HashSet<u64> = a.mates.iter().map(|m| m.id).collect();
-    a.relations.retain(|r| r.mates().all(|m| mates.contains(&m)));
-    for s in &mut a.explode_steps {
-        s.insts.retain(|i| ids.contains(i));
-    }
-    a.explode_steps.retain(|s| !s.insts.is_empty());
+    a.prune();
     n - a.mates.len()
 }
 
