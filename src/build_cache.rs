@@ -124,6 +124,10 @@ fn revisions(doc: &Document) -> String {
     if doc.features.iter().any(|f| drafted(&f.op)) {
         out += "\ndraft 1";
     }
+    // 1: an extrude up to a curved face ends in its shape
+    if doc.features.iter().any(|f| matches!(f.op, Op::Extrude { end: EndType::UpToFace, .. })) {
+        out += "\nup to face 1";
+    }
     // 1: a shell that makes invalid geometry is an error
     if doc.features.iter().any(|f| matches!(f.op, Op::Shell { .. })) {
         out += "\nshell 1";
@@ -550,6 +554,7 @@ mod tests {
             with("split", &[]),
             with("boolean", &[("kind", "subtract".into())]),
             with("shell", &[]),
+            with("extrude", &[("end", "up_to_face".into())]),
             with("extrude", &[("draft", "3".into()), ("end", "symmetric".into())]),
             with("extrude", &[("draft", "3".into()), ("second", true.into())]),
         ];

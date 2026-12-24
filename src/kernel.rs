@@ -299,10 +299,15 @@ pub struct Model<'a> {
     /// than one tool at a time: from there on faces are merged whatever their order. Without one, everything
     /// is built just as it always was.
     at_once: bool,
+    /// Extrudes that end in the shape of a curved face: what they add is joined to the part they touch along it
+    /// (parts are otherwise joined along flat faces, or where they overlap).
+    curved_ends: Vec<FeatId>,
+    /// The tools being applied are those of one of them.
+    curved_now: bool,
     /// What the feature being built has cut so far.
     cut: Option<Cut>,
     /// Something else to say about it (see `FeatureStatus::note`).
-    note: Option<String>,
+    note: std::cell::RefCell<Option<String>>,
 }
 
 /// What a feature that cuts did to the parts, for `FeatureStatus::note`.
@@ -380,8 +385,10 @@ impl<'a> Model<'a> {
             updates: Default::default(),
             file_props: HashMap::new(),
             at_once: false,
+            curved_ends: vec![],
+            curved_now: false,
             cut: None,
-            note: None,
+            note: Default::default(),
         }
     }
 
@@ -398,6 +405,7 @@ impl<'a> Model<'a> {
             named: self.named.iter().map(|n| n.dup()).collect(),
             file_props: self.file_props.clone(),
             at_once: self.at_once,
+            curved_ends: self.curved_ends.clone(),
         }
     }
 
@@ -413,6 +421,7 @@ impl<'a> Model<'a> {
         m.named = s.named.iter().map(|n| n.dup()).collect();
         m.file_props = s.file_props.clone();
         m.at_once = s.at_once;
+        m.curved_ends = s.curved_ends.clone();
         m
     }
 
@@ -667,7 +676,7 @@ impl<'a> Model<'a> {
                 let mut first_id = None;
                 for b in self.bodies.drain(..) {
                     // (a surface body isn't part of the solid it touches)
-                    if !solids_of(&b.shape).is_empty() && overlaps(&b.shape, &merged) {
+                    if !solids_of(&b.shape).is_empty() && (overlaps(&b.shape, &merged) || (self.curved_now && naming::share_curved_face(&b.shape, &merged))) {
                         first_id.get_or_insert(b.id);
                         merged = occ::fuse(&merged, &b.shape)?;
                     } else {
@@ -768,7 +777,9 @@ impl<'a> Model<'a> {
     /// meshed), the parts are put back as they were. (A fillet that did some of its edges keeps those.)
     fn run_or_keep(&mut self, fid: FeatId) -> R<()> {
         let before: Vec<Body> = self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect();
-        (self.cut, self.note) = (None, None);
+        self.cut = None;
+        self.curved_now = false;
+        self.note.take();
         let mut r = self.run(fid);
         let changed = |b: &Body| !before.iter().any(|o| o.id == b.id && occ::is_same(&o.shape, &b.shape));
         if r.is_ok() && self.bodies.iter().any(|b| changed(b) && occ::count(&b.shape, occ::FACE) == 0) {
@@ -829,6 +840,14 @@ impl<'a> Model<'a> {
                     let what = if two { "in two directions" } else { "up to a face" };
                     return Err(format!("an extrude {what} can't have a draft angle: set the draft to 0, or use another end type (a Draft feature can taper the sides afterwards)"));
                 }
+                // the face it goes up to, and whether it is curved
+                let target = match (end, up_to) {
+                    (EndType::UpToFace, None) => return Err("select the face to extrude up to".into()),
+                    (EndType::UpToFace, Some(r)) => Some(self.find_face_ref(r)?.0),
+                    _ => None,
+                };
+                let curved = target.as_ref().filter(|t| !naming::is_plane(t));
+                let flat_end = std::cell::Cell::new(false);
                 // `both`: through all, in both directions
                 let build = |sign: f64, both: bool| -> R<Vec<Shape>> {
                     let mut tools = vec![];
@@ -841,30 +860,24 @@ impl<'a> Model<'a> {
                             let sides: Vec<Face> = unique_faces(s).into_iter().filter(|f| face_geom(f).normal.dot(v).abs() < 1e-6).collect();
                             occ::draft(s, &sides, v, draft_a, o, v)
                         };
-                        // the same checked, `ahead` (and `behind`) being how far it goes: OpenCascade takes a cone past its tip and
-                        // out the other side for a good part
-                        let taper_checked = |s: &Shape, v: DVec3, ahead: f64, behind: f64| -> R<Shape> {
+                        // the profile extruded along `v`, tapered and checked: OpenCascade takes a cone past its tip and out
+                        // the other side for a good part
+                        let tapered = |v: DVec3| -> R<Shape> {
                             const HINT: &str = "the sides meet before the end with this draft angle: use a smaller one, or a shorter depth";
-                            let t = draft_a.tan();
-                            if taper_closes(face, ahead * t) || (behind > 0.0 && taper_closes(face, -behind * t)) {
+                            if taper_closes(face, v.length() * draft_a.tan()) {
                                 return Err(HINT.into());
                             }
-                            occ::checked(taper(s, v).map_err(|e| format!("{e} ({HINT}?)"))?, "the draft", " (angle too large?)")
+                            occ::checked(taper(&occ::prism(&fs, v)?, v.normalize()).map_err(|e| format!("{e} ({HINT}?)"))?, "the draft", " (angle too large?)")
                         };
                         let solid = match end {
                             // tapered from the profile both ways
-                            EndType::Symmetric if drafted => {
-                                let half = d / 2.0;
-                                occ::fuse(&taper_checked(&occ::prism(&fs, n * half)?, n, half, 0.0)?, &taper_checked(&occ::prism(&fs, -n * half)?, -n, half, 0.0)?)?
-                            }
+                            EndType::Symmetric if drafted => occ::fuse(&tapered(n * (d / 2.0))?, &tapered(-n * (d / 2.0))?)?,
                             EndType::Symmetric => occ::prism(&occ::translate(&fs, -n * (d / 2.0))?, n * d)?,
                             // a cut only as far as there are parts: tapering, the sides of a much longer one would meet
                             EndType::ThroughAll if drafted => {
                                 let cut = matches!(op, BoolOp::Remove | BoolOp::Intersect);
-                                let ahead = if cut { self.reach(o, n) } else { d };
-                                let behind = if both { self.reach(o, -n) } else { 0.0 };
-                                let base = if both { occ::translate(&fs, -n * behind)? } else { dup(&fs) };
-                                taper_checked(&occ::prism(&base, n * (ahead + behind))?, n, ahead, behind)?
+                                let one = tapered(n * if cut { self.reach(o, n) } else { d })?;
+                                if both { occ::fuse(&one, &tapered(-n * self.reach(o, -n))?)? } else { one }
                             }
                             _ if both => occ::prism(&occ::translate(&fs, -n * d)?, n * (2.0 * d))?,
                             _ => {
@@ -875,13 +888,23 @@ impl<'a> Model<'a> {
                                 if drafted { taper(&s, n)? } else { s }
                             }
                         };
-                        let solid = if *end == EndType::UpToFace {
-                            let r = up_to.as_ref().ok_or("select the face to extrude up to")?;
-                            let (target, _) = self.find_face_ref(r)?;
-                            // keep the part of the long prism that lies before the target plane
-                            let g = face_geom(&target);
-                            let half = half_space(g.center, if g.normal.dot(n) > 0.0 { g.normal } else { -g.normal }, self.model_size() * 4.0)?;
-                            occ::cut(&solid, &half)?
+                        let solid = if let Some(target) = &target {
+                            let trimmed = if curved.is_some() { up_to_curved(&solid, target, o, n, d)? } else { None };
+                            match trimmed {
+                                Some(t) => t,
+                                None => {
+                                    // keep the part of the long prism that lies before the target plane
+                                    let g = face_geom(target);
+                                    flat_end.set(!g.planar);
+                                    // (a face that goes right round faces no one way: there is no such plane)
+                                    let facing = face_tris(target).iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0]) * 0.5).sum::<DVec3>().length();
+                                    if !g.planar && facing < 0.1 * g.area {
+                                        return Err("the face it goes up to doesn't reach across the whole profile".into());
+                                    }
+                                    let half = half_space(g.center, if g.normal.dot(n) > 0.0 { g.normal } else { -g.normal }, self.model_size() * 4.0)?;
+                                    occ::cut(&solid, &half)?
+                                }
+                            }
                         } else {
                             solid
                         };
@@ -896,11 +919,18 @@ impl<'a> Model<'a> {
                     && !*second
                     && faces.iter().any(|(f, fr)| naming::surf_of(f).map(|s| self.inside_material(s.at - fr.normal() * sign * 1e-2)).unwrap_or(false));
                 let tools = build(sign, both)?;
+                if flat_end.get() {
+                    self.note.replace(Some("the face it goes up to doesn't reach across the whole profile, so its end is flat instead of following the face".into()));
+                }
                 // Cutting away from the material does nothing: go into it instead, as the original does.
                 let cutting = matches!(op, BoolOp::Remove | BoolOp::Intersect);
                 let may_flip = cutting && !both && !matches!(end, EndType::Symmetric | EndType::UpToNext | EndType::UpToVertex) && !*second;
                 if !may_flip {
-                    self.name_extruded(fid, &tools, &faces, &sketches, sign);
+                    if curved.is_some() && !flat_end.get() {
+                        self.curved_ends.push(fid);
+                        self.curved_now = true;
+                    }
+                    self.name_extruded(fid, &tools, &faces, &sketches, sign, curved);
                     return self.apply(fid, tools, *op);
                 }
                 // cut, and if that removed nothing, cut the other way instead (one boolean in the usual case)
@@ -908,14 +938,14 @@ impl<'a> Model<'a> {
                 // a tool that came out empty (up to a face behind the profile) cuts the other way
                 let empty = |ts: &[Shape]| ts.iter().all(|t| unique_faces(t).is_empty());
                 if empty(&tools) && !empty(&flipped) {
-                    self.name_extruded(fid, &flipped, &faces, &sketches, -sign);
+                    self.name_extruded(fid, &flipped, &faces, &sketches, -sign, curved);
                     return self.apply(fid, flipped, *op);
                 }
                 let before: Vec<Body> = self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect();
                 let vol = |bs: &[Body]| bs.iter().map(|b| volume(&b.shape)).sum::<f64>();
                 let v0 = vol(&before);
                 let named = self.named.len();
-                self.name_extruded(fid, &tools, &faces, &sketches, sign);
+                self.name_extruded(fid, &tools, &faces, &sketches, sign, curved);
                 self.apply(fid, tools, *op)?;
                 // (an intersect pointing away from the material leaves nothing at all)
                 let nothing_left = *op == BoolOp::Intersect && self.bodies.iter().all(|b| solids_of(&b.shape).is_empty());
@@ -925,7 +955,7 @@ impl<'a> Model<'a> {
                     self.bodies = before;
                     self.cut = None;
                     self.named.truncate(named);
-                    self.name_extruded(fid, &flipped, &faces, &sketches, -sign);
+                    self.name_extruded(fid, &flipped, &faces, &sketches, -sign, curved);
                     return self.apply(fid, flipped, *op);
                 }
                 Ok(())
@@ -1612,6 +1642,7 @@ impl<'a> Model<'a> {
                         let (tools, op) = self.tools.get(&fref).ok_or_else(|| self.missing(fref, "that feature has nothing to mirror"))?;
                         let op = *op;
                         let t: Vec<Shape> = tools.iter().map(|t| occ::mirror(t, p, n)).collect::<R<_>>()?;
+                        self.curved_now = self.curved_ends.contains(&fref);
                         self.apply_tools(fid, t, op)?;
                     }
                     return Ok(());
@@ -1689,7 +1720,7 @@ impl<'a> Model<'a> {
                     });
                 }
                 if *kind == BooleanKind::Subtract && !cut_into(&self.bodies[t].shape, &shape) {
-                    self.note = Some("this removes nothing: the tools don't reach into the part".into());
+                    self.note.replace(Some("this removes nothing: the tools don't reach into the part".into()));
                 }
                 // a union of parts that don't touch would make one part of separate solids: keep them apart
                 let pieces = if *kind == BooleanKind::Union { solids_of(&shape) } else { vec![] };
@@ -1721,7 +1752,7 @@ impl<'a> Model<'a> {
                     k += 1;
                 }
                 if k < 2 {
-                    self.note = Some("this splits nothing: the plane doesn't go through the part".into());
+                    self.note.replace(Some("this splits nothing: the plane doesn't go through the part".into()));
                 }
                 Ok(())
             }
@@ -1900,6 +1931,7 @@ impl<'a> Model<'a> {
                     }
                 }
                 if !all.is_empty() {
+                    self.curved_now = self.curved_ends.contains(&fref);
                     self.apply_tools(fid, all, op)?;
                 }
             }
@@ -2256,6 +2288,7 @@ struct Saved {
     named: Vec<naming::Named>,
     file_props: HashMap<BodyId, FileProps>,
     at_once: bool,
+    curved_ends: Vec<FeatId>,
 }
 
 /// One document's last rebuild, feature by feature, so the next rebuild of it carries on after the features
@@ -3336,6 +3369,42 @@ fn taper_closes(profile: &Face, d: f64) -> bool {
         // (profiles it can't offset: the solid itself is checked)
         Err(_) => false,
     }
+}
+
+/// The part of `long` (a profile at `o` extruded a long way, `d`, along `n`) that lies before the curved face
+/// `target`, ending in that face's shape. Where the face doesn't reach across, its surface is followed beyond
+/// its edges, as far as there is one. Nothing (an empty shape) when the face is behind the profile, None when
+/// the profile gets past it.
+fn up_to_curved(long: &Shape, target: &Face, o: DVec3, n: DVec3, d: f64) -> R<Option<Shape>> {
+    if face_tris(target).iter().flatten().all(|p| (*p - o).dot(n) < 1e-6) {
+        return Ok(Some(occ::compound(&[])?));
+    }
+    let before = |tool: &Shape| -> Option<Shape> {
+        let pieces = solids_of(&occ::split(long, tool).ok()?);
+        let tol = 1e-6 * d.max(1.0);
+        let mut kept = vec![];
+        for p in &pieces {
+            // (how far along its ends across the direction are)
+            let ends: Vec<f64> = unique_faces(p).iter().map(face_geom).filter(|g| g.planar && g.normal.dot(n).abs() > 1.0 - 1e-6).map(|g| (g.center - o).dot(n)).collect();
+            if ends.iter().any(|e| e.abs() < tol) {
+                if ends.iter().any(|e| (e - d).abs() < tol) {
+                    return None;
+                }
+                kept.push(p);
+            }
+        }
+        match kept[..] {
+            [] => None,
+            [p] => Some(dup(p)),
+            _ => occ::compound(&kept).ok(),
+        }
+    };
+    let from = occ::bbox(long, false).map_or(o, |(lo, hi)| {
+        // the middle of the profile
+        let c = (lo + hi) / 2.0;
+        c - n * (c - o).dot(n)
+    });
+    Ok(before(&Shape::from(target)).or_else(|| before(&occ::extended(target, n, from, d).ok()?)))
 }
 
 /// Whether a cut that made `after` of `before` removed anything. (More faces than before: it did, and there

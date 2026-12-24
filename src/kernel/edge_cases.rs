@@ -406,7 +406,7 @@ fn draft_on_every_extrude_that_can_have_it() {
     add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "end": "through_all", "op": "remove", "draft": "5"}));
     let r = build(&doc);
     assert_eq!(last_error(&r), None);
-    near(volumes(&r)[0], 8000.0 - cone(5.0 + 8.0 * a, 20.0));
+    near(volumes(&r)[0], 8000.0 - cone(5.0, 12.0) - cone(5.0, 8.0));
     // sides that meet on the way: an error, not a cone out of its own tip
     for draft in ["20", "60"] {
         let r = hole(face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0]), 5.0, draft);
@@ -474,7 +474,7 @@ fn cuts_that_remove_nothing_or_everything_say_so() {
         for rect in [[100.0, 0.0, 110.0, 20.0], [25.0, 0.0, 35.0, 20.0], [20.0, 0.0, 40.0, 20.0]] {
             let r = cut(two(), rect, "remove", end);
             assert!(last_note(&r).contains("removes nothing"), "{end} {rect:?}: {:?}", r.features);
-            assert_eq!(volumes(&r), vec![8000.0, 8000.0]);
+            assert_eq!(ids(&r), vec![(0, 8000.0), (0, 8000.0)]);
         }
         let r = cut(two(), [5.0, 5.0, 10.0, 10.0], "remove", end);
         assert_eq!(last_note(&r), "", "{end}");
@@ -485,9 +485,10 @@ fn cuts_that_remove_nothing_or_everything_say_so() {
     // all of one part, by its name, and of every part
     let r = cut(two(), [35.0, -5.0, 65.0, 25.0], "remove", "through_all");
     assert_eq!(last_note(&r), "this removes all of Part 2");
-    assert_eq!(volumes(&r), vec![8000.0]);
+    assert_eq!(ids(&r), vec![(0, 8000.0)]);
     let mut named = two();
     named.parts.insert(crate::doc::body_key((4, 0)), crate::doc::PartProps { name: Some("Lid".into()), ..Default::default() });
+    assert_eq!(last_note(&cut(named.clone(), [35.0, -5.0, 65.0, 25.0], "remove", "blind")), "this removes all of Lid");
     assert_eq!(last_note(&cut(named, [35.0, -5.0, 65.0, 25.0], "intersect", "blind")), "this removes all of Part 1");
     let r = cut(two(), [-5.0, -5.0, 65.0, 25.0], "remove", "through_all");
     assert!(last_note(&r).contains("removes everything"), "{:?}", r.features);
@@ -516,4 +517,112 @@ fn cuts_that_remove_nothing_or_everything_say_so() {
     let r = build(&doc);
     assert!(r.features.iter().any(|f| f.note.is_some()) && last_note(&r).is_empty());
     assert_eq!(serde_json::to_string(r.features.last().unwrap()).unwrap(), format!(r#"{{"id":{},"error":null}}"#, r.features.last().unwrap().id));
+}
+
+/// An extrude up to a curved face ended flat, at the plane touching it: it ends in the face's shape.
+#[test]
+fn up_to_a_curved_face_follows_the_curve() {
+    let pi = std::f64::consts::PI;
+    // a bar of radius 10 along y (0..60), its axis at z = 30, and a sketch on the top plane below it
+    let bar = |profile: [f64; 4], arc: bool| {
+        let mut doc = Document::default();
+        let mut s = Sketch::default();
+        let front = json!({"kind": "origin_plane", "plane": OriginPlane::Front});
+        let c = s.add_point(DVec2::new(0.0, 30.0));
+        if arc {
+            // only its lower half
+            let (a, b) = (s.add_point(DVec2::new(-10.0, 30.0)), s.add_point(DVec2::new(10.0, 30.0)));
+            s.add_curve(Geom::Arc { c, a, b }, false);
+            s.add_curve(Geom::Line { a: b, b: a }, false);
+        } else {
+            s.add_curve(Geom::Circle { c, r: 10.0 }, false);
+        }
+        let s = doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(front).unwrap(), sketch: s, frame: Frame::TOP });
+        add(&mut doc, "extrude", json!({"profiles": [region(s, 3.0, 25.0)], "depth": "60", "op": "new", "opposite": true}));
+        let s = sketch(&mut doc, top(), &[profile], &[]);
+        (doc, region(s, (profile[0] + profile[2]) / 2.0, (profile[1] + profile[3]) / 2.0))
+    };
+    // the block 0..z below the bar, w wide about the axis: up to 30 - sqrt(100 - x²)
+    let under = |w: f64, l: f64| {
+        let h = w / 2.0;
+        let seg = h * (100.0 - h * h).sqrt() + 100.0 * (h / 10.0).asin();
+        (30.0 * w - seg) * l
+    };
+    let q = |x: f64| face([x, 30.0, 30.0 - (100.0 - x * x).sqrt()], [x / 10.0, 0.0, -(1.0 - x * x / 100.0).sqrt()]);
+    let up = |(mut doc, p): (Document, Value), to: Value, op: &str| {
+        add(&mut doc, "extrude", json!({"profiles": [p], "end": "up_to_face", "up_to": to, "op": op}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        assert!(r.issues.is_empty(), "{:?}", r.issues);
+        (doc, r)
+    };
+    for arc in [false, true] {
+        let round = if arc { 3000.0 * pi } else { 6000.0 * pi };
+        let to = q(if arc { 3.0 } else { 0.0 });
+        let (_, r) = up(bar([-5.0, 10.0, 5.0, 40.0], arc), to.clone(), "new");
+        assert_eq!(last_note(&r), "");
+        assert!((volumes(&r)[1] - under(10.0, 30.0)).abs() < 1e-3, "{:?}, not {}", volumes(&r), under(10.0, 30.0));
+        // added, it is one part with the bar with no gap between them
+        let (_, r) = up(bar([-5.0, 10.0, 5.0, 40.0], arc), to.clone(), "add");
+        assert_eq!(r.bodies.len(), 1);
+        assert!((volumes(&r)[0] - round - under(10.0, 30.0)).abs() < 1e-2, "{:?}", volumes(&r));
+        // and so are its copies, also in a build that carries on after it
+        let (mut doc, _) = up(bar([-5.0, 5.0, 5.0, 15.0], arc), to.clone(), "add");
+        add(&mut doc, "linearPattern", json!({"kind": "feature", "bodies": [{"kind": "feature", "feature": 4}], "direction": {"kind": "axis", "axis": 1}, "spacing": "20", "count": "3"}));
+        let r = build(&doc);
+        assert_eq!((last_error(&r), r.bodies.len()), (None, 1));
+        assert!((volumes(&r)[0] - round - under(10.0, 30.0)).abs() < 1e-2, "{:?}", volumes(&r));
+        // over the end of the bar: along its surface beyond it
+        let (_, r) = up(bar([-5.0, 10.0, 5.0, 80.0], arc), to.clone(), "new");
+        assert_eq!(last_note(&r), "");
+        assert!((volumes(&r)[1] - under(10.0, 70.0)).abs() < 1e-3, "{:?}", volumes(&r));
+        // wider than the bar: past it at the sides, so flat as it was, and it says so. (Up to the whole round
+        // there is no telling where: it went up a metre.)
+        let (mut doc, p) = bar([-15.0, 10.0, 15.0, 40.0], arc);
+        add(&mut doc, "extrude", json!({"profiles": [p], "end": "up_to_face", "up_to": to, "op": "new"}));
+        let r = build(&doc);
+        if arc {
+            assert!(last_error(&r).is_none() && last_note(&r).contains("end is flat"), "{:?}", r.features);
+        } else {
+            assert!(last_error(&r).unwrap().contains("doesn't reach across"), "{:?}", r.features);
+        }
+    }
+    // from inside a tube to its wall
+    let mut doc = Document::default();
+    let s = sketch(&mut doc, top(), &[], &[[0.0, 0.0, 20.0], [0.0, 0.0, 15.0]]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 17.0, 0.0)], "depth": "40", "op": "new"}));
+    let mut sk = Sketch::default();
+    let c = sk.add_point(DVec2::new(0.0, 20.0));
+    sk.add_curve(Geom::Circle { c, r: 4.0 }, false);
+    let s = doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(json!({"kind": "origin_plane", "plane": OriginPlane::Right})).unwrap(), sketch: sk, frame: Frame::TOP });
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 0.0, 20.0)], "end": "up_to_face", "up_to": face([15.0, 0.0, 10.0], [-1.0, 0.0, 0.0]), "op": "add"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    // ∫∫ sqrt(225 - y²) over the circle of radius 4
+    let n = 200_000;
+    let dx = 8.0 / n as f64;
+    let peg: f64 = (0..n).map(|i| -4.0 + (i as f64 + 0.5) * dx).map(|y| 2.0 * (16.0 - y * y).sqrt() * (225.0 - y * y).sqrt() * dx).sum();
+    assert!((volumes(&r)[0] - 40.0 * pi * 175.0 - peg).abs() < 0.05, "{:?}, peg {peg}", volumes(&r));
+
+    // up to a ball, and up to one behind the profile
+    let ball = |z: f64| {
+        let mut doc = Document::default();
+        let mut sk = Sketch::default();
+        let c = sk.add_point(DVec2::new(0.0, z));
+        let (a, b) = (sk.add_point(DVec2::new(0.0, z - 10.0)), sk.add_point(DVec2::new(0.0, z + 10.0)));
+        sk.add_curve(Geom::Arc { c, a, b }, false);
+        sk.add_curve(Geom::Line { a: b, b: a }, false);
+        let s = doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(json!({"kind": "origin_plane", "plane": OriginPlane::Front})).unwrap(), sketch: sk, frame: Frame::TOP });
+        add(&mut doc, "revolve", json!({"profiles": [region(s, 5.0, z)], "axis": {"kind": "axis", "axis": 2}, "op": "new"}));
+        let s = sketch(&mut doc, top(), &[], &[[0.0, 0.0, 6.0]]);
+        add(&mut doc, "extrude", json!({"profiles": [region(s, 0.0, 0.0)], "end": "up_to_face", "up_to": face([6.0, 0.0, z - 8.0], [0.6, 0.0, -0.8]), "op": "new"}));
+        build(&doc)
+    };
+    let r = ball(30.0);
+    assert_eq!(last_error(&r), None);
+    // (the cap of the ball the peg takes in: to sqrt(100 - 36) = 8 from its middle)
+    let want = pi * 36.0 * 22.0 - pi * 4.0 * (30.0 - 2.0) / 3.0;
+    assert!((volumes(&r)[1] - want).abs() < 1e-2, "{:?}, not {want}", volumes(&r));
+    let r = ball(-30.0);
+    assert!(last_error(&r).unwrap().contains("made nothing"), "{:?}", r.features);
 }

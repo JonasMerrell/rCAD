@@ -130,6 +130,16 @@ fn repaired(s: &Shape, vol: f64) -> Option<Shape> {
     (is_valid(&f) && count(&f, SOLID) == count(s, SOLID) && (fv - vol).abs() <= 1e-6 * vol.max(1.0)).then_some(f)
 }
 
+/// `s` divided where the face `tool` goes right through it.
+pub fn split(s: &Shape, tool: &Shape) -> R<Shape> {
+    take(ex::ex_split(&s.inner, &tool.inner), "divide")
+}
+
+/// The surface of face `f` beyond the face's own edges, as far as it is met on the way from `from` along `dir`.
+pub fn extended(f: &Face, dir: DVec3, from: DVec3, size: f64) -> R<Shape> {
+    take(ex::ex_face_extended(face_shape(f), dir.x, dir.y, dir.z, from.x, from.y, from.z, size), "extend a face")
+}
+
 pub fn thicken(s: &Shape, t: f64) -> R<Shape> {
     take(ex::ex_thicken(&s.inner, t), "thicken")
 }

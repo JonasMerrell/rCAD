@@ -3227,3 +3227,98 @@ inline std::unique_ptr<TopoDS_Shape> ex_read_step_named(rust::Str path, rust::Ve
   }
   return nullptr;
 }
+
+#include <BRepAlgoAPI_Splitter.hxx>
+#include <Geom_ConicalSurface.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
+#include <Geom_SphericalSurface.hxx>
+
+/// The solids of `s` divided where `tool` (a face) goes right through them.
+inline std::unique_ptr<TopoDS_Shape> ex_split(const TopoDS_Shape &s, const TopoDS_Shape &tool) {
+  EX_TRY
+  TopTools_ListOfShape args, tools;
+  args.Append(s);
+  tools.Append(tool);
+  BRepAlgoAPI_Splitter sp;
+  sp.SetArguments(args);
+  sp.SetTools(tools);
+  sp.SetFuzzyValue(1e-6);
+  sp.SetRunParallel(true);
+  ex_build(sp);
+  if (!sp.IsDone() || sp.HasErrors())
+    return ex_null("the shape could not be divided");
+  return ex_wrap(sp.Shape());
+  EX_CATCH("divide")
+}
+
+/// A face on the same surface as `f`, without its holes and going on beyond its edges as far as the surface
+/// does (up to about `size`). Of a cylinder, cone across it, or sphere it is the half that something moving
+/// along (dx, dy, dz) from (px, py, pz) meets where `f` is: the whole would be met twice. Null when the
+/// surface can't be met that way (a cylinder along the direction).
+inline std::unique_ptr<TopoDS_Shape> ex_face_extended(const TopoDS_Shape &f, double dx, double dy, double dz, double px,
+                                                      double py, double pz, double size) {
+  EX_TRY
+  const TopoDS_Face &face = TopoDS::Face(f);
+  Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
+  while (surf->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface)))
+    surf = Handle(Geom_RectangularTrimmedSurface)::DownCast(surf)->BasisSurface();
+  double u0, u1, v0, v1, U0, U1, V0, V1;
+  BRepTools::UVBounds(face, u0, u1, v0, v1);
+  surf->Bounds(U0, U1, V0, V1);
+  gp_Vec dir(dx, dy, dz);
+  gp_Pnt from(px, py, pz);
+  // which side of the axis or centre `c` the face is on along the direction: its middle's, or for one that
+  // goes round both sides, the one ahead (the far wall from inside, the near one from outside)
+  auto ahead = [&](const gp_Pnt &c, const gp_Vec &perp, double r, bool round, const gp_Vec &off) {
+    if (round)
+      return off.Magnitude() < r;
+    return gp_Vec(c, surf->Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))).Dot(perp) > 0;
+  };
+  Handle(Geom_SphericalSurface) sph = Handle(Geom_SphericalSurface)::DownCast(surf);
+  if (!sph.IsNull()) {
+    gp_Pnt c = sph->Location();
+    bool on = ahead(c, dir, sph->Radius(), u1 - u0 > M_PI + 1e-9, gp_Vec(c, from));
+    Handle(Geom_SphericalSurface) turned = new Geom_SphericalSurface(gp_Ax3(c, gp_Dir(on ? dir : dir.Reversed())), sph->Radius());
+    return ex_wrap(BRepBuilderAPI_MakeFace(turned, 0, 2 * M_PI, 0, M_PI / 2, 1e-7).Face());
+  }
+  Handle(Geom_CylindricalSurface) cyl = Handle(Geom_CylindricalSurface)::DownCast(surf);
+  Handle(Geom_ConicalSurface) cone = Handle(Geom_ConicalSurface)::DownCast(surf);
+  if (!cyl.IsNull() || !cone.IsNull()) {
+    gp_Ax3 ax = Handle(Geom_ElementarySurface)::DownCast(surf)->Position();
+    gp_Vec z(ax.Direction()), perp = dir - z * dir.Dot(z);
+    if (!cone.IsNull()) {
+      // not past the tip
+      double tip = -cone->RefRadius() / std::sin(cone->SemiAngle());
+      if (0.5 * (v0 + v1) > tip)
+        V0 = tip;
+      else
+        V1 = tip;
+    }
+    if (perp.Magnitude() > 1e-6 * dir.Magnitude()) {
+      gp_Vec off(ax.Location(), from);
+      off -= z * off.Dot(z);
+      double r = !cyl.IsNull() ? cyl->Radius() : std::abs(cone->RefRadius() + 0.5 * (v0 + v1) * std::sin(cone->SemiAngle()));
+      gp_Pnt mid = surf->Value(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+      gp_Pnt c = ax.Location().Translated(z * gp_Vec(ax.Location(), mid).Dot(z));
+      bool on = ahead(c, perp, r, u1 - u0 > M_PI + 1e-9, off);
+      if (!on)
+        perp.Reverse();
+      double u = std::atan2(perp.Dot(gp_Vec(ax.YDirection())), perp.Dot(gp_Vec(ax.XDirection())));
+      if (!cone.IsNull() && cone->RefRadius() + 0.5 * (v0 + v1) * std::sin(cone->SemiAngle()) < 0)
+        u += M_PI;
+      U0 = u - M_PI / 2;
+      U1 = u + M_PI / 2;
+    } else if (!cyl.IsNull()) {
+      return ex_null("the surface runs along the direction");
+    }
+  }
+  if (Precision::IsNegativeInfinite(U0)) U0 = u0 - size;
+  if (Precision::IsPositiveInfinite(U1)) U1 = u1 + size;
+  if (Precision::IsNegativeInfinite(V0)) V0 = v0 - size;
+  if (Precision::IsPositiveInfinite(V1)) V1 = v1 + size;
+  BRepBuilderAPI_MakeFace mk(surf, U0, U1, V0, V1, 1e-7);
+  if (!mk.IsDone())
+    return ex_null("the surface could not be extended");
+  return ex_wrap(mk.Face());
+  EX_CATCH("extend a face")
+}

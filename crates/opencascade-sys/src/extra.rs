@@ -51,6 +51,9 @@ mod inner {
         pub fn ex_face(outer: &TopoDS_Shape, holes: &TopTools_ListOfShape) -> UniquePtr<TopoDS_Shape>;
         #[allow(clippy::too_many_arguments)]
         pub fn ex_hlr(s: &TopoDS_Shape, dx: f64, dy: f64, dz: f64, ux: f64, uy: f64, uz: f64, kind: i32) -> UniquePtr<TopoDS_Shape>;
+        pub fn ex_split(s: &TopoDS_Shape, tool: &TopoDS_Shape) -> UniquePtr<TopoDS_Shape>;
+        #[allow(clippy::too_many_arguments)]
+        pub fn ex_face_extended(f: &TopoDS_Shape, dx: f64, dy: f64, dz: f64, px: f64, py: f64, pz: f64, size: f64) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_is_valid(s: &TopoDS_Shape) -> bool;
         pub fn ex_compound(shapes: &TopTools_ListOfShape) -> UniquePtr<TopoDS_Shape>;
         pub fn ex_chamfer2(s: &TopoDS_Shape, edges: &TopTools_ListOfShape, d1: f64, d2: f64, mode: i32) -> UniquePtr<TopoDS_Shape>;
