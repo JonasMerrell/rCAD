@@ -1335,7 +1335,7 @@ fn tol_label(value: f64, text: String, decimals: Option<u8>, tol: Option<DimTol>
     let Some(tol) = tol else { return (text, None) };
     let (up, low) = match tol {
         DimTol::Symmetric { value } => (value.abs() / scale, value.abs() / scale),
-        DimTol::Deviation { upper, lower } | DimTol::Limits { upper, lower } => (upper / scale, lower.abs() / scale),
+        DimTol::Deviation { upper, lower } | DimTol::Limits { upper, lower } => (upper / scale, lower / scale),
     };
     let base = decimals.map(|n| n as usize).unwrap_or(3);
     let needs = |v: f64| (base..4).find(|n| ((v * 10f64.powi(*n as i32)).round() / 10f64.powi(*n as i32) - v).abs() < 1e-6).unwrap_or(base.max(4));
@@ -1360,6 +1360,16 @@ fn whole_label(dm: &DrawDim, sign: &str, (main, stack): (String, Option<(String,
         }
         // the first suffix line goes on the value's line, the rest underneath
         stack => (format!("{}{sign}{main}{}{lost}", dm.prefix, dm.suffix), stack),
+    }
+}
+
+/// A tolerance as a dimension writes it, on one line: "±0.1", "+0.03/+0.01", or the two limit sizes.
+pub fn tol_text(d: &Drawing, units: crate::expr::Units, kind: u8, value: f64, tol: DimTol) -> String {
+    let (main, stack) = if kind == 5 { tol_label(value, String::new(), None, Some(tol), 1.0) } else { dim_label(d, units, value, Some(tol)) };
+    let unit = if kind == 5 { "°" } else { "" };
+    match stack {
+        Some((up, low)) => format!("{up}{unit}/{low}{unit}"),
+        None => main.rsplit_once(' ').map(|m| m.1.to_string()).unwrap_or(main) + unit,
     }
 }
 
@@ -1848,6 +1858,21 @@ fn radial_prims(out: &mut Vec<Prim>, c: [f64; 2], on: [f64; 2], diameter: bool, 
     info.line = end.into();
     info.text_at = at.into();
     info.text = one_line(text, stack);
+}
+
+/// The angle an angle dimension measures in the view, in degrees: between the sides that point from where
+/// its lines cross to their far ends (as `angle_prims` draws it). None when they are parallel.
+pub fn angle_of(dm: &DrawDim) -> Option<f64> {
+    let [b0, b1] = dm.extra[..] else { return None };
+    let (a0, a1, b0, b1) = (DVec2::from(dm.a), DVec2::from(dm.b), DVec2::from(b0), DVec2::from(b1));
+    let (da, db) = (a1 - a0, b1 - b0);
+    let den = da.perp_dot(db);
+    if dm.kind != 5 || den.abs() < 1e-9 {
+        return None;
+    }
+    let x = a0 + da * ((b0 - a0).perp_dot(db) / den);
+    let side = |p: DVec2, q: DVec2| if p.distance(x) > q.distance(x) { p - x } else { q - x };
+    Some(side(a0, a1).angle_to(side(b0, b1)).abs().to_degrees())
 }
 
 /// Angle between two lines, drawn as an arc of radius `r` about their intersection.
@@ -2815,6 +2840,32 @@ fn view_props(app: &mut App, ui: &mut Ui, di: usize, id: u64) {
     }
 }
 
+/// A deviation as typed: with a sign it is that, without one it stays on the side `now` is on (`side` when
+/// that is 0), as the sign before it says.
+fn typed_deviation(text: &str, now: f64, side: f64) -> Option<f64> {
+    let t = text.trim().replace('−', "-");
+    let v: f64 = t.trim_start_matches(['+', '-']).trim().replace(',', ".").parse().ok()?;
+    Some(match t.chars().next() {
+        Some('+') => v,
+        Some('-') => -v,
+        _ if now != 0.0 => v.copysign(now),
+        _ => v.copysign(side),
+    })
+}
+
+/// A field for one limit of a tolerance, with its sign before it.
+fn signed_drag<'a>(v: &'a mut f64, side: f64, us: f64, unit: &str) -> egui::DragValue<'a> {
+    let now = *v;
+    let plus = move |v: f64| if v == 0.0 { side > 0.0 } else { v > 0.0 };
+    egui::DragValue::new(v)
+        .speed(0.01 / us)
+        .range(-1000.0 / us..=1000.0 / us)
+        .custom_formatter(move |v, decimals| format!("{}{}", if plus(v) { "+" } else { "−" }, crate::expr::trim(v.abs(), (*decimals.end()).clamp(4, 6))))
+        .custom_parser(move |t| typed_deviation(t, now, side))
+        .update_while_editing(false)
+        .suffix(unit)
+}
+
 /// Settings of the selected dimension: text around the value, type and tolerance.
 fn dim_props(app: &mut App, ui: &mut Ui, di: usize, id: u64) {
     let Some(mut dm) = app.ws.drawings[di].dims.iter().find(|x| x.id == id).cloned() else { return };
@@ -2880,21 +2931,35 @@ fn dim_props(app: &mut App, ui: &mut Ui, di: usize, id: u64) {
         });
         if k > 0 {
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut up).speed(0.01 / us).range(0.0..=1000.0 / us).prefix(if k == 1 { "±" } else { "+" }).suffix(unit.as_str()));
-                if k > 1 {
-                    ui.add(egui::DragValue::new(&mut low).speed(0.01 / us).range(0.0..=1000.0 / us).prefix("−").suffix(unit.as_str()));
+if k == 1 {
+                    ui.add(egui::DragValue::new(&mut up).speed(0.01 / us).range(0.0..=1000.0 / us).prefix("±").suffix(unit.as_str()));
+                } else {
+                    let hint = "Type + or − to change which side of the size it is on";
+                    ui.add(signed_drag(&mut up, 1.0, us, &unit)).on_hover_text(hint);
+                    // (kept as how far down it is)
+                    let mut l = -low;
+                    if ui.add(signed_drag(&mut l, -1.0, us, &unit)).on_hover_text(hint).changed() {
+                        low = -l;
+                    }
                 }
             });
         }
         // back to mm, leaving untouched values exactly as they were
         let up = if up == up0 / us { up0 } else { up * us };
         let low = if low == low0 / us { low0 } else { low * us };
-        dm.tol = match k {
-            1 => Some(DimTol::Symmetric { value: up }),
+        let tol = match k {
+            // (one from an upper limit under the size)
+            1 => Some(DimTol::Symmetric { value: if up == up0 { up } else { up.abs() } }),
             2 => Some(DimTol::Deviation { upper: up, lower: low }),
             3 => Some(DimTol::Limits { upper: up, lower: low }),
             _ => None,
         };
+        if tol != dm.tol {
+            match tol.map(|t| t.check()) {
+                Some(Err(_)) => app.flash("The tolerance's upper limit can't be below its lower limit", ToastKind::Error),
+                _ => dm.tol = tol,
+            }
+        }
     }
     if serde_json::to_string(&dm).unwrap_or_default() != before {
         if let Some(x) = app.ws.drawings[di].dims.iter_mut().find(|x| x.id == id) {
@@ -3670,5 +3735,17 @@ mod tests {
         assert_eq!(dim_label(&d, u, 20.0, Some(DimTol::Deviation { upper: 0.1, lower: 0.05 })).1, Some(("+0.10".into(), "−0.05".into())));
         d.decimals = None;
         assert_eq!(dim_label(&d, u, 20.0, Some(DimTol::Limits { upper: 0.1, lower: 0.2 })).1, Some(("20.1".into(), "19.8".into())));
+        // both limits on one side of the size
+        assert_eq!(dim_label(&d, u, 20.0, Some(DimTol::Deviation { upper: 0.03, lower: -0.01 })), ("20".into(), Some(("+0.03".into(), "+0.01".into()))));
+        assert_eq!(dim_label(&d, u, 20.0, Some(DimTol::Deviation { upper: -0.01, lower: 0.03 })), ("20".into(), Some(("−0.01".into(), "−0.03".into()))));
+        assert_eq!(dim_label(&d, u, 20.0, Some(DimTol::Limits { upper: 0.03, lower: -0.01 })).1, Some(("20.03".into(), "20.01".into())));
+        assert_eq!(dim_label(&d, u, 20.0, Some(DimTol::Deviation { upper: 0.02, lower: 0.0 })).1, Some(("+0.02".into(), "+0".into())));
+        assert!(DimTol::Deviation { upper: 0.01, lower: -0.03 }.check().is_err() && DimTol::Limits { upper: 0.03, lower: -0.03 }.check().is_ok());
+        // what is typed for a limit: its sign when it has one, else it stays on its side
+        assert_eq!(typed_deviation("0.05", -0.1, -1.0), Some(-0.05));
+        assert_eq!(typed_deviation("+0.01", -0.1, -1.0), Some(0.01));
+        assert_eq!(typed_deviation("−0,02", 0.1, 1.0), Some(-0.02));
+        assert_eq!(typed_deviation("0.05", 0.0, -1.0), Some(-0.05));
+        assert_eq!(typed_deviation("x", 0.0, 1.0), None);
     }
 }

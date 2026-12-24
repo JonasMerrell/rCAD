@@ -450,6 +450,55 @@ fn callouts_and_tolerances_say_what_they_mean() {
     }
 }
 
+/// Both limits of a tolerance can be on one side of the size; one the wrong way round is refused.
+#[test]
+fn tolerances_with_both_limits_on_one_side() {
+    let dir = scratch("one-side");
+    let mut s = vec![json!(["new_document", {}])];
+    s.extend(plate(60.0, 40.0, "8", &[]));
+    s.push(json!(["create_drawing", {}]));
+    let dim = |tol: Value| json!(["drawing_add", {"drawing": 0, "items": [{"type": "dimension", "view": 2, "kind": "horizontal", "a": [0, 0], "b": [60, 0], "tolerance": tol}]}]);
+    for t in [
+        json!({"deviations": [0.03, 0.01]}),
+        json!({"deviations": [-0.01, -0.03]}),
+        json!({"deviations": [0.03, 0.01], "limits": true}),
+        // as it always was: how far below, whichever sign it is written with
+        json!({"plus": 0.1, "minus": 0.05}),
+        json!({"plus": 0.1, "minus": -0.05}),
+    ] {
+        s.push(dim(t));
+    }
+    let good = s.len();
+    for t in [json!({"deviations": [0.01, 0.03]}), json!({"plus": -0.05, "minus": 0.02}), json!({"deviations": [0.03, 0.01], "plus": 0.1})] {
+        s.push(dim(t));
+    }
+    s.push(json!(["save_document", {"path": "t.json"}]));
+    s.push(json!(["open_document", {"path": "t.json"}]));
+    s.push(json!(["export_drawing", {"drawing": 0, "path": "t.svg"}]));
+    s.push(json!(["export_drawing", {"drawing": 0, "path": "t.dxf"}]));
+    s.push(json!(["export_drawing", {"drawing": 0, "path": "t.pdf"}]));
+    s.push(json!(["drawing_info", {"drawing": 0}]));
+    let o = run(&dir, &s);
+    assert!(o[..good].iter().all(|r| error(r).is_empty()), "{o:?}");
+    assert!(error(&o[good]).contains("upper limit (+0.01) is below its lower limit (+0.03)"), "{}", o[good]);
+    assert!(error(&o[good + 1]).contains("upper limit (−0.05) is below its lower limit (−0.02)"), "{}", o[good + 1]);
+    assert!(error(&o[good + 2]).contains("without plus and minus"), "{}", o[good + 2]);
+    let list = o[o.len() - 1]["result"]["dimensions"].as_array().unwrap();
+    let texts_now: Vec<&str> = list.iter().map(|d| d["tolerance_text"].as_str().unwrap()).collect();
+    let want = ["+0.03/+0.01", "−0.01/−0.03", "60.03/60.01", "+0.1/−0.05", "+0.1/−0.05"];
+    assert_eq!(texts_now, want);
+    assert_eq!(list[0]["deviations"], json!([0.03, 0.01]));
+    let t = texts(&dir.join("t.svg"));
+    for w in ["+0.03", "+0.01", "−0.01", "−0.03", "60.03", "60.01", "−0.05"] {
+        assert!(t.iter().any(|x| x.trim() == w), "{w}: {t:?}");
+    }
+    let dxf = std::fs::read_to_string(dir.join("t.dxf")).unwrap();
+    assert!(dxf.contains("+0.03/+0.01") && dxf.contains("60.03/60.01"));
+    // (as the PDF writes a minus)
+    let pdf = String::from_utf8_lossy(&std::fs::read(dir.join("t.pdf")).unwrap()).into_owned();
+    assert!(pdf.contains("(+0.03)") && pdf.contains("(+0.01)"));
+}
+
 /// A dimension on a detail view lies on the detail's lines, and follows the model.
 #[test]
 fn dimensions_on_a_detail_view() {

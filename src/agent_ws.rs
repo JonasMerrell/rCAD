@@ -568,6 +568,10 @@ impl Session {
                 }
                 if let Some(t) = x.tol {
                     j["tolerance"] = json!(t);
+                    j["deviations"] = json!(t.deviations().map(|v| v + 0.0));
+                    if let Some(v) = value.or_else(|| drawing_ui::angle_of(x)) {
+                        j["tolerance_text"] = json!(drawing_ui::tol_text(d, u, x.kind, v, t));
+                    }
                 }
                 j
             }).collect::<Vec<_>>(),
@@ -697,13 +701,22 @@ impl Session {
                     Some(Value::Number(n)) => Some(DimTol::Symmetric { value: n.as_f64().unwrap_or(0.0) }),
                     Some(t) => {
                         let f = |k: &str| t.get(k).and_then(|v| v.as_f64());
-                        match (f("plus").or(f("upper")), f("minus").or(f("lower")), t.get("limits").and_then(|l| l.as_bool()).unwrap_or(false)) {
-                            (Some(u), Some(l), true) => Some(DimTol::Limits { upper: u, lower: l.abs() }),
-                            (Some(u), Some(l), false) => Some(DimTol::Deviation { upper: u, lower: l.abs() }),
-                            _ => return Err("tolerance: a number (±), or {plus, minus} (deviations), with limits:true for limit sizes".into()),
-                        }
+                        let limits = t.get("limits").and_then(|l| l.as_bool()).unwrap_or(false);
+                        // both limits with their signs, or how far up and how far down
+                        let (upper, lower) = match t.get("deviations").map(|d| (d.as_array().map(|d| d.len()), arr2(d))) {
+                            Some((Some(2), Some([u, l]))) if ["plus", "minus", "upper", "lower"].iter().all(|k| t.get(k).is_none()) => (u, -l),
+                            Some(_) => return Err("tolerance: deviations is [upper, lower], both with their sign, e.g. [0.03, 0.01] for +0.03/+0.01, and goes without plus and minus".into()),
+                            None => match (f("plus").or(f("upper")), f("minus").or(f("lower"))) {
+                                (Some(u), Some(l)) => (u, l.abs()),
+                                _ => return Err("tolerance: a number (±), {plus, minus} (how far up and down) or {deviations: [upper, lower]} (each with its sign, e.g. [0.03, 0.01]), with limits:true for limit sizes".into()),
+                            },
+                        };
+                        Some(if limits { DimTol::Limits { upper, lower } } else { DimTol::Deviation { upper, lower } })
                     }
                 };
+                if let Some(t) = &tol {
+                    t.check()?;
+                }
                 let mut dm = DrawDim { id, view: v.id, a, b, kind, offset, extra, prefix, suffix, tol, ..Default::default() };
                 let mut warn = None;
                 match &p {
