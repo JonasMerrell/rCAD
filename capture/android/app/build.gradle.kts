@@ -55,4 +55,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.work:work-runtime:2.10.0")
     implementation("androidx.annotation:annotation-experimental:1.4.1")
+    testImplementation("junit:junit:4.13.2")
+    // the unit tests run on the JVM, where android.jar's org.json is only stubs
+    testImplementation("org.json:json:20240303")
 }
