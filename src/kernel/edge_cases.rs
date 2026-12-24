@@ -128,3 +128,16 @@ fn moving_a_face_nowhere_or_through_the_part() {
         near(volumes(&r)[0], 8000.0);
     }
 }
+
+/// An intersect whose profile faces away from the part goes into it, as a cut does (it deleted every part).
+#[test]
+fn an_intersect_pointing_away_goes_into_the_part() {
+    let mut doc = cube();
+    let s = sketch(&mut doc, face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0]), &[[5.0, 5.0, 15.0, 15.0]], &[]);
+    // (whichever way the sketch's axes lie, the middle is in the profile)
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "4", "op": "intersect"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    assert_eq!(r.bodies.len(), 1);
+    near(volumes(&r)[0], 400.0);
+}

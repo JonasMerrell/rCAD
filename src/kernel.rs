@@ -824,7 +824,9 @@ impl<'a> Model<'a> {
                 let named = self.named.len();
                 self.name_extruded(fid, &tools, &faces, &sketches, sign);
                 self.apply(fid, tools, *op)?;
-                if (vol(&self.bodies) - v0).abs() <= 1e-9 * v0.abs().max(1.0) && self.bodies.len() == before.len() {
+                // (an intersect pointing away from the material leaves nothing at all)
+                let nothing_left = *op == BoolOp::Intersect && self.bodies.iter().all(|b| solids_of(&b.shape).is_empty());
+                if nothing_left || ((vol(&self.bodies) - v0).abs() <= 1e-9 * v0.abs().max(1.0) && self.bodies.len() == before.len()) {
                     self.bodies = before;
                     self.named.truncate(named);
                     self.name_extruded(fid, &flipped, &faces, &sketches, -sign);
