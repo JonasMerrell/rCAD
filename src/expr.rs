@@ -396,6 +396,22 @@ impl P<'_, '_> {
             _ => Err("expected a value".into()),
         }
     }
+    /// `f` (round, floor or ceil) of a value in the units plain numbers are read in, so `ceil(w)` in an
+    /// inch document goes up to a whole inch, whichever unit `w` was written in, and `(ceil(w)) mm` to a
+    /// whole millimetre. A plain number, and any value in a count or angle field, is rounded as it is.
+    fn whole(&self, a: V, f: fn(f64) -> f64) -> f64 {
+        let k = match a.dim {
+            Dim::Len(p) if self.kind == Kind::Length => self.units.scale().powf(p),
+            _ => 1.0,
+        };
+        if k == 1.0 {
+            return f(a.v);
+        }
+        let q = a.v / k;
+        // 3 in is kept as 76.2 mm, which can divide back to a hair over 3: that is 3, not 4
+        let n = q.round();
+        (if (q - n).abs() <= 1e-9 * n.abs().max(1.0) { n } else { f(q) }) * k
+    }
     fn call(&mut self, f: &str, a: &[V]) -> Result<V, String> {
         let x = a[0].v;
         // angles are kept in degrees (`rad` converts to them), and plain numbers are degrees too
@@ -410,9 +426,9 @@ impl P<'_, '_> {
             ("atan", 1) => plain(x.atan().to_degrees()),
             ("sqrt", 1) => V { v: x.sqrt(), dim: if let Dim::Len(p) = a[0].dim { Dim::len(p / 2.0) } else { a[0].dim } },
             ("abs", 1) => same(x.abs()),
-            ("round", 1) => same(x.round()),
-            ("floor", 1) => same(x.floor()),
-            ("ceil", 1) => same(x.ceil()),
+            ("round", 1) => same(self.whole(a[0], f64::round)),
+            ("floor", 1) => same(self.whole(a[0], f64::floor)),
+            ("ceil", 1) => same(self.whole(a[0], f64::ceil)),
             ("min", _) | ("max", _) => {
                 let mut acc = a[0];
                 for b in &a[1..] {
@@ -583,6 +599,42 @@ mod tests {
         assert_eq!(Units::Cm.fmt_dim(12.3456), "1.2346");
         // millimetres as before
         assert_eq!(Units::Mm.fmt_dim(12.34567), "12.346");
+    }
+
+    #[test]
+    fn rounding_works_in_the_documents_units() {
+        let vars = doc(Units::In, &[("w", "58.42 mm"), ("p", "2.3"), ("t", "3 in"), ("up", "ceil(w)")]);
+        let env = Env { vars: &vars, units: Units::In };
+        let len = |s: &str| eval(s, Kind::Length, &env).unwrap();
+        // w is 2.3 in, however it was written
+        for w in ["w", "p", "58.42 mm", "2.3 in", "5.842 cm"] {
+            assert!(close(len(&format!("ceil({w})")), 76.2), "{w}");
+            assert!(close(len(&format!("floor({w})")), 50.8), "{w}");
+            assert!(close(len(&format!("round({w})")), 50.8), "{w}");
+        }
+        assert!(close(vars["up"], 76.2));
+        assert!(close(len("floor(-(w))"), -76.2));
+        // to a quarter of an inch, and an area to whole square inches
+        assert!(close(len("ceil(w * 4) / 4"), 63.5));
+        assert!(close(len("sqrt(ceil(w * w))"), 6f64.sqrt() * 25.4));
+        // whole inches stay put, though 76.2 / 25.4 isn't quite 3
+        for n in 1..200 {
+            let mm = n as f64 * 25.4;
+            for f in ["ceil", "floor", "round"] {
+                assert!(close(len(&format!("{f}({n} in)")), mm) && close(len(&format!("{f}({n} * t / 3)")), mm), "{f} {n}");
+            }
+        }
+        // a group with its own unit rounds in that, and a ratio is a plain number
+        assert!(close(len("(ceil(w)) mm"), 59.0));
+        assert!(close(len("ceil(w / 5 mm) * 5 mm"), 60.0));
+        assert_eq!(eval("ceil(w / 10 mm)", Kind::Count, &env).unwrap(), 6.0);
+        // counts and angles round the number they read, as before
+        assert_eq!(eval("ceil(w)", Kind::Count, &env).unwrap(), 59.0);
+        assert_eq!(eval("round(30.4 deg)", Kind::Angle, &env).unwrap(), 30.0);
+        // every other unit, and millimetres as before
+        for (u, want) in [(Units::Mm, 59.0), (Units::Cm, 60.0), (Units::M, 1000.0), (Units::Ft, 304.8)] {
+            assert!(close(eval("ceil(58.42 mm)", Kind::Length, &Env { vars: &vars, units: u }).unwrap(), want), "{u:?}");
+        }
     }
 
     #[test]

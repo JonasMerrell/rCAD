@@ -90,12 +90,14 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
     let _ = serde_json::to_writer(&mut h, &*keyed(doc));
+    let mut in_units = rounds_in_units(doc);
     if derives(doc) {
         let _ = h.write_all(b"\nstudios\n");
         let text = studios();
         // the studios as the kernel gets them, each as it is keyed
         match serde_json::from_str::<Vec<Document>>(&text) {
             Ok(docs) => docs.iter().for_each(|d| {
+                in_units |= rounds_in_units(d);
                 let _ = serde_json::to_writer(&mut h, &*keyed(d));
                 let _ = h.write_all(b"\n");
             }),
@@ -104,7 +106,17 @@ pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
             }
         }
     }
+    if in_units {
+        let _ = h.write_all(b"\nround, floor and ceil in the document's units");
+    }
     h.0.max(1)
+}
+
+/// Whether the studio may round lengths in units other than mm, which builds made before `round`, `floor`
+/// and `ceil` worked in the document's units did in mm: those have a key of their own. (A name with one of
+/// the words in it counts too; that costs one rebuild.)
+fn rounds_in_units(doc: &Document) -> bool {
+    doc.units != crate::expr::Units::Mm && serde_json::to_string(doc).is_ok_and(|s| ["round", "floor", "ceil"].iter().any(|f| s.contains(f)))
 }
 
 /// A studio as its key sees it: without what doesn't change the geometry (notes, the view filter), and
@@ -461,6 +473,41 @@ mod tests {
         let mut d = studio("10");
         d.features.push(crate::doc::Feature { id: 1, name: "Derived 1".into(), suppressed: false, hidden: false, op: Op::Derived { studio: 1, bodies: vec![] } });
         assert_ne!(keys(&[d.clone(), studio("1")])[0], keys(&[d, studio("2")])[0]);
+    }
+
+    #[test]
+    fn rounding_in_inches_has_its_own_key() {
+        // the key as it was before rounding worked in the document's units
+        let old = |d: &Document| {
+            let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+            let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
+            let _ = serde_json::to_writer(&mut h, &*keyed(d));
+            h.0.max(1)
+        };
+        let inch = |e: &str| Document { units: crate::expr::Units::In, ..studio(e) };
+        assert_ne!(key(&inch("ceil (2.3 in)"), String::new), old(&inch("ceil (2.3 in)")), "built with the old rounding");
+        for d in [studio("ceil(2.3 in)"), studio("2"), inch("2.3 in")] {
+            assert_eq!(key(&d, String::new), old(&d), "nothing changed for it");
+        }
+        // a studio derived from one that rounds
+        let mut d = studio("1");
+        d.features.push(crate::doc::Feature { id: 9, name: "Derived 1".into(), suppressed: false, hidden: false, op: Op::Derived { studio: 1, bodies: vec![] } });
+        let with = |e: &str| {
+            let docs = [d.clone(), inch(e)];
+            let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+            let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
+            let _ = serde_json::to_writer(&mut h, &*keyed(&d));
+            let _ = h.write_all(b"\nstudios\n");
+            for x in &docs {
+                let _ = serde_json::to_writer(&mut h, &*keyed(x));
+                let _ = h.write_all(b"\n");
+            }
+            (keys(&docs)[0], h.0.max(1))
+        };
+        let (new, was) = with("ceil(2.3 in)");
+        assert_ne!(new, was);
+        let (new, was) = with("2.3 in");
+        assert_eq!(new, was);
     }
 
     #[test]
