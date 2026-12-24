@@ -1020,7 +1020,7 @@ pub fn forget_paths() {
 fn disk_key(what: &str, key: u64) -> u64 {
     use std::hash::Hasher;
     let mut h = crate::cam_build_cache::Fnv::default();
-    h.write(format!("rcad {} cam op {what} 1\n", env!("CARGO_PKG_VERSION")).as_bytes());
+    h.write(format!("rcad {} cam op {what} 2\n", env!("CARGO_PKG_VERSION")).as_bytes());
     h.write_u64(key);
     h.finish()
 }
