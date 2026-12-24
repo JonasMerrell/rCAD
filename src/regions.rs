@@ -877,9 +877,24 @@ fn prim_of(s: &Sketch, c: &crate::sketch::Curve) -> Option<Prim> {
 
 /// Sorted parameters (0..1, including the ends) where other curves cross curve `id`.
 pub fn split_params(s: &Sketch, id: crate::sketch::Id) -> Vec<f64> {
+    let mut out = cuts(s, id);
+    out.extend([0.0, 1.0]);
+    out.sort_by(f64::total_cmp);
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    out
+}
+
+/// Whether another curve crosses closed curve `id` right where its parameter starts and ends (a
+/// circle's rightmost point, say).
+pub fn cut_at_seam(s: &Sketch, id: crate::sketch::Id) -> bool {
+    cuts(s, id).iter().any(|u| *u < 1e-9 || *u > 1.0 - 1e-9)
+}
+
+/// Parameters where other curves cross curve `id`, in no order.
+fn cuts(s: &Sketch, id: crate::sketch::Id) -> Vec<f64> {
     let Some(c) = s.curve(id) else { return vec![] };
     let Some(p) = prim_of(s, c) else { return vec![] };
-    let mut out = vec![0.0, 1.0];
+    let mut out = vec![];
     for o in &s.curves {
         if o.id == id {
             continue;
@@ -892,8 +907,6 @@ pub fn split_params(s: &Sketch, id: crate::sketch::Id) -> Vec<f64> {
             }
         }
     }
-    out.sort_by(f64::total_cmp);
-    out.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     out
 }
 

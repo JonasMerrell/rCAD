@@ -104,7 +104,8 @@ impl Item {
                 Item::Ellipse { c: cc, major: m(*c + *major) - cc, ratio: *ratio, t0: *t0, t1: *t1 }
             }
             _ => {
-                let (pts, closed) = self.sample(0.01);
+                // about 0.01 mm off once mapped, whatever unit the drawing is in
+                let (pts, closed) = self.sample(0.01 / f.stretch().max(1e-12));
                 Item::Poly { pts: pts.into_iter().map(m).collect(), closed }
             }
         }
@@ -137,6 +138,11 @@ impl Xf {
         let [a, b, c, d] = self.m;
         let (sx, sy) = (DVec2::new(a, c).length(), DVec2::new(b, d).length());
         ((sx - sy).abs() < 1e-9 * sx.max(1.0) && (a * b + c * d).abs() < 1e-9 * sx * sy.max(1e-12)).then_some(sx)
+    }
+
+    /// The most it lengthens anything (or a little over).
+    fn stretch(&self) -> f64 {
+        self.m.iter().map(|v| v * v).sum::<f64>().sqrt()
     }
 
     fn mirrors(&self) -> bool {
@@ -398,14 +404,21 @@ fn entities(ents: &[(String, Groups)], blocks: &HashMap<String, (DVec2, Vec<(Str
             "SPLINE" => {
                 let closed = num(g, 70).unwrap_or(0.0) as i64 & 1 == 1;
                 let fit: Vec<DVec2> = nums(g, 11).into_iter().zip(nums(g, 21)).map(|(x, y)| DVec2::new(x, y)).collect();
-                if fit.len() >= 2 {
+                let ctrl: Vec<DVec2> = nums(g, 10).into_iter().zip(nums(g, 20)).map(|(x, y)| DVec2::new(x, y)).collect();
+                let (degree, knots) = (num(g, 71).unwrap_or(3.0) as usize, nums(g, 40));
+                let whole = ctrl.len() >= 2 && degree > 0 && knots.len() == ctrl.len() + degree + 1;
+                let pts = nurbs(degree, &knots, &ctrl, &nums(g, 41));
+                // the control points are the curve; fit points are only what it was drawn through, and
+                // our own smooth curve through a few of them can be far off
+                let same = |fit: &[DVec2]| {
+                    let ours = crate::sketch::catmull_rom(fit, closed, 16);
+                    let tol = 0.01 / f.stretch().max(1e-12);
+                    pts.iter().step_by(pts.len() / 200 + 1).all(|p| ours.windows(2).any(|w| crate::sketch::seg_dist(*p, w[0], w[1]) < tol))
+                };
+                if fit.len() >= 2 && (!whole || same(&fit)) {
                     push(Item::Spline { pts: fit, closed });
-                } else {
-                    let ctrl: Vec<DVec2> = nums(g, 10).into_iter().zip(nums(g, 20)).map(|(x, y)| DVec2::new(x, y)).collect();
-                    let pts = nurbs(num(g, 71).unwrap_or(3.0) as usize, &nums(g, 40), &ctrl, &nums(g, 41));
-                    if pts.len() >= 2 {
-                        push(Item::Poly { pts, closed });
-                    }
+                } else if pts.len() >= 2 {
+                    push(Item::Poly { pts, closed });
                 }
             }
             "INSERT" if depth < 8 => {
@@ -857,6 +870,32 @@ pub fn add_to_sketch(sk: &mut Sketch, d: &Drawing, scale: f64, offset: DVec2) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The area a drawing's curves enclose once in a sketch.
+    fn area(src: &str) -> f64 {
+        let mut sk = Sketch::default();
+        add_to_sketch(&mut sk, &dxf(src).unwrap(), 1.0, DVec2::ZERO);
+        crate::regions::find_regions(&sk).iter().map(|r| r.area).sum()
+    }
+
+    #[test]
+    fn stretched_blocks_are_as_fine_in_any_unit() {
+        // a 25 mm radius circle in a block stretched to twice its width
+        for (code, mm) in [(4, 1.0), (1, 25.4), (6, 1000.0)] {
+            let src = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{code}\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n0\nCIRCLE\n10\n0\n20\n0\n40\n{}\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n41\n2\n42\n1\n0\nENDSEC\n0\nEOF\n", 25.0 / mm);
+            let want = std::f64::consts::PI * 50.0 * 25.0;
+            assert!((area(&src) - want).abs() < want * 1e-3, "unit {code}: {} not {want}", area(&src));
+        }
+    }
+
+    #[test]
+    fn splines_with_fit_points_follow_their_control_points() {
+        // one Bézier arch over a base line, as CAD programs write it: control points and three fit points
+        let spline = |fit: &str| format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n71\n3\n40\n0\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n40\n1\n10\n0\n20\n0\n10\n10\n20\n40\n10\n50\n20\n40\n10\n60\n20\n0\n{fit}0\nLINE\n10\n0\n20\n0\n11\n60\n21\n0\n0\nENDSEC\n0\nEOF\n");
+        let fit = "11\n0\n21\n0\n11\n30\n21\n30\n11\n60\n21\n0\n";
+        assert!((area(&spline("")) - 1320.0).abs() < 2.0);
+        assert!((area(&spline(fit)) - 1320.0).abs() < 2.0, "{}", area(&spline(fit)));
+    }
 
     fn dxf_of(body: &str, units: i32) -> String {
         format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{units}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")

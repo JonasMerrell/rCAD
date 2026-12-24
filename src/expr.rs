@@ -63,12 +63,34 @@ pub enum Kind {
 }
 
 /// What a value carries: nothing (a plain number, read in the document's units in a length
-/// field), a length in mm, or an angle in degrees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// field), a length in mm to some power (an area is a length to the power 2), or an angle in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Dim {
     None,
-    Len,
+    Len(f64),
     Ang,
+}
+
+impl Dim {
+    fn len(pow: f64) -> Dim {
+        if pow.abs() < 1e-9 { Dim::None } else { Dim::Len(pow) }
+    }
+    /// Read in the document's units by a length field: a plain number (or one over a length, which
+    /// is no length either).
+    fn is_plain(self) -> bool {
+        matches!(self, Dim::None) || matches!(self, Dim::Len(p) if p < 0.0)
+    }
+    /// `self` times `b`, or divided by it when `sign` is -1.
+    fn times(self, b: Dim, sign: f64) -> Dim {
+        match (self, b) {
+            (Dim::Len(p), Dim::Len(q)) => Dim::len(p + sign * q),
+            (Dim::None, Dim::Len(q)) => Dim::len(sign * q),
+            (a, Dim::None) => a,
+            (Dim::None, Dim::Ang) if sign > 0.0 => Dim::Ang,
+            (a, _) if sign > 0.0 => a,
+            _ => Dim::None,
+        }
+    }
 }
 
 /// Resolved document variables. Derefs to the values as a length field reads them (mm, or degrees
@@ -90,7 +112,7 @@ impl std::ops::Deref for Vars {
 /// Values already in mm or degrees, each carrying its unit.
 impl From<HashMap<String, f64>> for Vars {
     fn from(vals: HashMap<String, f64>) -> Vars {
-        let dims = vals.iter().map(|(k, v)| (k.clone(), (*v, Dim::Len))).collect();
+        let dims = vals.iter().map(|(k, v)| (k.clone(), (*v, Dim::Len(1.0)))).collect();
         Vars { vals, dims }
     }
 }
@@ -190,10 +212,10 @@ impl P<'_, '_> {
     /// Plain numbers added to (or compared with) a length are lengths in the current units, so
     /// `w + 1` in an inch document adds an inch. Other fields (counts, angles) leave them alone.
     fn unify(&self, a: V, b: V) -> (V, V, Dim) {
-        let k = if self.kind == Kind::Length { self.units.scale() } else { 1.0 };
+        let k = |pow: f64| if self.kind == Kind::Length { self.units.scale().powf(pow) } else { 1.0 };
         match (a.dim, b.dim) {
-            (Dim::None, Dim::Len) => (V { v: a.v * k, dim: Dim::Len }, b, Dim::Len),
-            (Dim::Len, Dim::None) => (a, V { v: b.v * k, dim: Dim::Len }, Dim::Len),
+            (Dim::None, Dim::Len(p)) => (V { v: a.v * k(p), dim: b.dim }, b, b.dim),
+            (Dim::Len(p), Dim::None) => (a, V { v: b.v * k(p), dim: a.dim }, a.dim),
             (Dim::None, d) => (a, b, d),
             (d, _) => (a, b, d),
         }
@@ -219,14 +241,26 @@ impl P<'_, '_> {
         loop {
             if self.eat('*') {
                 let b = self.unary()?;
-                a = V { v: a.v * b.v, dim: if a.dim == Dim::None { b.dim } else { a.dim } };
+                a = V { v: a.v * b.v, dim: a.dim.times(b.dim, 1.0) };
             } else if self.eat('/') {
+                // "1/2 in" is half an inch and "pi/6 rad" thirty degrees: the unit after a plain
+                // fraction belongs to the whole of it, not to the number under the line alone
+                if let Some((f, dim)) = self.fraction_unit().filter(|_| a.dim == Dim::None && self.kind != Kind::Count) {
+                    if let Some(Tok::Num(n)) = self.peek().cloned() {
+                        self.i += 2;
+                        if n == 0.0 {
+                            return Err("division by zero".into());
+                        }
+                        a = V { v: a.v / n * f, dim };
+                        continue;
+                    }
+                }
                 let b = self.unary()?;
                 if b.v == 0.0 {
                     return Err("division by zero".into());
                 }
-                // a length over a length is a ratio
-                a = V { v: a.v / b.v, dim: if b.dim == Dim::None { a.dim } else { Dim::None } };
+                // a length over a length is a ratio, an area over a length a length
+                a = V { v: a.v / b.v, dim: a.dim.times(b.dim, -1.0) };
             } else if self.eat('%') {
                 let b = self.unary()?;
                 let (x, y, dim) = self.unify(a, b);
@@ -253,7 +287,8 @@ impl P<'_, '_> {
         let a = self.postfix()?;
         if self.eat('^') {
             let b = self.unary()?;
-            return Ok(V { v: a.v.powf(b.v), dim: a.dim });
+            let dim = if let Dim::Len(p) = a.dim { Dim::len(p * b.v) } else { a.dim };
+            return Ok(V { v: a.v.powf(b.v), dim });
         }
         Ok(a)
     }
@@ -270,6 +305,14 @@ impl P<'_, '_> {
             }
         }
         Ok(a)
+    }
+    /// The unit written after the plain number at the current token (`2 in`), if any.
+    fn fraction_unit(&self) -> Option<(f64, Dim)> {
+        match (self.t.get(self.i), self.t.get(self.i + 1)) {
+            // ("1/2 mm^2" keeps its square with the number under the line)
+            (Some(Tok::Num(_)), Some(Tok::Id(id))) if self.t.get(self.i + 2) != Some(&Tok::Op('^')) => unit_factor(id),
+            _ => None,
+        }
     }
     /// The length unit written right after the group that opens at token `open`, if any.
     fn group_unit(&self, open: usize) -> Option<Units> {
@@ -349,7 +392,7 @@ impl P<'_, '_> {
             ("asin", 1) => plain(x.asin().to_degrees()),
             ("acos", 1) => plain(x.acos().to_degrees()),
             ("atan", 1) => plain(x.atan().to_degrees()),
-            ("sqrt", 1) => same(x.sqrt()),
+            ("sqrt", 1) => V { v: x.sqrt(), dim: if let Dim::Len(p) = a[0].dim { Dim::len(p / 2.0) } else { a[0].dim } },
             ("abs", 1) => same(x.abs()),
             ("round", 1) => same(x.round()),
             ("floor", 1) => same(x.floor()),
@@ -369,7 +412,7 @@ impl P<'_, '_> {
 
 fn unit_factor(id: &str) -> Option<(f64, Dim)> {
     if let Some(u) = length_unit(id) {
-        return Some((u.scale(), Dim::Len));
+        return Some((u.scale(), Dim::Len(1.0)));
     }
     Some(match id {
         "deg" => (1.0, Dim::Ang),
@@ -409,7 +452,7 @@ fn eval_v(src: &str, kind: Kind, env: &Env) -> Result<V, String> {
 pub fn eval(src: &str, kind: Kind, env: &Env) -> Result<f64, String> {
     let v = eval_v(src, kind, env)?;
     Ok(match kind {
-        Kind::Length if v.dim == Dim::None => v.v * env.units.scale(),
+        Kind::Length if v.dim.is_plain() => v.v * env.units.scale(),
         _ => v.v,
     })
 }
@@ -424,7 +467,7 @@ pub fn resolve_vars(vars: &[(String, String)], units: Units) -> (Vars, Vec<Optio
         let env = Env { vars: &map, units };
         match eval_v(src, Kind::Length, &env) {
             Ok(v) => {
-                map.vals.insert(name.clone(), if v.dim == Dim::None { v.v * units.scale() } else { v.v });
+                map.vals.insert(name.clone(), if v.dim.is_plain() { v.v * units.scale() } else { v.v });
                 map.dims.insert(name.clone(), (v.v, v.dim));
                 errs.push(None);
             }
@@ -473,6 +516,38 @@ mod tests {
         assert!(close(eval("10 * cos(a)", Kind::Length, &env).unwrap(), 10.0 * 3f64.sqrt() / 2.0));
         assert!(close(eval("asin(0.5)", Kind::Angle, &env).unwrap(), 30.0));
         assert!(close(eval("1 rad", Kind::Angle, &env).unwrap(), 180.0 / std::f64::consts::PI));
+    }
+
+    #[test]
+    fn a_unit_after_a_fraction_covers_all_of_it() {
+        let vars = doc(Units::In, &[("half", "1/2 in"), ("w", "10 mm")]);
+        for units in [Units::In, Units::Mm] {
+            let env = Env { vars: &vars, units };
+            assert!(close(eval("1/2 in", Kind::Length, &env).unwrap(), 12.7));
+            assert!(close(eval("3 * 1/4 in", Kind::Length, &env).unwrap(), 19.05));
+            assert!(close(eval("1 in + 3/8 in", Kind::Length, &env).unwrap(), 34.925));
+            assert!(close(eval("pi/6 rad", Kind::Angle, &env).unwrap(), 30.0));
+            assert!(close(eval("10 mm * sin(pi/6 rad)", Kind::Length, &env).unwrap(), 5.0));
+            assert!(close(eval("half", Kind::Length, &env).unwrap(), 12.7));
+            // a length over a length is still a ratio
+            assert!(close(eval("w / 2 mm", Kind::Count, &env).unwrap(), 5.0));
+            assert!(close(eval("360 / 30 deg", Kind::Count, &env).unwrap(), 12.0));
+            assert!(eval("1/0 in", Kind::Length, &env).is_err());
+        }
+    }
+
+    #[test]
+    fn areas_divide_back_to_lengths_in_any_units() {
+        let vars = doc(Units::In, &[("w", "30 mm"), ("h", "40 mm")]);
+        for units in [Units::Mm, Units::In] {
+            let env = Env { vars: &vars, units };
+            for (src, want) in [("w*h/h", 30.0), ("w*h/(w+h)", 1200.0 / 70.0), ("w^2/w", 30.0), ("sqrt(w^2 + h^2)", 50.0), ("sqrt(w*h)", 1200f64.sqrt()), ("1/w*w*h", 40.0), ("w/h*w", 22.5)] {
+                assert!(close(eval(src, Kind::Length, &env).unwrap(), want), "{src} {units:?}");
+            }
+        }
+        // a plain number added to an area is one in the document's units too
+        let env = Env { vars: &vars, units: Units::In };
+        assert!(close(eval("sqrt(w*w + 1)", Kind::Length, &env).unwrap(), (900.0 + 25.4f64 * 25.4).sqrt()));
     }
 
     #[test]

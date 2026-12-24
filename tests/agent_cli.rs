@@ -482,6 +482,30 @@ doc.render("plate.png", "iso");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// A variable its sketch can't follow is an error on the sketch, not a part quietly left at the old size.
+#[test]
+fn a_sketch_that_cannot_follow_a_variable_says_so() {
+    let dir = scratch("unsolved");
+    let steps = json!([
+        {"tool": "set_variable", "args": {"name": "v", "expr": "20"}},
+        {"tool": "create_sketch", "args": {"plane": "top"}},
+        {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [20, 10]}]}},
+        {"tool": "sketch_constrain", "args": {"sketch_id": 1, "constraints": [{"type": "length", "l": 5, "value": "v"}, {"type": "length", "l": 7, "value": "20"}]}},
+        {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 5}}},
+        {"tool": "set_variable", "args": {"name": "v", "expr": "30"}},
+        {"tool": "set_variable", "args": {"name": "v", "expr": "20"}}
+    ]);
+    std::fs::write(dir.join("run.json"), steps.to_string()).unwrap();
+    let o = Command::new(exe()).args(["run", "run.json"]).current_dir(&dir).output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[4]["result"]["errors"], json!([]), "{}", lines[4]);
+    let r = &lines[5]["result"];
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(r["new_errors"][0]["feature"] == 1 && r["new_errors"][0]["error"].as_str().unwrap().contains("conflict"), "{r}");
+    // and it clears once the sizes agree again
+    assert_eq!(lines[6]["result"]["errors"], json!([]), "{}", lines[6]);
+}
+
 /// sketch_add `dims` stores driving dimensions, and their expressions resize the geometry.
 #[test]
 fn sketch_add_dims_drive_the_geometry() {
