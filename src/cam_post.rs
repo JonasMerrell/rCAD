@@ -509,6 +509,11 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
                     Dialect::Grbl => {
                         if cur_tool.is_some() {
                             o.line(&comment(&format!("change to T{}: {}", tool.number, tool_text(tool))));
+                            // nothing in the program knows how far the new tool sticks out (GRBL has no tool table);
+                            // a touch plate measures it, and the tool setter's note asks for it itself
+                            if !probing {
+                                o.line(&comment(&format!("set the tool length: zero Z again with T{} in {} before you go on", tool.number, offsets(st, &order))));
+                            }
                             o.line("M0");
                         } else {
                             o.line(&comment(&format!("load T{}: {}", tool.number, tool_text(tool))));
@@ -743,6 +748,14 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
         o.line("%");
     }
     o.s
+}
+
+/// The work offsets a program cuts in: "G54", "G54 and G55".
+fn offsets(st: &[Station], order: &[(usize, usize)]) -> String {
+    let mut n: Vec<u32> = order.iter().filter(|&&(s, p)| st[s].paths.get(p).is_some_and(|t| !t.moves.is_empty())).map(|&(s, _)| 53 + st[s].cam.wcs() as u32).collect();
+    n.sort_unstable();
+    n.dedup();
+    n.iter().map(|g| format!("G{g}")).collect::<Vec<_>>().join(" and ")
 }
 
 /// A pause of `s` seconds: Fanuc counts G4 P in milliseconds, the others in seconds.
