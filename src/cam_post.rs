@@ -419,6 +419,9 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
             travel = true;
         }
         let op = cam.op(tp.op);
+        // carries on at depth from where the toolpath before it ended: not after a stop, which goes up to the top
+        // (and the operator may have moved the machine)
+        let mut linked = tp.linked;
         // an operator stop before the operation (its first toolpath)
         if let Some(msg) = op.map(|o| o.pause.trim()).filter(|m| !m.is_empty()) {
             if !paused.contains(&(si, tp.op)) {
@@ -437,6 +440,7 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
                 o.line("M0");
                 o.line(&comment("END PAUSE"));
                 o.forget();
+                linked = false;
             }
         }
         o.line("");
@@ -605,7 +609,7 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
                         o.forget();
                         travel = false;
                     }
-                    if first && !tp.linked {
+                    if first && !linked {
                         // go up first, then over (a linked toolpath carries on from where the one before ended)
                         o.z_up(safe_w);
                         o.mv(0, DVec3::new(w.x, w.y, safe_w), None);
@@ -651,6 +655,15 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
                         // stop over the hole and leave the tapping to the operator
                         Dialect::Mach3 if cam.post == "rcnc" => {
                             o.mv(0, DVec3::new(w.x, w.y, rw), None);
+                            // M0 only waits: stop the spindle and coolant for the operator's hands (the next
+                            // operation starts them again)
+                            if spindle_rpm.take().is_some() {
+                                o.line("M5");
+                            }
+                            if coolant.is_on() {
+                                o.line("M9");
+                                coolant = Coolant::Off;
+                            }
                             o.line(&message(d, &format!("tap by hand at X{} Y{} to Z{}, then press cycle start", num(w.x), num(w.y), num(zw))));
                             o.line("M0");
                         }
@@ -1109,6 +1122,57 @@ fn fit_arcs_tol(pts: &[DVec3], chord_tol: f64) -> Vec<Piece> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two operations with one Ø6 end mill, the second carrying on at depth from where the first ended.
+    fn pause_pair(post: &str) -> (Cam, Vec<Toolpath>) {
+        let mut c = Cam { post: post.into(), ..Default::default() };
+        c.tools.push(Tool { id: 4, number: 1, diameter: 6.0, rpm: 8000.0, ..Default::default() });
+        let a = c.add_op(OpKind::Pocket, 4);
+        let b = c.add_op(OpKind::Contour, 4);
+        let paths = vec![
+            Toolpath { op: a, tool: 4, moves: vec![Move::Rapid([0.0, 0.0, 10.0]), Move::Rapid([0.0, 0.0, 1.0]), Move::Feed([0.0, 0.0, -5.0], 200.0), Move::Feed([20.0, 0.0, -5.0], 500.0)], ..Default::default() },
+            Toolpath { op: b, tool: 4, linked: true, moves: vec![Move::Rapid([5.0, 0.0, -5.0]), Move::Feed([5.0, 8.0, -5.0], 500.0), Move::Rapid([5.0, 8.0, 10.0])], ..Default::default() },
+        ];
+        (c, paths)
+    }
+
+    #[test]
+    fn after_a_pause_the_tool_goes_over_the_work_and_then_down() {
+        for post in ["grbl", "linuxcnc", "fanuc", "mach3", "rcnc"] {
+            let (mut c, paths) = pause_pair(post);
+            // without a pause it stays down at depth
+            let g = gcode(&c, &paths, DVec3::ZERO, 10.0);
+            assert_eq!(g.matches("Z10").count(), 2, "{post}\n{g}");
+            c.ops[1].pause = "Blow the chips out".into();
+            let g = gcode(&c, &paths, DVec3::ZERO, 10.0);
+            // from the top (or wherever the operator left it): up, over, then down on its own
+            let after: Vec<&str> = g[g.find("(END PAUSE)").unwrap()..].lines().filter(|l| l.starts_with("G0") || l.starts_with('X') || l.starts_with('Z')).take(3).collect();
+            assert!(after[0].starts_with("G0 Z10") && after[1].starts_with('X') && !after[1].contains('Z') && after[2].starts_with("Z-5"), "{post}: {after:?}\n{g}");
+        }
+    }
+
+    #[test]
+    fn tapping_by_hand_stops_the_spindle_first() {
+        let mut c = Cam { post: "rcnc".into(), ..Default::default() };
+        c.coolant = Coolant::Flood;
+        c.tools.push(Tool { id: 4, number: 7, kind: ToolKind::Tap, diameter: 5.0, pitch: 0.8, rpm: 500.0, ..Default::default() });
+        c.tools.push(Tool { id: 5, number: 7, diameter: 5.0, rpm: 500.0, ..Default::default() });
+        let (a, b) = (c.add_op(OpKind::Tap, 4), c.add_op(OpKind::Pocket, 5));
+        let at = |x: f64| [Move::Rapid([x, 0.0, 10.0]), Move::Rapid([x, 0.0, 2.0]), Move::Tap { z: -8.0, r: 2.0, pitch: 0.8 }, Move::Rapid([x, 0.0, 10.0])];
+        let paths = vec![
+            Toolpath { op: a, tool: 4, moves: [at(0.0), at(20.0)].concat(), ..Default::default() },
+            Toolpath { op: b, tool: 5, moves: vec![Move::Rapid([0.0, 0.0, 10.0]), Move::Feed([0.0, 0.0, -1.0], 100.0)], ..Default::default() },
+        ];
+        let g = gcode(&c, &paths, DVec3::ZERO, 10.0);
+        assert_eq!(g.matches("tap by hand").count(), 2, "{g}");
+        // the operator's hands go in at the first stop: spindle and coolant off before it, and not on again before the last
+        let (first, last) = (g.find("tap by hand").unwrap(), g.rfind("tap by hand").unwrap());
+        let (on, off) = (g.find(" M3\n").unwrap(), g.find("\nM5\n").unwrap());
+        assert!(on < off && off < first && g[off..first].contains("M9"), "{g}");
+        assert!(!g[first..last].contains("M3") && !g[first..last].contains("M8"), "{g}");
+        // and they come back for the next operation
+        assert!(g[last..].contains("S500 M3") && g[last..].contains("M8"), "{g}");
+    }
 
     #[test]
     fn a_move_that_writes_nothing_keeps_the_motion_mode() {
