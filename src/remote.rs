@@ -532,8 +532,9 @@ pub fn write_link(doc: &Path, l: &Link) -> Result<(), String> {
 pub struct Seen {
     /// The etag of the remote copy this session's content was made from.
     pub etag: String,
-    /// The sha256 (a remote copy's etag) of each content this session opened or saved: any of them
-    /// on the other computer is this session's own, not someone else's change.
+    /// The sha256 (a remote copy's etag) of what this session opened or saved since the other computer
+    /// last confirmed a save, oldest first: one of them over there is a save of this session's whose
+    /// answer was lost. An older version there was put back by someone else, and is their change.
     pub ours: Vec<String>,
 }
 
@@ -561,14 +562,22 @@ impl Seen {
         keep_beside(local, &there).ok()
     }
 
+    /// The other computer confirmed a save: its copy is `etag` now. What was saved here after it is
+    /// still on its way; that version and those before it no longer count as this session's own.
+    pub fn synced(&mut self, etag: &str) {
+        self.etag = etag.to_string();
+        if let Some(i) = self.ours.iter().rposition(|h| h == etag) {
+            self.ours.drain(..=i);
+        }
+    }
+
     /// After this session wrote `local`: the content is its own, and the link says which remote
     /// copy it was made from (not the one another session here saved since).
     pub fn wrote(&mut self, local: &Path) {
         if let Ok(b) = std::fs::read(local) {
             let h = sha256_hex(&b);
-            if !self.ours.contains(&h) {
-                self.ours.push(h);
-            }
+            self.ours.retain(|o| *o != h);
+            self.ours.push(h);
         }
         if let Some(mut l) = link_for(local).filter(|l| l.etag != self.etag) {
             l.etag = self.etag.clone();

@@ -303,8 +303,10 @@ fn poll_results(app: &mut App) {
             match res {
                 Ok(done) => {
                     if let Some((_, s)) = app.remote.seen.as_mut().filter(|(q, _)| *q == p) {
-                        s.etag = done.etag.clone();
+                        s.synced(&done.etag);
                     }
+                    // (a check still under way may have seen the copy before this save)
+                    app.remote.polling = None;
                     app.remote.changed = None;
                     app.remote.offline = None;
                     let mut note = String::new();
@@ -341,9 +343,10 @@ fn poll_results(app: &mut App) {
                     // (the link says what was just sent)
                     if let Some((p, s)) = &mut app.remote.seen {
                         if let Some(l) = remote::link_for(p) {
-                            s.etag = l.etag;
+                            s.synced(&l.etag);
                         }
                     }
+                    app.remote.polling = None;
                     app.remote.changed = None;
                     let host = host_name(app);
                     app.flash_info(format!("Saved to {host}"), Some(Duration::from_secs(3)));

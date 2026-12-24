@@ -1541,7 +1541,7 @@ mod tests {
             kept
         };
         assert_eq!(save(&mut a, &named("A")), None);
-        a.etag = push_seen(&c, &local, &a).unwrap().etag;
+        a.synced(&push_seen(&c, &local, &a).unwrap().etag);
         assert_eq!(save(&mut b, &named("B")), None, "A's save is on the server");
         assert!(matches!(push_seen(&c, &local, &b), Err(SaveError::Stale(_))));
         assert_eq!(c.content(&id, None).unwrap().unwrap().0, named("A"));
@@ -1554,7 +1554,7 @@ mod tests {
         assert_eq!(std::fs::read(&kept).unwrap(), named("B"));
         // A goes on saving
         save(&mut a, &named("A2"));
-        a.etag = push_seen(&c, &local, &a).unwrap().etag;
+        a.synced(&push_seen(&c, &local, &a).unwrap().etag);
         // a save of A's that never got out is kept beside when B writes over it
         save(&mut a, &named("A3"));
         let kept = save(&mut b, &named("B2")).unwrap();
@@ -1577,13 +1577,40 @@ mod tests {
         };
         // sent again as it is
         send_and_lose(&mut s, "one");
-        s.etag = push_seen(&c, &local, &s).unwrap().etag;
+        s.synced(&push_seen(&c, &local, &s).unwrap().etag);
         // sent again with more changes
         send_and_lose(&mut s, "two");
         std::fs::write(&local, named("three")).unwrap();
         s.wrote(&local);
         push_seen(&c, &local, &s).unwrap();
         assert_eq!(c.content(&id, None).unwrap().unwrap().0, named("three"));
+    }
+
+    /// An earlier version of this session's own that someone puts back on the server is their change.
+    #[test]
+    fn an_older_own_version_put_back_is_a_conflict() {
+        use crate::remote::{Seen, push_seen};
+        let r = start("putback");
+        let c = client(&r);
+        let local = working_copy(&r, &c);
+        let id = make_id(0, "bracket/bracket.json");
+        let mut s = Seen::of(&local).unwrap();
+        let opened = std::fs::read(&local).unwrap();
+        let write = |s: &mut Seen, name: &str| {
+            std::fs::write(&local, named(name)).unwrap();
+            s.wrote(&local);
+        };
+        for name in ["41", "42"] {
+            write(&mut s, name);
+            s.synced(&push_seen(&c, &local, &s).unwrap().etag);
+        }
+        write(&mut s, "43");
+        for back in [named("41"), opened] {
+            let (_, now) = c.content(&id, None).unwrap().unwrap();
+            c.put(&id, None, &back, &now).unwrap();
+            assert!(matches!(push_seen(&c, &local, &s), Err(SaveError::Stale(_))));
+            assert_eq!(c.content(&id, None).unwrap().unwrap().0, back);
+        }
     }
 
     #[test]
