@@ -49,7 +49,9 @@ the program), which Claude Code picks up when it runs in that folder; it starts
 
 - Positions (sketch points, refs) are millimetres. Feature values such as
   `depth` are expressions in document units (mm by default) and may use
-  variables, e.g. `"w / 2"`.
+  variables, e.g. `"w / 2"`. `round`, `floor` and `ceil` work in document units
+  too: in an inch document `ceil(w)` goes up to a whole inch, however `w` was
+  written; `(ceil(w)) mm` goes up to a whole millimetre.
 - Every change rebuilds the model. Results report each part's volume, area,
   bounding box and centroid, plus any feature errors.
 - Geometry is referenced by refs: JSON objects such as

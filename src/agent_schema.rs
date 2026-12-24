@@ -266,7 +266,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
                 "radius": json!({"type": "number", "exclusiveMinimum": 0, "description": "circle / polygon radius, mm"}),
                 "start": xy("arc start (counter-clockwise from start to end)"), "end": xy("arc end"),
                 "major_end": xy("end of the ellipse's major axis"), "minor_radius": json!({"type": "number", "exclusiveMinimum": 0, "description": "ellipse minor radius"}),
-                "start_angle": t("number", "elliptical arc start, degrees from the major axis"), "end_angle": t("number", "elliptical arc end, degrees"),
+                "start_angle": t("number", "elliptical arc start, degrees from the major axis (counter-clockwise from start to end)"), "end_angle": t("number", "elliptical arc end, degrees"),
                 "sides": json!({"type": "integer", "minimum": 3, "description": "polygon sides (default 6)"}),
                 "text": t("string", "text to write"), "height": json!({"type": "number", "exclusiveMinimum": 0, "description": "text height, mm"}),
                 "dims": json!({"oneOf": [

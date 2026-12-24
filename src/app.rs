@@ -693,7 +693,7 @@ impl App {
                 // sketches with loose points (hole centres, pattern points) stay visible for later features
                 let loose = if let Op::Sketch { sketch, .. } = &sk.op {
                     let used: std::collections::HashSet<_> = sketch.curves.iter().flat_map(|c| crate::sketch::Sketch::curve_points(&c.geom)).collect();
-                    sketch.points.iter().any(|p| !used.contains(&p.id))
+                    sketch.points.iter().any(|p| !used.contains(&p.id) && !sketch.is_cut_corner(p.id))
                 } else {
                     false
                 };

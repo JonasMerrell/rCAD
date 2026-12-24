@@ -2301,6 +2301,43 @@ fn extend(app: &mut App, cid: Id, at: DVec2) {
     }
 }
 
+/// Turn the length dimensions of the two sides that meet at `pid` into distances from that corner, which a
+/// fillet is about to cut off, and return the places of the constraints that give a side's length from it:
+/// those, and distances to the side's other end (or, when that end is rounded too, the corner it had), or to
+/// the line across it. `sides` are the lines with their other ends.
+fn lengths_to_corner(sk: &mut Sketch, pid: Id, sides: [(Id, Id); 2]) -> HashSet<usize> {
+    // corners rounded earlier lie on a side without being an end of it
+    let far: Vec<Id> = sides.iter().flat_map(|&(l, o)| sk.corners_on(l).into_iter().chain([o])).collect();
+    let across: HashSet<Id> = sk
+        .curves
+        .iter()
+        .filter_map(|c| match c.geom {
+            Geom::Line { a, b } if a != pid && b != pid => (far.contains(&a) || far.contains(&b) || sk.corners_on(c.id).iter().any(|q| far.contains(q))).then_some(c.id),
+            _ => None,
+        })
+        .collect();
+    let mut kept = HashSet::new();
+    for i in 0..sk.constraints.len() {
+        let length = match &sk.constraints[i] {
+            Constraint::Length { l, dim } if sides.iter().any(|s| s.0 == *l) => Some((*l, dim.clone())),
+            _ => None,
+        };
+        if let Some((l, dim)) = length {
+            if let Some(Geom::Line { a, b }) = sk.curve(l).map(|c| c.geom.clone()) {
+                sk.constraints[i] = Constraint::Distance { a, b, dim };
+            }
+        }
+        if match sk.constraints[i] {
+            Constraint::Distance { a, b, .. } | Constraint::AxisDistance { a, b, .. } => (a == pid && far.contains(&b)) || (b == pid && far.contains(&a)),
+            Constraint::PointLineDistance { p, l, .. } => p == pid && across.contains(&l),
+            _ => false,
+        } {
+            kept.insert(i);
+        }
+    }
+    kept
+}
+
 fn fillet_corner(sk: &mut Sketch, pid: Id, r: f64) -> Result<(), String> {
     let lines: Vec<(Id, Id)> = sk
         .curves
@@ -2335,6 +2372,8 @@ fn fillet_corner(sk: &mut Sketch, pid: Id, r: f64) -> Result<(), String> {
     let bis = (u + v).normalize();
     let c = p + bis * (r / half.sin());
     let (q1, q2) = (p + u * t, p + v * t);
+    // the sides keep the length dimensions they have, measured to the corner as it was
+    let keep_corner = lengths_to_corner(sk, pid, [(l1, o1), (l2, o2)]);
     // rounded off on their own, the lines no longer match their pattern
     sk.unlink_pattern(l1);
     sk.unlink_pattern(l2);
@@ -2354,11 +2393,22 @@ fn fillet_corner(sk: &mut Sketch, pid: Id, r: f64) -> Result<(), String> {
             }
         }
     }
-    // shortened lines: their length, midpoint and equal constraints no longer apply (as in trim)
-    sk.constraints.retain(|k| !k.refs().contains(&pid));
+    // shortened lines: their midpoint and equal constraints no longer apply (as in trim), nor what held
+    // the corner, but for the lengths measured to it
+    let mut i = 0;
+    sk.constraints.retain(|k| {
+        i += 1;
+        !k.refs().contains(&pid) || keep_corner.contains(&(i - 1))
+    });
     sk.free_length(l1);
     sk.free_length(l2);
-    sk.points.retain(|x| x.id != pid);
+    if keep_corner.is_empty() {
+        sk.points.retain(|x| x.id != pid);
+    } else {
+        // the corner stays where the two sides would meet
+        sk.constraints.push(Constraint::PointOnLine { p: pid, l: l1 });
+        sk.constraints.push(Constraint::PointOnLine { p: pid, l: l2 });
+    }
     let ccw = (q1 - c).perp_dot(q2 - c) > 0.0;
     let arc = if ccw { sk.add_curve(Geom::Arc { c: cid, a: n1, b: n2 }, false) } else { sk.add_curve(Geom::Arc { c: cid, a: n2, b: n1 }, false) };
     sk.constraints.push(Constraint::Tangent { a: l1, b: arc, inner: false });
@@ -2373,7 +2423,7 @@ fn offset_selection(app: &mut App, side: DVec2, d: f64) -> bool {
         app.flash("Select the curves to offset first", ToastKind::Info);
         return false;
     }
-    let label = expr::trim(d / app.doc.units.scale(), 4);
+    let label = expr::trim(d / app.doc.units.scale(), app.doc.units.dim_decimals().max(4));
     match offset_curves(app.sk().0, &ids, side, d, &label) {
         Ok(out) => *app.sk_mut() = out,
         Err(e) => {
@@ -3293,7 +3343,7 @@ fn dimension_click(app: &mut App, h: Option<Sel>, raw: DVec2) {
 fn build_dimension(app: &App, pending: &[Sel], at: DVec2) -> Option<Constraint> {
     let (sk, _) = app.sk();
     let u = app.doc.units;
-    let fmt_len = |v: f64| expr::trim(v / u.scale(), 3);
+    let fmt_len = |v: f64| u.fmt_dim(v);
     let mk = |v: String| Dim::new(v, [0.0, 0.0]);
     let line = |id: Id| match sk.curve(id).map(|c| &c.geom) {
         Some(Geom::Line { a, b }) => Some((*a, *b)),
@@ -3857,7 +3907,7 @@ fn dim_text(sk: &Sketch, env: &Env, c: &Constraint) -> Option<String> {
         Constraint::Radius { .. } => "R",
         _ => "",
     };
-    let fmt = |v: f64| if angle { format!("{}°", expr::trim(v, 2)) } else { env.units.fmt(v) };
+    let fmt = |v: f64| if angle { format!("{}°", expr::trim(v, 2)) } else { env.units.fmt_dim(v) };
     if d.driven {
         return Some(match sk.measure(c) {
             Some(v) => format!("({prefix}{})", fmt(v)),
@@ -4522,6 +4572,142 @@ mod tests {
         assert!(sk.constraints.iter().any(|k| matches!(k, Constraint::Equal { .. })));
     }
 
+    /// A 60 × 40 rectangle, its first corner at the origin (fixed): (sketch, points, lines).
+    fn rect_60_40() -> (Sketch, Vec<Id>, Vec<Id>) {
+        let mut sk = Sketch::default();
+        let p: Vec<Id> = [(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)].iter().map(|&(x, y)| sk.add_point(DVec2::new(x, y))).collect();
+        let l: Vec<Id> = (0..4).map(|i| sk.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false)).collect();
+        for (i, k) in l.iter().enumerate() {
+            sk.constraints.push(if i % 2 == 0 { Constraint::Horizontal { l: *k } } else { Constraint::Vertical { l: *k } });
+        }
+        sk.constraints.push(Constraint::Fix { p: p[0], x: 0.0, y: 0.0 });
+        (sk, p, l)
+    }
+
+    fn dims(sk: &Sketch) -> Vec<(String, f64, bool)> {
+        sk.constraints.iter().filter_map(|k| k.dim().map(|d| (d.expr.clone(), sk.measure(k).unwrap(), d.driven))).collect()
+    }
+
+    fn set_dim_expr(sk: &mut Sketch, from: &str, to: &str) {
+        sk.constraints.iter_mut().filter_map(|k| k.dim_mut()).find(|d| d.expr == from).unwrap().expr = to.into();
+    }
+
+    fn size(sk: &Sketch) -> DVec2 {
+        let (lo, hi) = sk.bounds().unwrap();
+        hi - lo
+    }
+
+    #[test]
+    fn rounding_a_corner_keeps_its_sides_dimensions() {
+        let len = |l: Id, e: &str| Constraint::Length { l, dim: Dim::new(e, [3.0, -8.0]) };
+        let (mut sk, p, l) = rect_60_40();
+        sk.constraints.push(len(l[0], "60"));
+        sk.constraints.push(len(l[1], "40"));
+        let dof = env_solve(&mut sk).dof;
+        let before = sk.clone();
+        // the corner the two dimensioned sides share
+        fillet_corner(&mut sk, p[1], 5.0).unwrap();
+        let st = env_solve(&mut sk);
+        assert!(st.ok && st.bad_dims.is_empty() && st.unsupported.is_empty(), "{st:?}");
+        // both still drive, at the size they had: only the radius is free
+        assert_eq!(dims(&sk).iter().map(|d| (d.0.as_str(), d.2)).collect::<Vec<_>>(), [("60", false), ("40", false)]);
+        assert_eq!(st.dof, dof + 1);
+        assert!((sk.pv(p[1]) - DVec2::new(60.0, 0.0)).length() < 1e-9 && (size(&sk) - DVec2::new(60.0, 40.0)).length() < 1e-9);
+        // the labels stay where they were
+        for (a, b) in before.constraints.iter().filter(|k| k.dim().is_some()).zip(sk.constraints.iter().filter(|k| k.dim().is_some())) {
+            assert_eq!(a.dim().unwrap().offset, b.dim().unwrap().offset);
+            assert!((dim_anchor(&before, a).unwrap() - dim_anchor(&sk, b).unwrap()).length() < 1e-9);
+        }
+        // changing them resizes the whole side
+        set_dim_expr(&mut sk, "60", "80");
+        set_dim_expr(&mut sk, "40", "50");
+        assert!(env_solve(&mut sk).ok);
+        assert!((size(&sk) - DVec2::new(80.0, 50.0)).length() < 1e-6, "{}", size(&sk));
+        // and leaves the rounding as big as it was, though its radius is free
+        let radii = |sk: &Sketch| -> Vec<f64> { sk.curves.iter().filter_map(|c| sk.measure(&Constraint::Radius { c: c.id, dim: Dim::new("", [0.0; 2]) })).collect() };
+        assert!(radii(&sk).len() == 1 && (radii(&sk)[0] - 5.0).abs() < 1e-6, "{:?}", radii(&sk));
+        // a radius dimension still sets it
+        let mut set = sk.clone();
+        let arc = set.curves.iter().find(|c| matches!(c.geom, Geom::Arc { .. })).unwrap().id;
+        set.constraints.push(Constraint::Radius { c: arc, dim: Dim::new("8", [0.0; 2]) });
+        let st = env_solve(&mut set);
+        assert!(st.ok && st.dof == dof && (radii(&set)[0] - 8.0).abs() < 1e-6, "{st:?} {:?}", radii(&set));
+        // then the other three corners, each side with both its ends rounded
+        for q in [p[2], p[3], p[0]] {
+            fillet_corner(&mut sk, q, 4.0).unwrap();
+            assert!(env_solve(&mut sk).ok);
+        }
+        assert_eq!(dims(&sk).len(), 2);
+        assert_eq!(sk.curves.len(), 8);
+        set_dim_expr(&mut sk, "80", "60");
+        set_dim_expr(&mut sk, "50", "40");
+        assert!(env_solve(&mut sk).ok);
+        assert!((size(&sk) - DVec2::new(60.0, 40.0)).length() < 1e-6, "{}", size(&sk));
+        assert_eq!(radii(&sk).iter().map(|r| r.round()).collect::<Vec<_>>(), [5.0, 4.0, 4.0, 4.0]);
+        for (_, v, _) in dims(&sk) {
+            assert!((v - 60.0).abs() < 1e-6 || (v - 40.0).abs() < 1e-6, "{v}");
+        }
+        // a big step down, past what the free radii could follow
+        let mut small = sk.clone();
+        set_dim_expr(&mut small, "60", "20");
+        set_dim_expr(&mut small, "40", "15");
+        assert!(env_solve(&mut small).ok);
+        assert!((size(&small) - DVec2::new(20.0, 15.0)).length() < 1e-6, "{}", size(&small));
+        // one closed outline, and the document an older rCAD reads: only constraints it knows
+        assert_eq!(crate::regions::find_regions(&sk).len(), 1);
+        let back: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+        assert_eq!(dims(&back), dims(&sk));
+        // deleting the outline leaves no corners behind
+        let lines: HashSet<Id> = sk.curves.iter().map(|c| c.id).collect();
+        sk.delete(&lines, &HashSet::new());
+        assert!(sk.points.is_empty() && sk.constraints.is_empty(), "{:?} {:?}", sk.points, sk.constraints);
+    }
+
+    #[test]
+    fn rounding_keeps_side_lengths_dimensioned_any_way() {
+        let d = |e: &str| Dim::new(e, [0.0; 2]);
+        // between the corners, across to the opposite line, and as a reference
+        for way in 0..4 {
+            let (mut sk, p, l) = rect_60_40();
+            sk.constraints.push(match way {
+                0 => Constraint::Distance { a: p[0], b: p[1], dim: d("60") },
+                1 => Constraint::AxisDistance { a: p[1], b: p[0], axis: 0, dim: d("60") },
+                2 => Constraint::PointLineDistance { p: p[1], l: l[3], dim: d("60") },
+                _ => Constraint::Length { l: l[0], dim: Dim { driven: true, ..d("60") } },
+            });
+            for q in [p[1], p[0]] {
+                fillet_corner(&mut sk, q, 5.0).unwrap();
+                assert!(env_solve(&mut sk).ok, "{way}");
+            }
+            let got = dims(&sk);
+            assert_eq!(got.len(), 1, "{way}");
+            assert!((got[0].1 - 60.0).abs() < 1e-6, "{way}: {got:?}");
+            assert_eq!(got[0].2, way == 3);
+        }
+        // a slanted side measures along itself
+        let mut sk = Sketch::default();
+        let p: Vec<Id> = [(0.0, 0.0), (30.0, 40.0), (70.0, 0.0)].iter().map(|&(x, y)| sk.add_point(DVec2::new(x, y))).collect();
+        let l: Vec<Id> = (0..3).map(|i| sk.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 3] }, false)).collect();
+        sk.constraints.push(Constraint::Length { l: l[0], dim: d("50") });
+        fillet_corner(&mut sk, p[1], 6.0).unwrap();
+        assert!(env_solve(&mut sk).ok);
+        set_dim_expr(&mut sk, "50", "55");
+        assert!(env_solve(&mut sk).ok);
+        assert!(((sk.pv(p[1]) - sk.pv(p[0])).length() - 55.0).abs() < 1e-6);
+        assert!(line_dist(&sk, l[0], sk.pv(p[1])) < 1e-6 && line_dist(&sk, l[1], sk.pv(p[1])) < 1e-6);
+    }
+
+    #[test]
+    fn rounding_a_corner_without_dimensions_leaves_no_point() {
+        let (mut sk, p, l) = rect_60_40();
+        // (a dimension of a side that isn't rounded is left alone)
+        sk.constraints.push(Constraint::Length { l: l[2], dim: Dim::new("60", [0.0; 2]) });
+        fillet_corner(&mut sk, p[1], 5.0).unwrap();
+        assert!(sk.point(p[1]).is_none());
+        assert!(sk.constraints.iter().any(|k| matches!(k, Constraint::Length { .. })));
+        assert!(env_solve(&mut sk).ok);
+    }
+
     #[test]
     fn a_trimmed_ellipse_keeps_the_points_on_it() {
         let mut sk = Sketch::default();
@@ -4584,6 +4770,11 @@ mod tests {
         let mut driven = dia("99");
         driven.dim_mut().unwrap().driven = true;
         assert_eq!(dim_text(&sk, &env, &driven).unwrap(), "(Ø12)");
+        // a label shows the decimals its dimension was given, and no zeros after them
+        let env = Env { vars: &vars, units: crate::expr::Units::M };
+        assert_eq!(dim_text(&sk, &env, &dia("0.012346")).unwrap(), "Ø0.012346");
+        assert_eq!(dim_text(&sk, &env, &dia("0.0120")).unwrap(), "Ø0.012");
+        assert_eq!(dim_text(&sk, &env, &driven).unwrap(), "(Ø0.012)");
     }
 
     #[test]

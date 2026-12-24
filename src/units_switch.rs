@@ -151,8 +151,10 @@ fn for_each_length(op: &mut Op, defs: &[crate::script::CustomDef], fix: &mut imp
 pub fn rewrite(src: &str, vars: &expr::Vars, from: Units, to: Units, how: UnitChange) -> Option<String> {
     let at = |u: Units| expr::eval(src, Kind::Length, &Env { vars, units: u }).ok();
     let (a, b) = (at(Units::Mm)?, at(Units::In)?);
-    // a value that is the same read in mm and in inches carries its own unit
-    if (a - b).abs() <= 1e-12 * a.abs().max(1.0) {
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(1.0);
+    // a value that is the same read in mm and in inches carries its own unit (a rounded one, `ceil(w)`,
+    // can be whole in both by chance, so it is read in the two units themselves too)
+    if same(a, b) && same(at(from)?, at(to)?) {
         return None;
     }
     let src = src.trim();
@@ -190,6 +192,20 @@ mod tests {
         let (vars, _) = d.var_values();
         let Op::Extrude { depth, .. } = &d.features[0].op else { panic!() };
         crate::doc::eval(depth, Kind::Length, &vars, d.units).unwrap()
+    }
+
+    #[test]
+    fn switching_units_keeps_rounded_sizes() {
+        for how in [UnitChange::Convert, UnitChange::Label] {
+            // (127 mm is whole in millimetres and in inches, not in centimetres)
+            for (src, to) in [("ceil(58.42 mm)", Units::In), ("round(127 mm)", Units::Cm), ("floor(w)", Units::M)] {
+                let mut d = doc_with(src);
+                d.variables.push(crate::doc::Variable { name: "w".into(), expr: "33.7 mm".into() });
+                let before = depth_mm(&d);
+                switch_units(&mut d, to, how);
+                assert!((depth_mm(&d) - before).abs() < 1e-9, "{src} to {to:?}: {} was {before}", depth_mm(&d));
+            }
+        }
     }
 
     #[test]
