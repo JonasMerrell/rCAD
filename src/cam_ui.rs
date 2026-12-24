@@ -1737,6 +1737,15 @@ fn tools_ui(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// What the simulation has found; `done`: it was played to the end.
+fn sim_summary(problems: usize, done: bool) -> String {
+    let so_far = if done { "" } else { " so far" };
+    match problems {
+        0 => format!("Simulation: no problems{so_far}"),
+        n => format!("Simulation: {n} problem{}{so_far}", if n == 1 { "" } else { "s" }),
+    }
+}
+
 fn fmt_time(s: f64) -> String {
     let s = s.round() as i64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
@@ -3453,7 +3462,7 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
     }
     if let Some(sim) = &app.cam.sim {
         if app.cam.sim_on {
-            lines.push(if sim.events.is_empty() { "Simulation: no problems".to_string() } else { format!("Simulation: {} problem(s)", sim.events.len()) });
+            lines.push(sim_summary(sim.events.len(), sim.done >= sim.total()));
         }
     }
     if !lines.is_empty() {
@@ -3537,6 +3546,14 @@ fn sim_card(app: &mut App, ui: &mut Ui, rect: egui::Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_simulation_part_played_says_so_far() {
+        assert_eq!(sim_summary(0, false), "Simulation: no problems so far");
+        assert_eq!(sim_summary(0, true), "Simulation: no problems");
+        assert_eq!(sim_summary(1, false), "Simulation: 1 problem so far");
+        assert_eq!(sim_summary(2, true), "Simulation: 2 problems");
+    }
 
     #[test]
     fn a_saved_program_says_when_nothing_checked_it() {
