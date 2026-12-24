@@ -105,7 +105,8 @@ class MainActivity : ComponentActivity() {
         session = Store.all(this).lastOrNull { !it.finished }
 
         setupControls()
-        handlePairing(intent)
+        // not again when the screen is made anew: the settings may have changed since
+        if (savedInstanceState == null) handlePairing(intent)
         refreshUi()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()

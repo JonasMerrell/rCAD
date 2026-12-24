@@ -97,7 +97,8 @@ class MainActivity : Activity() {
                 addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }))
-        handlePairing(intent)
+        // not again when the screen is made anew (turned, say): the settings may have changed since
+        if (savedInstanceState == null) handlePairing(intent)
     }
 
     private fun moreMenu(anchor: View) {
