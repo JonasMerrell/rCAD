@@ -21,6 +21,7 @@ class PageCacheTest {
     @get:Rule val tmp = TemporaryFolder()
 
     private lateinit var srv: ServerSocket
+    private lateinit var answering: Thread
     private lateinit var api: Api
     private var page: String? = "one"
     private var tag = "aa-1"
@@ -30,7 +31,7 @@ class PageCacheTest {
     /** A web server of a few lines: a request's head in, one answer out, the connection closed. */
     @Before fun start() {
         srv = ServerSocket(0, 5, InetAddress.getLoopbackAddress())
-        thread(isDaemon = true) {
+        answering = thread(isDaemon = true) {
             while (true) {
                 val c = try { srv.accept() } catch (e: IOException) { break }
                 c.use {
@@ -83,6 +84,8 @@ class PageCacheTest {
         assertNull(c.fetch(api, "d", "s"))
         assertEquals("one", c.open("d", "s").text())
         srv.close()
+        // the port is only let go when the thread waiting on it is out
+        answering.join(5000)
         try {
             c.fetch(api, "d", "s")
             fail("no server")
