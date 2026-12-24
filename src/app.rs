@@ -4726,6 +4726,8 @@ impl eframe::App for App {
         crate::remote_ui::frame(self, &ctx);
         crate::web_pages::frame(self, &ctx);
         crate::plugin_ui::frame(self, &ctx);
+        #[cfg(feature = "cam")]
+        crate::cam_save_ui::frame(self, &ctx);
         #[cfg(feature = "photo")]
         crate::photo_ui::frame(self, &ctx);
         if self.phone && self.sidebar_open {

@@ -43,6 +43,8 @@ mod machine_ui;
 #[cfg(feature = "cam")]
 mod cam_machine_ui;
 #[cfg(feature = "cam")]
+mod cam_save_ui;
+#[cfg(feature = "cam")]
 mod cam_sheet;
 #[cfg(feature = "cam")]
 mod cam_template;
@@ -52,6 +54,8 @@ mod cam_tool_import;
 mod cam_part_job;
 #[cfg(feature = "cam")]
 mod cam_paths;
+#[cfg(feature = "cam")]
+mod cam_export;
 #[cfg(feature = "cam")]
 mod cam_post;
 #[cfg(feature = "cam")]

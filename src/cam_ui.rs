@@ -20,8 +20,9 @@ use crate::theme::{self, vp};
 use crate::workspace::Tab;
 
 /// Result of a background job: input key, part, toolpaths, the stock the setup starts from, its carried stock
-/// box and the setups it follows as they were built.
-type Job = (u64, Arc<Part>, Vec<Toolpath>, Option<Arc<StockMap>>, Option<[[f64; 3]; 2]>, Arc<Vec<(Cam, Part, Vec<Toolpath>)>>);
+/// box, the setups it follows as they were built, and why the setup can't be made as it is asked for (then its
+/// toolpaths are only a guess).
+pub(crate) type Job = (u64, Arc<Part>, Vec<Toolpath>, Option<Arc<StockMap>>, Option<[[f64; 3]; 2]>, Arc<Vec<(Cam, Part, Vec<Toolpath>)>>, Option<String>);
 
 #[derive(Default)]
 pub struct CamUi {
@@ -38,6 +39,10 @@ pub struct CamUi {
     pub hd: crate::cam_hd_ui::HdUi,
     job: Option<(u64, Receiver<Job>)>,
     pub computing: bool,
+    /// Why the toolpaths aren't the setup's real ones: the setup it follows is missing, say.
+    pub build_err: Option<String>,
+    /// The G-code being checked, or refused.
+    pub save: crate::cam_save_ui::SaveUi,
     pub sel_op: Option<u64>,
     pub sel_tool: Option<u64>,
     pub library_open: bool,
@@ -299,13 +304,14 @@ fn input_key(cams: &[Cam], ci: usize, input: &PartInput) -> u64 {
 /// Keep the toolpaths up to date: start a background job when the setup or the parts change.
 fn refresh(app: &mut App, ctx: &egui::Context) {
     if let Some((k, rx)) = &app.cam.job {
-        if let Ok((key, part, paths, stock_in, carried, earlier)) = rx.try_recv() {
+        if let Ok((key, part, paths, stock_in, carried, earlier, build_err)) = rx.try_recv() {
             if key == *k {
                 app.cam.key = key;
                 app.cam.part = Some(part);
                 app.cam.paths = paths;
                 app.cam.stock_in = stock_in;
                 app.cam.earlier = earlier;
+                app.cam.build_err = build_err;
                 if let Some(c) = cam_mut(app) {
                     c.stock.carried = carried;
                 }
@@ -329,10 +335,14 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
     };
     // the setups this one follows machine their own bodies
     let mut inputs = std::collections::HashMap::new();
+    let mut chain_err = None;
     for k in cam_paths::setup_chain(&app.ws.cams, ci).unwrap_or_default() {
         let ik = part_input(app.studio_bodies(c.studio), app.studio_doc(c.studio), &crate::cam_jaws::input_bodies(&app.ws.cams, k));
-        if let Ok(ik) = crate::cam_jaws::input_for(&app.ws.cams, k, ik) {
-            inputs.insert(k, ik);
+        match crate::cam_jaws::input_for(&app.ws.cams, k, ik) {
+            Ok(ik) => {
+                inputs.insert(k, ik);
+            }
+            Err(e) => chain_err = Some(e),
         }
     }
     let key = input_key(&app.ws.cams, ci, &input) ^ jaws_err.is_some() as u64;
@@ -343,24 +353,30 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
     app.cam.job = Some((key, rx));
     app.cam.computing = true;
     let ctx = ctx.clone();
-    let mut cams = app.ws.cams.clone();
+    let cams = app.ws.cams.clone();
     std::thread::spawn(move || {
-        let linked = cam_paths::link_setups_built(&mut cams, ci, &|k| inputs.get(&k).cloned().unwrap_or_else(|| input.clone()));
-        let c = &cams[ci];
-        let part = Part::from_input(&input, c);
-        let (stock_in, earlier, err) = match linked {
-            Ok((s, b)) => (s, b, jaws_err),
-            Err(e) => (None, vec![], Some(e)),
-        };
-        let mut paths = cam_paths::generate_from(c, &part, stock_in.as_ref());
-        if let Some(e) = err {
-            for p in &mut paths {
-                p.warnings.insert(0, e.clone());
-            }
-        }
-        let _ = tx.send((key, Arc::new(part), paths, stock_in.map(Arc::new), c.stock.carried, Arc::new(earlier)));
+        let _ = tx.send(make(cams, ci, key, input, inputs, jaws_err, chain_err));
         ctx.request_repaint();
     });
+}
+
+/// Make a setup's toolpaths from its parts (`input`) and those of the setups it follows (`inputs`). `jaws_err`,
+/// `chain_err`: what was wrong with either.
+pub(crate) fn make(mut cams: Vec<Cam>, ci: usize, key: u64, input: PartInput, inputs: std::collections::HashMap<usize, PartInput>, jaws_err: Option<String>, chain_err: Option<String>) -> Job {
+    let linked = cam_paths::link_setups_built(&mut cams, ci, &|k| inputs.get(&k).cloned().unwrap_or_else(|| input.clone()));
+    let c = &cams[ci];
+    let part = Part::from_input(&input, c);
+    let (stock_in, earlier, err) = match linked {
+        Ok((s, b)) => (s, b, jaws_err),
+        Err(e) => (None, vec![], Some(e)),
+    };
+    let mut paths = cam_paths::generate_from(c, &part, stock_in.as_ref());
+    if let Some(e) = &err {
+        for p in &mut paths {
+            p.warnings.insert(0, e.clone());
+        }
+    }
+    (key, Arc::new(part), paths, stock_in.map(Arc::new), c.stock.carried, Arc::new(earlier), err.or(chain_err))
 }
 
 // ---------------------------------------------------------------- toolbar
@@ -431,8 +447,8 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         {
             crate::cam_hd_ui::toggle(app);
         }
-        if app.tool_button(ui, "camGcode", "G-code", "Export G-code for the machine", true, false, !app.cam.paths.is_empty()).clicked() {
-            export_dialog(app);
+        if app.tool_button(ui, "camGcode", "G-code", "Save the G-code for the machine. It is simulated first, and not saved if that finds a problem", true, false, !app.cam.paths.is_empty()).clicked() {
+            crate::cam_save_ui::export_dialog(app);
         }
         if app
             .tool_button(
@@ -2825,70 +2841,6 @@ fn library_window(app: &mut App, ctx: &egui::Context) {
 
 // ---------------------------------------------------------------- G-code
 
-pub fn gcode_for(c: &Cam, part: &Part, paths: &[Toolpath]) -> String {
-    gcode_found(c, part, paths, None)
-}
-
-/// The G-code, with rcnc's Find stock looking for `found` (the stock's outline at the height it touches the
-/// sides, from what the setups before left) in place of the setup's stock box.
-pub fn gcode_found(c: &Cam, part: &Part, paths: &[Toolpath], found: Option<(glam::DVec2, glam::DVec2)>) -> String {
-    let ctx = cam_paths::Ctx::new(c, part);
-    // a tilted block's bounding box isn't the stock rcnc would find
-    let stock = cam_paths::tilted_block(c, part).is_none().then_some(ctx.stock).map(|(lo, hi)| match found {
-        Some((a, b)) => (a.extend(lo.z), b.extend(hi.z)),
-        None => (lo, hi),
-    });
-    crate::cam_post::gcode_noted(c, paths, ctx.origin, ctx.safe(), Some(cam_paths::work_zero_note(c, part)), stock)
-}
-
-/// What to say with a saved program: what is wrong with it, or that the simulation hasn't been through it.
-/// `sim`: the problems it found and whether it ran to the end. True for a problem.
-fn saved_note(sim: Option<(usize, bool)>, wrong: &[String]) -> (String, bool) {
-    if let Some(w) = wrong.first() {
-        return (format!(" · do not run it: {w}"), true);
-    }
-    match sim {
-        Some((n, _)) if n > 0 => (format!(" · the simulation found {n} problem(s)"), true),
-        Some((_, true)) => (String::new(), false),
-        Some((_, false)) => (" · the simulation hasn't run to the end: run it before cutting".into(), false),
-        None => (" · not simulated: run the simulation before cutting".into(), false),
-    }
-}
-
-pub(crate) fn export_dialog(app: &mut App) {
-    let (Some(c), Some(part)) = (cam(app).cloned(), app.cam.part.clone()) else { return };
-    if app.cam.computing {
-        app.flash("Toolpaths are still being made", ToastKind::Info);
-        return;
-    }
-    let ext = match c.post.as_str() {
-        "fanuc" => "nc",
-        "linuxcnc" => "ngc",
-        "mach3" => "tap",
-        "rcnc" => "nc",
-        _ => "gcode",
-    };
-    let name: String = c.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_".contains(ch) { ch } else { '_' }).collect();
-    let Some(p) = app.save_file_dialog("G-code", &[ext, "nc", "gcode", "ngc", "tap"], format!("{name}.{ext}")) else { return };
-    let text = gcode_for(&c, &part, &app.cam.paths);
-    match std::fs::write(&p, text) {
-        Ok(()) => {
-            let sim = app.cam.sim.as_ref().map(|s| (s.events.len(), s.done >= s.total()));
-            let wrong = crate::cam_verify::tool_problems(&[(&c, &app.cam.paths)]);
-            let (note, bad) = saved_note(sim, &wrong);
-            let text = format!("Saved {}{note}", p.display());
-            if bad {
-                app.flash(text, ToastKind::Error);
-            } else {
-                app.flash_info(text, Some(std::time::Duration::from_secs(if note.is_empty() { 3 } else { 8 })));
-            }
-            // a button to look at the CNC's page, if the list has one with an address
-            crate::web_pages::hint(app, "cnc");
-        }
-        Err(e) => app.flash(format!("Could not save: {e}"), ToastKind::Error),
-    }
-}
-
 pub(crate) fn send_to_rcnc(app: &mut App) {
     let (Some(c), Some(part)) = (cam(app).cloned(), app.cam.part.clone()) else { return };
     if app.cam.computing {
@@ -2901,7 +2853,7 @@ pub(crate) fn send_to_rcnc(app: &mut App) {
         return;
     }
     let name: String = c.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_".contains(ch) { ch } else { '_' }).collect();
-    let text = gcode_for(&c, &part, &app.cam.paths);
+    let text = crate::cam_export::gcode(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
     let mut body = crate::rcnc::payload(&c, &app.cam.paths, &format!("{name}.nc"), text);
     // rcnc shows the setup sheet beside the program
     let sim = crate::cam_sheet::new_sim(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
@@ -2961,7 +2913,7 @@ pub(crate) fn web_sim_dialog(app: &mut App) {
 // ---------------------------------------------------------------- simulation
 
 /// The simulation grid's cells along the stock's longer side.
-const SIM_RESOLUTION: usize = 500;
+const SIM_RESOLUTION: usize = crate::cam_export::RESOLUTION;
 
 fn start_sim(app: &mut App, run: bool) {
     let (Some(c), Some(part)) = (cam(app).cloned(), app.cam.part.clone()) else { return };
@@ -3553,15 +3505,6 @@ mod tests {
         assert_eq!(sim_summary(0, true), "Simulation: no problems");
         assert_eq!(sim_summary(1, false), "Simulation: 1 problem so far");
         assert_eq!(sim_summary(2, true), "Simulation: 2 problems");
-    }
-
-    #[test]
-    fn a_saved_program_says_when_nothing_checked_it() {
-        assert_eq!(saved_note(Some((0, true)), &[]), (String::new(), false));
-        assert!(saved_note(None, &[]).0.contains("not simulated"));
-        assert!(saved_note(Some((0, false)), &[]).0.contains("to the end"));
-        assert!(saved_note(Some((2, false)), &[]).1);
-        assert!(saved_note(Some((0, true)), &["T1 is two tools".into()]).1);
     }
 
     #[test]

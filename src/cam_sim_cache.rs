@@ -203,15 +203,27 @@ fn prune(dir: &Path, limit: u64) {
 
 /// Run `sim` to the end, or take its outcome from the cache when `key` is there; keep a run made here.
 pub fn run(dirs: &[PathBuf], key: Option<u64>, sim: &mut Sim) {
-    if let Some(k) = key.filter(|_| !dirs.is_empty()) {
-        if load(dirs, k, sim) {
-            return;
-        }
-        sim.run_to(usize::MAX, usize::MAX);
-        store_now(dirs, k, sim);
-    } else {
-        sim.run_to(usize::MAX, usize::MAX);
+    run_while(dirs, key, sim, &|_, _| true);
+}
+
+/// As [`run`], asking `go_on` (moves done, of how many) now and then whether to go on. False when it was stopped.
+pub fn run_while(dirs: &[PathBuf], key: Option<u64>, sim: &mut Sim, go_on: &dyn Fn(usize, usize) -> bool) -> bool {
+    let key = key.filter(|_| !dirs.is_empty());
+    if key.is_some_and(|k| load(dirs, k, sim)) {
+        return true;
     }
+    loop {
+        if !go_on(sim.done, sim.total()) {
+            return false;
+        }
+        if sim.run_to(usize::MAX, 20_000) {
+            break;
+        }
+    }
+    if let Some(k) = key {
+        store_now(dirs, k, sim);
+    }
+    true
 }
 
 /// A plain little-endian binary encoding for the stored outcome (JSON can't carry the infinities the
