@@ -77,7 +77,9 @@ pub fn gate(problems: usize, first: &[String], allow: bool, path: &str, hash: u6
 
 /// The program with its stamp as the second line (after the title).
 pub fn stamped(text: &str, line: &str) -> String {
-    match text.find('\n') {
+    // (Fanuc: under the program number, which has to come right after the %)
+    let first = if text.starts_with("%\n") { 2 } else { 0 };
+    match text[first..].find('\n').map(|i| i + first) {
         Some(i) => format!("{}\n{line}\n{}", &text[..i], &text[i + 1..]),
         None => format!("{text}\n{line}\n"),
     }

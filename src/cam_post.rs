@@ -91,10 +91,48 @@ struct Out {
     last: [Option<f64>; 3],
     motion: Option<u8>,
     feed: Option<f64>,
+    /// Write distances with a decimal point, always (Fanuc).
+    points: bool,
+}
+
+/// A line with a decimal point in every distance: Fanuc and Haas controls take `X84` as 84 of their smallest
+/// steps (0.084 mm) unless a parameter says otherwise, `X84.` always as 84 mm. Comments, and the words that
+/// count in whole steps of their own (S, T, H, P, ...), stay as they are.
+fn with_points(l: &str) -> String {
+    let mut out = String::with_capacity(l.len() + 8);
+    let mut depth = 0i32;
+    let mut c = l.chars().peekable();
+    while let Some(ch) = c.next() {
+        out.push(ch);
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            'X' | 'Y' | 'Z' | 'I' | 'J' | 'R' if depth == 0 => {
+                let mut n = String::new();
+                while let Some(d) = c.next_if(|d| d.is_ascii_digit() || matches!(d, '-' | '.')) {
+                    n.push(d);
+                }
+                out.push_str(&n);
+                if n.ends_with(|d: char| d.is_ascii_digit()) && !n.contains('.') {
+                    out.push('.');
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl Out {
     fn line(&mut self, l: &str) {
+        if self.points {
+            return self.raw(&with_points(l));
+        }
+        self.raw(l)
+    }
+
+    /// A line as it is: the user's own G-code.
+    fn raw(&mut self, l: &str) {
         self.s.push_str(l);
         self.s.push('\n');
     }
@@ -301,7 +339,7 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
     let cam = st[first_station].cam;
     let work_zero = st[first_station].work_zero.clone();
     let d = dialect(&cam.post);
-    let mut o = Out { s: String::new(), last: [None; 3], motion: None, feed: None };
+    let mut o = Out { s: String::new(), last: [None; 3], motion: None, feed: None, points: d == Dialect::Fanuc };
     if d == Dialect::Fanuc {
         o.line("%");
         o.line(&format!("O{:04} {}", cam.program % 10000, comment(&cam.name)));
@@ -373,7 +411,7 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
     }
     o.line(&format!("G{}", 53 + cam.wcs() as u32));
     for l in fill(&cam.post_text.header, cam, None) {
-        o.line(&l);
+        o.raw(&l);
     }
     // the loaded tool, by number (stations have their own tool lists)
     let mut cur_tool: Option<u32> = None;
@@ -457,7 +495,7 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
             let probing = cam.probe.mode != "off" && cam.post != "rcnc";
             if !cam.post_text.tool_change.trim().is_empty() {
                 for l in fill(&cam.post_text.tool_change, cam, Some(tool)) {
-                    o.line(&l);
+                    o.raw(&l);
                 }
             } else {
                 match d {
@@ -682,7 +720,7 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
         o.line("M9");
     }
     for l in fill(&cam.post_text.footer, cam, None) {
-        o.line(&l);
+        o.raw(&l);
     }
     o.line("M30");
     if d == Dialect::Fanuc {
@@ -1112,7 +1150,7 @@ mod tests {
 
     #[test]
     fn a_move_that_writes_nothing_keeps_the_motion_mode() {
-        let mut o = Out { s: String::new(), last: [None; 3], motion: None, feed: None };
+        let mut o = Out { s: String::new(), last: [None; 3], motion: None, feed: None, points: false };
         o.mv(1, DVec3::new(0.0, 0.0, 1.0), Some(500.0));
         o.mv(0, DVec3::new(0.0, 0.0, 5.0), None);
         // rounds to where the tool already is: no line, and the controller stays in G0
@@ -1151,5 +1189,56 @@ mod tests {
         // a wiggly line stays lines
         let zig: Vec<DVec3> = (0..20).map(|k| DVec3::new(k as f64, if k % 2 == 0 { 0.0 } else { 0.3 }, 0.0)).collect();
         assert!(fit_arcs(&zig).iter().all(|p| matches!(p, Piece::Line(_))));
+    }
+
+    /// Two operations with one Ø6 end mill, the second carrying on at depth from where the first ended.
+    fn linked_pair(post: &str) -> (Cam, Vec<Toolpath>) {
+        let mut c = Cam { post: post.into(), ..Default::default() };
+        c.tools.push(Tool { id: 4, number: 1, diameter: 6.0, rpm: 8000.0, ..Default::default() });
+        let a = c.add_op(OpKind::Pocket, 4);
+        let b = c.add_op(OpKind::Contour, 4);
+        let paths = vec![
+            Toolpath { op: a, tool: 4, moves: vec![Move::Rapid([0.0, 0.0, 10.0]), Move::Rapid([0.0, 0.0, 1.0]), Move::Feed([0.0, 0.0, -5.0], 200.0), Move::Feed([20.0, 0.0, -5.0], 500.0)], ..Default::default() },
+            Toolpath { op: b, tool: 4, linked: true, moves: vec![Move::Rapid([5.0, 0.0, -5.0]), Move::Feed([5.0, 8.0, -5.0], 500.0), Move::Rapid([5.0, 8.0, 10.0])], ..Default::default() },
+        ];
+        (c, paths)
+    }
+
+    #[test]
+    fn fanuc_numbers_have_decimal_points() {
+        // without one, X84 is 84 of the control's smallest steps (0.084 mm)
+        let (mut c, mut paths) = linked_pair("fanuc");
+        c.tools.push(Tool { id: 5, number: 7, kind: ToolKind::Tap, diameter: 5.0, pitch: 0.8, rpm: 500.0, ..Default::default() });
+        let tap = c.add_op(OpKind::Tap, 5);
+        paths.push(Toolpath { op: tap, tool: 5, moves: vec![Move::Rapid([30.0, 10.0, 10.0]), Move::Tap { z: -8.0, r: 2.0, pitch: 0.8 }], ..Default::default() });
+        // half a circle for an arc
+        let arc: Vec<Move> = (1..=24).map(|k| (std::f64::consts::PI * k as f64 / 24.0).sin_cos()).map(|(s, x)| Move::Feed([10.0 + 5.0 * x, 5.0 * s, -5.0], 500.0)).collect();
+        paths[0].moves.push(Move::Feed([15.0, 0.0, -5.0], 500.0));
+        paths[0].moves.extend(arc);
+        c.arcs = true;
+        c.probe.mode = "plate".into();
+        c.post_text.header = "G0 X1 (mine)".into();
+        let g = gcode(&c, &paths, DVec3::ZERO, 10.0);
+        let mut words = 0;
+        for l in g.lines().filter(|l| !l.starts_with('(') && *l != "G0 X1 (mine)") {
+            for w in l.split([' ', '(']) {
+                if w.starts_with(['X', 'Y', 'Z', 'I', 'J', 'R']) && !w.contains('[') {
+                    assert!(w.contains('.'), "{w} in {l}\n{g}");
+                    words += 1;
+                }
+                // the others count in whole steps of their own
+                assert!(!w.starts_with(['S', 'T', 'H', 'M', 'O', 'P']) || !w.contains('.'), "{w} in {l}");
+            }
+        }
+        assert!(words > 20 && g.contains("G84") && g.contains(" I-5. J0."), "{g}");
+        assert!(g.contains("G0 X1 (mine)"), "the user's own lines go in as they are");
+        // the other posts' controls read X84 as 84 mm
+        c.post = "linuxcnc".into();
+        assert!(!gcode(&c, &paths, DVec3::ZERO, 10.0).contains(". "));
+        // the stamp goes after the program number, not between it and the %
+        let t = crate::cam_verify::stamped(&g, &crate::cam_verify::stamp(0, 7));
+        let l: Vec<&str> = t.lines().collect();
+        assert!(l[0] == "%" && l[1].starts_with('O') && l[2].starts_with(crate::cam_verify::OK), "{t}");
+        assert_eq!(crate::cam_verify::read_stamp(&t), Some((true, Some(7))));
     }
 }
