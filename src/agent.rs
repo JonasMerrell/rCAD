@@ -53,6 +53,8 @@ pub struct Session {
     /// The active Part Studio (its copy in `ws` is stale until `sync`).
     pub doc: Document,
     pub path: Option<String>,
+    /// What this session holds of the working copy at `path` (a document on another computer).
+    seen: Option<crate::remote::Seen>,
     pub result: RebuildResult,
     kernel: KernelClient,
     /// The whole document: Part Studios, Assemblies and Drawings.
@@ -143,6 +145,7 @@ impl Session {
         Session {
             doc: Document::default(),
             path: None,
+            seen: None,
             result: RebuildResult::default(),
             kernel,
             ws: Default::default(),
@@ -459,6 +462,7 @@ impl Session {
                 self.built.clear();
                 self.doc.units = serde_json::from_value(json!(units)).map_err(|_| "units must be mm, cm, m, in or ft")?;
                 self.path = None;
+                self.seen = None;
                 self.saved_keys.clear();
                 #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(None);
@@ -475,7 +479,9 @@ impl Session {
                 } else {
                     self.input_path(&str_arg(a, "path")?)
                 };
+                let link = crate::remote::link_for(std::path::Path::new(&path));
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("can't open {path}: {e}"))?;
+                let seen = link.map(|l| crate::remote::Seen::new(l, text.as_bytes()));
                 let ws = crate::workspace::Workspace::from_json(&text).map_err(|e| format!("can't open {path}: {e}"))?;
                 self.doc = ws.studios.first().map(|s| s.doc.clone()).unwrap_or_default();
                 self.ws = ws;
@@ -485,6 +491,7 @@ impl Session {
                 #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
                 self.path = Some(path.clone());
+                self.seen = seen;
                 self.saved_keys = self.studio_keys();
                 self.rebuild()?;
                 let mut v = self.status();
@@ -501,30 +508,53 @@ impl Session {
                 self.sync();
                 #[cfg(feature = "cam")]
                 self.ws.refresh_machines();
-                write_out(&path, self.ws.to_json())?;
+                let file = std::path::PathBuf::from(&path);
+                let same = |p: &str| std::fs::canonicalize(p).is_ok_and(|p| std::fs::canonicalize(&file).is_ok_and(|f| p == f));
+                // (a file that was set aside after a refused save isn't there to compare)
+                let mut seen = if self.path.as_deref().is_some_and(|p| p == path || same(p)) { self.seen.clone() } else { None };
+                if seen.is_none() {
+                    seen = crate::remote::Seen::of(&file);
+                }
+                let others = seen.as_ref().and_then(|s| s.keep_others_unsent(&file));
+                make_parent(&path)?;
+                // all of it or the old file, whatever happens on the way
+                crate::session::write_atomic(&file, self.ws.to_json().as_bytes()).map_err(|e| format!("can't write {path}: {e}"))?;
                 if self.path.as_deref() != Some(path.as_str()) {
-                    self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));
+                    self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&file));
                     #[cfg(feature = "cam")]
-                    crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
+                    crate::cam_sim_saves::set_doc(Some(&file));
                 }
                 self.path = Some(path.clone());
+                if let Some(s) = &mut seen {
+                    s.wrote(&file);
+                }
+                self.seen = seen.clone();
                 // what is built of the document as saved is kept for the next session
                 self.saved_keys = self.studio_keys();
                 for r in std::iter::once(&self.result).chain(self.others.values()).cloned().collect::<Vec<_>>() {
                     self.keep_built(&r);
                 }
                 let mut v = json!({"saved": path});
-                if let Some(l) = crate::remote::link_for(std::path::Path::new(&path)) {
+                if let Some(o) = others {
+                    v["note"] = json!(format!("another rCAD on this computer had saved this document without reaching the other computer: that version is in {}", o.display()));
+                }
+                if let Some((l, mut seen)) = crate::remote::link_for(&file).zip(seen) {
                     // a working copy of a document on another computer: send it back
                     let force = a.get("overwrite_remote").and_then(|o| o.as_bool()).unwrap_or(false);
                     let server = crate::remote::load_server().ok_or_else(|| format!("saved {path} here, but no computer is paired to send it to {}", l.host))?;
                     let c = crate::remote::Client::connect(&server).map_err(|e| format!("saved {path} here, but can't reach {}: {e}", l.host))?;
-                    match crate::remote::push(&c, std::path::Path::new(&path), force.then_some("*")) {
-                        Ok(p) => v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats, "cache_entries_sent": p.cache_sent}),
+                    let sent = if force { crate::remote::push(&c, &file, Some("*")) } else { crate::remote::push_seen(&c, &file, &seen) };
+                    match sent {
+                        Ok(p) => {
+                            seen.etag = p.etag.clone();
+                            self.seen = Some(seen);
+                            v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats, "cache_entries_sent": p.cache_sent});
+                        }
                         Err(crate::remote::SaveError::Stale(_)) => {
+                            let kept = crate::remote::set_aside(&file).map(|p| format!("your version is in {}", p.display())).unwrap_or_else(|e| format!("your version is still only in the working copy ({e})"));
                             return Err(format!(
-                                "saved {path} here, but {} changed {} since it was opened, so it wasn't sent: open_document the remote one again (dropping these changes), save_document with overwrite_remote: true (dropping theirs), or save_document to another path",
-                                l.host, l.remote_path
+                                "not sent: {} changed on {} since it was opened; {kept}. open_document the remote one again and redo your change on it, save_document with overwrite_remote: true (dropping theirs), or save_document to another path",
+                                l.remote_path, l.host
                             ));
                         }
                         Err(e) => return Err(format!("saved {path} here, but it wasn't sent to {}: {e}", l.host)),
@@ -2511,7 +2541,7 @@ pub fn mcp_main() {
         client = h.client;
         pending = h.pending;
         let what = match (&mut s, &h.document) {
-            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys).unwrap_or_else(|e| {
+            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()).unwrap_or_else(|e| {
                 // keep what would have been lost where the agent can get it back
                 let keep = std::env::temp_dir().join(format!("rcad-mcp-unsaved-{}.json", std::process::id()));
                 let kept = std::fs::write(&keep, doc).map(|_| format!("; it is kept in {}", keep.display())).unwrap_or_default();
@@ -2670,6 +2700,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
         path,
         studio,
         saved_keys,
+        seen: s.as_ref().and_then(|s| s.seen.clone()),
         tools_hash: restart::stable_hash(&tools().to_string()),
     };
     let file = match restart::write_handoff(&h) {
@@ -2693,7 +2724,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
     if had_session {
         let mut fresh = Session::new();
         if let Some(d) = &h.document {
-            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys) {
+            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()) {
                 *note = Some(format!("rcad couldn't switch to a new build and lost the open document ({e})"));
             }
         }
