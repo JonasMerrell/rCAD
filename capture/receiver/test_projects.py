@@ -8,6 +8,7 @@ import gzip
 import http.client
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -584,6 +585,14 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/machines"), (200, {"machines": [{"id": "DMC2", "etag": "ab"}]}))
         self.assertEqual(self.req("GET", "/api/machines/DMC2%202", raw=True), (200, "PK machine"))
         self.assertEqual(seen[-1], ("GET", "/api/machines/DMC2%202"))
+        # an upload cut short never reaches rcad serve
+        n = len(seen)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall(b"PUT /api/machines/DMC2 HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 90\r\n\r\nPK ne")
+        s.shutdown(socket.SHUT_WR)
+        self.assertIn(b"short body 5/90", s.makefile("rb").read())
+        s.close()
+        self.assertEqual(len(seen), n)
         st, res = put("/api/machines/DMC2", b"PK new", {"If-Match": '"ab"'})
         self.assertEqual((st, res), (200, {"id": "DMC2", "etag": "cd"}))
         self.assertEqual(seen[-1], ("PUT", "/api/machines/DMC2", '"ab"', None, b"PK new"))
@@ -793,6 +802,16 @@ class ProjectsTest(unittest.TestCase):
         self.req("POST", f"/api/jobs/{res['job']}/stop", {})
         self.wait_job(res["job"])
         self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith(".rcad-upload")], [])
+
+    def test_a_damaged_chat_file_doesnt_hide_the_documents(self):
+        d = os.path.join(self.projects_dir, "Bracket", ".rcad-chats")
+        os.makedirs(d)
+        for name, text in (("a", "[1]"), ("b", "null"), ("c", '{"document": "bracket.json", "id": "c", "lines": [null, {"kind": "user"}]}')):
+            with open(os.path.join(d, name + ".json"), "w") as f:
+                f.write(text)
+        doc = self.doc()[0]
+        self.assertEqual(doc["chats"], 1)
+        self.assertEqual(self.req("GET", f"/api/doc/{doc['id']}/chats/a")[0], 404)
 
     def test_rollback_bar(self):
         did = self.doc()[0]["id"]

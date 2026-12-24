@@ -729,7 +729,12 @@ class Projects:
 
     def list_docs(self, auth=None):
         seen = {}
-        docs = [self.summary(i, rel, p, seen) for i, rel, p in self.scan()]
+        docs = []
+        for i, rel, p in self.scan():
+            try:
+                docs.append(self.summary(i, rel, p, seen))
+            except FileNotFoundError:
+                pass  # moved or deleted since the scan
         docs.sort(key=lambda d: -d["modified"])
         out = {"roots": self.roots, "documents": docs, "rcad": bool(self.rcad), "claude": bool(shutil.which("claude"))}
         if self.serve_url:
@@ -1020,9 +1025,9 @@ class Projects:
                     m = json.load(f)
             except (OSError, ValueError):
                 continue
-            if m.get("document") != name:
+            if not isinstance(m, dict) or m.get("document") != name:
                 continue
-            lines = m.get("lines") or []
+            lines = [ln for ln in m.get("lines") or [] if isinstance(ln, dict)]
             out.append({"id": m.get("id"), "title": m.get("title"), "updated": m.get("updated"), "created": m.get("created"),
                         "model": m.get("model"), "requests": sum(1 for ln in lines if ln.get("kind") == "user")})
         out.sort(key=lambda c: -(c.get("updated") or 0))
@@ -1038,7 +1043,7 @@ class Projects:
                 m = json.load(f)
         except (OSError, ValueError):
             return None
-        return m if m.get("document") == os.path.basename(path) else None
+        return m if isinstance(m, dict) and m.get("document") == os.path.basename(path) else None
 
     def start_chat(self, did, body):
         path = self.resolve(did)
@@ -2554,6 +2559,10 @@ def handle_put(h, p, projects):
             h.send_json(413 if n > 0 else 411, {"error": "bad size"})
             return True
         data = h.rfile.read(n)
+        if len(data) < n:
+            h.close_connection = True
+            h.send_json(400, {"error": f"short body {len(data)}/{n}"})
+            return True
         heads = {k: h.headers.get(k) for k in ("If-Match", "If-None-Match", "X-Rcad-Client", "Content-Type")}
         code, r = projects.to_serve("PUT", h.path, h.headers.get("Authorization"), raw=data, headers=heads, timeout=120)
         if code is None:
