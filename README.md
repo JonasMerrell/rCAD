@@ -204,7 +204,8 @@ tolerances, GD&T frames and datums, BOM tables and a title block, exported to PD
   target ([docs/cutting-model.md](docs/cutting-model.md)).
 - **Output:** G-code for GRBL, LinuxCNC, Fanuc, Mach3 and **rcnc**. The rcnc post adds probing (touch
   plate or tool setter after a tool change), Find stock from a saved vise location, audio
-  recording and a guard check. **Send to rcnc** loads the program, its tools and its setup sheet
+  recording and a guard check. A program is simulated before it is saved, and isn't saved when
+  that finds a problem (only as a copy marked UNSAFE, if you ask for one). **Send to rcnc** loads the program, its tools and its setup sheet
   into the controller.
 - **Two-station part jobs:** `plan_part_job` builds op 1 and op 2 in a two-station vise from the part
   and the measured blank, with first, cycle and last programs ([docs/part-job.md](docs/part-job.md)).

@@ -49,7 +49,9 @@ the program), which Claude Code picks up when it runs in that folder; it starts
 
 - Positions (sketch points, refs) are millimetres. Feature values such as
   `depth` are expressions in document units (mm by default) and may use
-  variables, e.g. `"w / 2"`.
+  variables, e.g. `"w / 2"`. `round`, `floor` and `ceil` work in document units
+  too: in an inch document `ceil(w)` goes up to a whole inch, however `w` was
+  written; `(ceil(w)) mm` goes up to a whole millimetre.
 - Every change rebuilds the model. Results report each part's volume, area,
   bounding box and centroid, plus any feature errors.
 - Geometry is referenced by refs: JSON objects such as
@@ -102,18 +104,37 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   `new_errors`, MCP marks it `isError`, and `run` counts the step as failed.
   Pass `"rollback": true` to undo the whole call instead. A call that fails
   outright changes nothing.
+- A feature that builds but probably isn't what was meant is in `warnings` with
+  `"kind": "note"`, the feature and a message: a cut that removes nothing or a
+  whole part, a split whose plane misses. It isn't an error.
   A sketch whose constraints can't all be met counts as failing too (it keeps its
   earlier shape).
   A `batch` that stopped at a failing call (`stopped_at`) counts as failed; the
   calls before it stay.
-- `notes` in the result of `add_feature` or `edit_feature` names params that
-  have no effect as the feature is set, e.g. a revolve's `angle` with mode `full`.
+- A param that only counts in another mode sets that mode when the call gives none: a
+  revolve's `angle` makes it mode `one`, a hole's `depth` blind (`through` false), `cb_*` or
+  `cs_*` a counterbore or countersink, an extrude's `up_to` ends it there and `depth2` adds
+  the second direction, a chamfer's `distance2` or `angle` its mode, a fillet's `end_radius`
+  makes it variable, a plane's or transform's `angle` its mode. `notes` in the result says so.
+  A mode you give is never changed, nor one an existing feature was already set to by
+  `edit_feature`: `notes` then names the params that have no effect, e.g. a revolve's `angle`
+  with mode `full`.
 - Output paths are relative to the working directory, and missing folders are
   created. Input files (`import_file`, `open_document`, images) given as
   relative paths are looked for in the working directory and then, for `run`,
   next to the script. Errors about files name the path.
 - Results are compact JSON; `describe` shows an imported file's size and hash
   instead of its contents.
+
+## Files that changed since they were opened
+
+A save never silently replaces what something else wrote to a document's file: another
+rCAD window, another agent, a GitHub sync or git by hand. The window asks: save mine as a
+copy, overwrite, reload or cancel. `save_document` fails and writes nothing; the document
+stays open as it is, so save it to another path, open the file again and redo the change
+there. `"overwrite_changed": true` replaces the file, only when the user says so. Only a
+change of content counts, and only in files this session opened or saved: a save to any
+other path writes the file as before.
 
 ## Documents on another computer
 
@@ -169,6 +190,8 @@ https://github.com/JonasMerrell/rcad-plugins (Gridfinity, Honeycomb Storage Wall
 
 - A plugin provides nothing until it is trusted. Pass `trust: true` only when the user agreed to
   the permissions it asks for (`files`, `network`, `process`); feature-only plugins ask for none.
+  Installed or updated from another source than the trusted copy came from, it has to be trusted
+  again: the result's `note` names both sources, and it is the user's decision again.
 - A plugin feature is used like any custom feature, by name; the document gets its own copy of the
   script (with the plugin's id and version), so it rebuilds where the plugin isn't installed.
   `plugins` lists `document_updates` when the installed plugin's copy differs;
@@ -244,7 +267,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `ray_cast` / `classify_points` | surface crossings along rays; whether points are in, on or out of the parts |
 | `list_geometry` | faces and edges with refs, normals, lengths, circle centres; filter by type, box, normal or planar |
 | `render` | shaded PNG from any standard or iso view (`iso_front_left`, `iso_back_right`, …) or a `direction`; sketches used by features are hidden unless `sketches: "all"` |
-| `export` | STEP, IGES, STL (binary unless `ascii: true`), OBJ; with `assembly`, that assembly as STEP, and `single_body: true` fuses its parts into one solid (falls back to one compound, with a `note`) |
+| `export` | STEP, IGES, STL (binary unless `ascii: true`; within 0.01 mm of the part either way), OBJ; with `assembly`, that assembly as STEP, and `single_body: true` fuses its parts into one solid (falls back to one compound, with a `note`) |
 | `define_custom_feature` | scripted feature types (Rhai): parameters + selection in, solids out; use with `add_feature` kind `custom` |
 | `plugins` / `plugin_install` / `plugin_manage` | installed plugins (features, commands, exporters, permissions), the plugin index; install from the index, a git URL, a .zip or a folder; enable, disable, trust, remove, update |
 | `plugin_run` / `plugin_update_document` | run a plugin's command on the document or an exporter to a file; take the installed plugin's copy of its features into the document |
@@ -258,7 +281,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `simulate_gcode` | run a 3D printer's G-code on its own assembly through its Klipper config and macros (homing, probe, Z tilt, bed mesh, Trad Rack toolchanges, arcs, offsets): every move swept exactly for parts colliding, the toolhead or gantry hitting the part being printed (non-planar), mates driven past their limits, Klipper's own errors; print time; PNGs of each problem. See docs/gcode-simulation.md |
 | `note` | pin a note to a face of a Part Studio (add with a point and text), or edit / delete one; the user's notes come with every request and describe lists them |
 | `export_web` | an interactive 3D page (.html, opens in a browser) of an assembly, its slider/cylindrical/revolute mates moving within their limits and gear/rack relations following, or of a Part Studio's parts; `max_triangles` thins the meshes for phones and very big assemblies |
-| `create_drawing` / `drawing_add` / `drawing_info` / `render_drawing` | Drawing tabs: views, auto or explicit dimensions (linear, radius, diameter, angle), notes, GD&T frames and datums, BOM tables, more sheets |
+| `create_drawing` / `drawing_add` / `drawing_info` / `render_drawing` | Drawing tabs: views, auto or explicit dimensions (linear, radius, diameter, angle; tolerances ±, plus/minus or `deviations` with both limits on one side, true model sizes on isometric views), notes, GD&T frames and datums, BOM tables, more sheets |
 | `export_drawing` | PDF (all sheets)/SVG/DXF/PNG of a Drawing tab, or a quick four-view sheet of the active Part Studio |
 | `create_cam` / `edit_cam` | Manufacture tabs (setups): Part Studio, bodies, up direction (`orient`, plus a 3+2 `tilt`, or an `axis` to point at the spindle), `min_rpm` for high-speed spindles, stock margins or size, material, work zero, clearance, post, machine preset or limits, `arcs`, `fixtures` (clamp boxes the toolpaths lift over), `probe` (touch plate or tool setter after each tool change), `post_text` (your own start, tool-change and end G-code), `rcnc` (for the rcnc post: `require_guard`, `record_audio`, `speed_dwell` (3 s in air after each speed change by default), a `stock_note` line, and `vise` left/right for Find stock from rcnc's saved vise location, `VISE=` with `JAWAT=` from the fixed-jaw fixture), `vise` (`station` of the machine model's vise, optional `width`, `shim` and `shims`: the jaws and shims become fixtures, `on_table`, fixture clearance and rcnc `VISE=` follow, and the simulation closes the model's moving jaw on the work), `coolant` (auto: flood on metal), `save_machine` (keep the machine settings for new setups, which otherwise start from the document's last setup); `follows` starts a setup from the stock an earlier one leaves (the part re-clamped another side up); `feed_schedule` (and per op in `cam_op`) sets roughing feeds move by move from the simulated cut to a power target (docs/cutting-model.md, Feed scheduling) |
 | `cam_tool_library` / `cam_tool` | search the preset tool library; add a preset or a tool by kind with overrides (including a holder preset or outline), edit or delete tools |
@@ -271,13 +294,14 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `cam_op` / `cam_info` | add, edit, reorder or delete operations (2.5D, plus 3D adaptive, parallel, waterline, scallop, pencil and deburr, and trace / vcarve on the Part Studio's `sketches`; a 3D finish's `boundary` sketches keep its tool centre inside them; `rest` to cut only what is left); toolpath stats, cycle time and warnings |
 | `cam_machine` | the machine file (docs/machines.md): `list`; `export` one `.rcadmachine` file with its geometry, variants, vise stations, settings and tools, `import` one (`id`, `replace`); `take_settings` / `take_tools` from a setup into it; and the mill's own geometry: `import` a STEP assembly of the machine (parts named "X axis", "Base", … are put on those axes; the spindle, table and travel are guessed), fix what carries each part (`carriers`), `rides`, `travel`, `spindle`, `table`, `holders`, `vise` (its stations: fixed jaw face and side, ledge height, grip, the moving jaw's parts and the grid they move on), `move` (parts out of place in the CAD); `cam` makes it that setup's machine with `on_table` placing the work on the table |
 | `simulate_cam` / `render_cam` | material removal simulation with crash detection and the cycle time split into cutting, air cutting, rapids and between operations (`air_time`; rapids into stock, shank/holder hits, gouges; with a machine model also the head, column and table against each other, the stock, the part and the fixtures, the tool against the table, and moves beyond the travel; a chamfer pass wider than the machine's `max_chamfer_cut`, 0.75 mm by default), optional PNG; toolpath render. `simulate_cam` `detail` is the high-detail simulation instead: what the setup and those it follows leave, every move swept exactly, in a `box` at micrometres, compared with the design (largest cut-in and stock left, where and by which operation, per-face deviation in µm; PNG coloured by deviation or operation); `verify_gcode` `detail` does the same on a posted program; see docs/hd-simulation.md |
-| `export_gcode` | G-code for GRBL, LinuxCNC, Fanuc or Mach3 |
+| `export_gcode` | G-code for GRBL, LinuxCNC, Fanuc or Mach3, simulated first and refused, with the reasons, when that finds a problem (`allow_problems` writes a copy marked UNSAFE). The editor's *G-code* button does the same. GRBL programs ask the operator to zero Z again at each tool change |
 | `compare_gcode` | two G-code files side by side, operation by operation (paired by work offset and name): identical, same path with other moves or feeds, or how far the cutting paths stray from each other and where; plus the tool changes, speeds, dwells, stops, messages and `(RCNC …)` probing lines that differ, and the header (tools, stick-outs, stations). For checking a re-post against the program that was cut |
-| `create_simulation` / `edit_simulation` | Simulation tabs: linear elastic static, modal or transient analysis with a material (or each part's own, bonded where parts touch), `loss_factors`, element size, Fixed/Roller supports and Force/Pressure/Gravity loads on face refs (`at` and `radius` for a small impact patch); with no supports, modal and transient are free-free. `analysis: "flow"` with `flow` is a CFD study of air or water (GPU lattice Boltzmann, docs/cfd.md): `external` (a wind tunnel round the parts at `wind`) or `internal` (inside them: close each opening with a lid and pick its inner face), openings on face refs (velocity, flow rate, pressure outlet, fan curve); solve gives the flow through each opening, forces (drag), the fastest speed; `render_simulation` draws speed or pressure slices; results are kept on disk |
+| `create_simulation` / `edit_simulation` | Simulation tabs: linear elastic static, modal or transient analysis with a material (or each part's own); parts that touch, to within 0.01 mm, are bonded, parts with a gap between them are not and each need holding, `loss_factors`, element size, Fixed/Roller supports and Force/Pressure/Gravity loads on face refs (`at` and `radius` for a small impact patch); with no supports, modal and transient are free-free. `analysis: "flow"` with `flow` is a CFD study of air or water (GPU lattice Boltzmann, docs/cfd.md): `external` (a wind tunnel round the parts at `wind`) or `internal` (inside them: close each opening with a lid and pick its inner face), openings on face refs (velocity, flow rate, pressure outlet, fan curve); solve gives the flow through each opening, forces (drag), the fastest speed; `render_simulation` draws speed or pressure slices; results are kept on disk |
 | `solve_simulation` / `render_simulation` | mesh and solve: max stress, deflection, factor of safety, reactions; natural frequencies, each mode's loss factor and 60 dB decay time; peak response over time; colour-map PNG on the deformed shape. Progress goes to stderr. Support and load faces are checked when the simulation is created or edited |
 | `export_simulation_web` | save a Simulation tab's result as a self-contained HTML page: the part coloured by stress, displacement or factor of safety with a deformation slider, mode shapes swinging, a transient response playing over time, tap to read a value |
 | `create_pcb` / `pcb_edit` | PCB tabs: a schematic and a two-layer board (size or outline, thickness, mask colour, design rules); `pcb_edit` also places parts (`at`, `rot`, `side`), adds schematic wires and labels, mounting holes and copper pours, clears routing and lays parts out (`auto_place`) |
 | `pcb_add_parts` / `pcb_connect` | parts from the symbol library with their footprints; nets by pin (`{"GND": ["U1.1", "C1.2"]}`, pins by number or by name), drawn as wire stubs with labels and power/ground ports |
+| `pcb_library` | the PCB's own footprints and symbols: import KiCad files, generate IPC-7351 footprints, and `pads`: slotted holes, non-plated holes and solder paste (off, a margin, or windows) on their pads |
 | `pcb_route` / `check_pcb` | the autorouter (two layers, vias) or tracks and vias by hand; the design rule check |
 | `pcb_traces` | the trace solver: per net, track resistance and voltage drop, IPC-2221 heating and the width its current needs, impedance and the width its target needs; or a calculator for one track (current capacity, rise, resistance, microstrip/stripline Z0 and differential impedance, widths for a target). `pcb_edit` `copper_oz`, `er` and `rules.temp_rise` set the stackup and heating rule |
 | `pcb_info` / `render_pcb` | parts with their pads, positions and nets, the netlist and airwires; PNG of the board or the schematic |
@@ -300,7 +324,10 @@ face or circular edge mates on its axis. `drawing_info` lists each view's
 corner points, straight lines and circles in view coordinates, ready to pass to
 `dimension` items. Dimensions and mate connectors remember the model edge or
 face they were placed on and follow it when the Part Studio is rebuilt; a
-dimension whose edge is gone is shown as dangling, a mate as failed.
+dimension whose edge is gone is shown as dangling, a mate as failed. A dimension
+knows its edge by name, not number, so it never moves on to another one (imported
+parts have no names: there the number is followed). On an isometric view a dimension
+says what the model measures, and one without a true size there is refused.
 `examples/assembly-drawing.json` walks through all of it, and
 `examples/cam-plate.json` machines a plate (face, pocket, drill, thread mill,
 chamfer, contour with tabs), simulates it and writes G-code.

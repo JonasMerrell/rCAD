@@ -248,6 +248,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         ("open_document", "path") => t("string", "the .json document to open"),
         ("open_document", "remote") => t("string", "instead of path: a document on the paired computer, by its path there, '<project>/<file>.json' or its id"),
         ("save_document", "overwrite_remote") => t("boolean", "send a remote document's working copy back even if it changed over there since it was opened (drops those changes)"),
+        ("save_document", "overwrite_changed") => t("boolean", "replace a local file even if something else wrote it since it was opened or saved here (drops what is in it; the user's decision)"),
         ("save_document", "path") => out_path("where to save the .json document (default where it was opened or last saved)"),
         ("set_variable", "name") => t("string", "variable name: a letter or _, then letters, digits or _"),
         ("set_variable", "expr") => json!({"type": ["string", "number"], "description": "value: a number or an expression of earlier variables, e.g. '40', 'w / 2', '1 in'"}),
@@ -266,7 +267,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
                 "radius": json!({"type": "number", "exclusiveMinimum": 0, "description": "circle / polygon radius, mm"}),
                 "start": xy("arc start (counter-clockwise from start to end)"), "end": xy("arc end"),
                 "major_end": xy("end of the ellipse's major axis"), "minor_radius": json!({"type": "number", "exclusiveMinimum": 0, "description": "ellipse minor radius"}),
-                "start_angle": t("number", "elliptical arc start, degrees from the major axis"), "end_angle": t("number", "elliptical arc end, degrees"),
+                "start_angle": t("number", "elliptical arc start, degrees from the major axis (counter-clockwise from start to end)"), "end_angle": t("number", "elliptical arc end, degrees"),
                 "sides": json!({"type": "integer", "minimum": 3, "description": "polygon sides (default 6)"}),
                 "text": t("string", "text to write"), "height": json!({"type": "number", "exclusiveMinimum": 0, "description": "text height, mm"}),
                 "dims": json!({"oneOf": [
@@ -475,7 +476,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
                 "tolerance": json!({"oneOf": [
                     t("string", "GD&T tolerance like 'Ø0.1', or the title block's general tolerance"),
                     t("number", "dimension: ± value"),
-                    obj(json!({"plus": t("number", "upper deviation"), "minus": t("number", "lower deviation"), "upper": t("number", "same as plus"), "lower": t("number", "same as minus"), "limits": t("boolean", "show limit sizes")}), &[], "dimension: deviations")
+                    obj(json!({"plus": t("number", "upper deviation"), "minus": t("number", "lower deviation, how far below the size (0.05 and -0.05 are both −0.05)"), "deviations": json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[upper, lower], each with its own sign: [0.03, 0.01] is +0.03/+0.01, [-0.01, -0.03] is −0.01/−0.03 (instead of plus and minus)"}), "upper": t("number", "same as plus"), "lower": t("number", "same as minus"), "limits": t("boolean", "show limit sizes")}), &[], "dimension: deviations")
                 ], "description": "tolerance"}),
                 "text": t("string", "note text"), "datums": t("string", "GD&T datums, e.g. 'A B'"), "leader": xy("leader end, sheet mm"),
                 "part": t("string", "title block: part name"), "part_no": t("string", "title block: part number"), "material": t("string", "title block: material"), "stock": t("string", "title block: raw stock under the material (default the part's stock size; none leaves it out)"),

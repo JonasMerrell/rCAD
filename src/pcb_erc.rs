@@ -278,7 +278,7 @@ pub fn erc(p: &Pcb, nl: &Netlist) -> Vec<Issue> {
     for n in nl.nets.iter().filter(|n| n.pins.len() > 1) {
         for (i, num) in &n.pins {
             let a = &p.parts[*i];
-            if pcb_lib::footprint(&a.footprint).is_some_and(|f| !f.pads.iter().any(|x| &x.num == num)) {
+            if pcb_lib::footprint(&a.footprint).is_some_and(|f| !f.copper_pads().any(|x| &x.num == num)) {
                 out.push(Issue::new("erc_footprint", a.sch, true, format!("{} pin {num} ({}) has no pad on footprint {}", a.reference, n.name, a.footprint)));
             }
         }

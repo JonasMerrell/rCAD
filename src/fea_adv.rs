@@ -236,6 +236,42 @@ fn to_crackh3d(mesh: &Mesh) -> crackh3d_fe::mesh_data::Mesh {
     crackh3d_fe::mesh_data::Mesh { points: mesh.nodes.iter().map(|p| p.to_array()).collect(), blocks: vec![block], ..Default::default() }
 }
 
+/// A point on a part of the mesh that no boundary condition holds, by itself or through a remote point or a
+/// periodic pair that ties it to a held one.
+fn adrift(mesh: &Mesh, problem: &FeProblem) -> Option<DVec3> {
+    let comps = crate::fea_solve::components(mesh);
+    let of = |facets: &[SurfFacet]| -> Vec<u32> {
+        let mut v: Vec<u32> = facets.iter().flat_map(|f| if let SurfFacet::Tri6(n) = f { n.to_vec() } else { vec![] }).map(|n| comps[n]).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    // (parts tied together, whether held)
+    let mut sets: Vec<(Vec<u32>, bool)> = vec![];
+    for b in &problem.bcs {
+        let (parts, holds) = (of(&b.facets), b.kind.constrains());
+        if matches!(b.kind, BcKind::RemoteRigid { .. }) {
+            sets.push((parts, holds));
+        } else {
+            sets.extend(parts.into_iter().map(|c| (vec![c], holds)));
+        }
+    }
+    sets.extend(problem.periodic.iter().map(|p| ([of(&p.leader), of(&p.follower)].concat(), false)));
+    let mut held: std::collections::HashSet<u32> = sets.iter().filter(|s| s.1).flat_map(|s| s.0.iter().copied()).collect();
+    loop {
+        let n = held.len();
+        for (parts, _) in &sets {
+            if parts.iter().any(|c| held.contains(c)) {
+                held.extend(parts);
+            }
+        }
+        if held.len() == n {
+            break;
+        }
+    }
+    mesh.tets.iter().map(|t| t[0] as usize).find(|v| !held.contains(&comps[*v])).map(|v| mesh.nodes[v])
+}
+
 /// Solve an advanced study on a mesh (static, linear elastic). `warnings` gains the run's notes.
 pub fn run(study: &Study, input: &Input, mesh: Arc<Mesh>, progress: &dyn Fn(&str, f32), warnings: &mut Vec<String>) -> Result<Outcome, String> {
     let adv = &study.advanced;
@@ -311,6 +347,13 @@ pub fn run(study: &Study, input: &Input, mesh: Arc<Mesh>, progress: &dyn Fn(&str
     }
     if problem.bcs.iter().all(|b| !b.kind.constrains()) {
         return Err("Add a boundary condition that holds the part (Fixed, Displacement, Symmetry, Spring or a Remote (rigid) with a prescribed motion)".into());
+    }
+    if let Some(p) = adrift(&mesh, &problem) {
+        let gap = crate::fea::gap_note(input, p);
+        return Err(format!(
+            "Nothing holds the part at ({:.1}, {:.1}, {:.1}): no boundary condition holds it and it doesn't touch a part that is held (only parts that touch are bonded){gap}. Hold it, make the parts touch, or leave it out of the study",
+            p.x, p.y, p.z
+        ));
     }
     progress("Solving (crackh3d)", 0.3);
     let cm = to_crackh3d(&mesh);

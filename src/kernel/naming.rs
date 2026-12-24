@@ -17,7 +17,7 @@
 use glam::{DVec2, DVec3};
 use opencascade::primitives::{Edge, Face, Shape};
 
-use super::{prof, face_distance, face_geom, face_tris, mesh_faces, polyline_distance, unique_edges, unique_faces, v3, Model, R};
+use super::{prof, face_distance, face_geom, face_tris, mesh_faces, polyline_distance, unique_edges, unique_faces, v3, EdgeFaces, Model, R};
 use crate::doc::{FaceName, FeatId, Ref, RefUpdate, TopoName};
 use crate::occ;
 
@@ -118,6 +118,11 @@ fn find_surf(f: &Face) -> Option<Surf> {
     Some(Surf { kind: q.kind, axis: q.axis, at: q.point, normal: q.normal, lo: lo - DVec3::splat(pad), hi: hi + DVec3::splat(pad), pad })
 }
 
+/// Whether a face is on a plane (as its surface has it: not a free-form one that happens to be flat).
+pub fn is_plane(f: &Face) -> bool {
+    surf_of(f).is_some_and(|s| s.kind == PLANE)
+}
+
 /// Whether `p` (on the face's surface) lies inside the face or on its boundary.
 fn contains(f: &Face, p: DVec3) -> bool {
     let s = occ::face_shape(f);
@@ -162,6 +167,13 @@ fn overlap(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
         ba = ba && !off(a, fa, b.at);
     }
     (ab || ba) && same_surface(a, fa, b, fb) && ((ab && contains(fb, a.at)) || (ba && contains(fa, b.at)))
+}
+
+/// Whether two parts touch along a curved face.
+pub fn share_curved_face(a: &Shape, b: &Shape) -> bool {
+    let curved = |s: &Shape| -> Vec<(Surf, Face)> { unique_faces(s).into_iter().filter_map(|f| surf_of(&f).map(|x| (x, f))).filter(|x| x.0.kind != PLANE).collect() };
+    let fa = curved(a);
+    curved(b).iter().any(|(s, f)| fa.iter().any(|(t, g)| overlap(s, f, t, g)))
 }
 
 /// The edge's middle as the display mesh measures it (the editor finds picked edges by this point).
@@ -218,6 +230,76 @@ fn fmt_point(p: DVec3) -> String {
     format!("[{:.3}, {:.3}, {:.3}]", p.x, p.y, p.z)
 }
 
+/// The name, in a section view, of the face the cutting plane made.
+pub const CUT: &str = "cut";
+
+/// What the edges of `shape` (in the order of `unique_edges`) are called: the names of the faces each is
+/// between and runs into. `cut` is a section's plane (a point and its normal). The faces get triangles, so
+/// give it a copy nothing else uses.
+pub fn edge_names(shape: &Shape, named: &[Named], cut: Option<(DVec3, DVec3)>) -> Vec<Option<EdgeFaces>> {
+    let _p = prof::scope("naming");
+    let faces = unique_faces(shape);
+    // (as many as a rebuild names)
+    if faces.len() > 600 || named.is_empty() {
+        return vec![];
+    }
+    mesh_faces(&faces);
+    let names: Vec<Vec<FaceName>> = faces
+        .iter()
+        .map(|f| {
+            let Some(s) = find_surf(f) else { return vec![] };
+            if let Some((p, d)) = cut {
+                if s.kind == PLANE && s.normal.dot(d) > 0.999 && (s.at - p).dot(d).abs() < 1e-4 {
+                    return vec![FaceName { feature: 0, role: CUT.into(), n: 0 }];
+                }
+            }
+            // a fillet's place in its feature's list is no name to keep: it moves on to another edge
+            let mut on: Vec<&Named> = named.iter().filter(|m| (!matches!(m.name.role.as_str(), "fillet" | "chamfer") || m.name.n >= KEYED) && overlap(&s, f, &m.surf, &m.face)).collect();
+            // where two parts touch, a part's own face is the one that faces the same way
+            on.sort_by_key(|m| s.kind == PLANE && m.surf.normal.dot(s.normal) < 0.0);
+            let mut out: Vec<FaceName> = vec![];
+            for m in on {
+                if !out.contains(&m.name) {
+                    out.push(m.name.clone());
+                }
+            }
+            out
+        })
+        .collect();
+    let adj = occ::edge_faces(shape);
+    let ends: Vec<Option<[DVec3; 2]>> = unique_edges(shape)
+        .iter()
+        .map(|e| {
+            let pts: Vec<DVec3> = e.approximation_segments().collect();
+            Some([*pts.first()?, *pts.last()?])
+        })
+        .collect();
+    (0..ends.len())
+        .map(|i| {
+            let [a, b] = adj.get(i)?[..] else { return None };
+            if names[a].is_empty() || names[b].is_empty() {
+                return None;
+            }
+            // the other faces around an end of it
+            let around = |p: DVec3| {
+                let mut out: Vec<FaceName> = vec![];
+                for (e, fs) in ends.iter().zip(&adj) {
+                    if e.is_some_and(|e| e.iter().any(|q| q.distance(p) < TOL)) {
+                        for n in fs.iter().filter(|f| **f != a && **f != b).flat_map(|f| &names[*f]) {
+                            if !out.contains(n) {
+                                out.push(n.clone());
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let [p, q] = ends[i]?;
+            Some(EdgeFaces { sides: [names[a].clone(), names[b].clone()], ends: [around(p), around(q)] })
+        })
+        .collect()
+}
+
 impl Model<'_> {
     fn add_named(&mut self, fid: FeatId, face: &Face, role: &str, n: u64) {
         if let Some(surf) = surf_of(face) {
@@ -226,16 +308,22 @@ impl Model<'_> {
     }
 
     /// Name the faces of an extruded tool: the caps across `dir` are "start" and "end",
-    /// the rest are "side" faces named after the sketch curve they were swept from.
-    pub(super) fn name_prism(&mut self, fid: FeatId, tool: &Shape, dir: DVec3, sketch: Option<FeatId>) {
+    /// the rest are "side" faces named after the sketch curve they were swept from. `end`: the curved face it
+    /// goes up to, whose shape its "end" has.
+    pub(super) fn name_prism(&mut self, fid: FeatId, tool: &Shape, dir: DVec3, sketch: Option<FeatId>, end: Option<&Face>) {
         let _p = prof::scope("naming");
         let sk = sketch.and_then(|id| self.sketch(id).ok().map(|(s, fr)| (s.clone(), fr)));
         let curves = sk.as_ref().map(|(sk, _)| Curves::new(sk));
         let mut caps = vec![];
         let faces = unique_faces(tool);
         mesh_faces(&faces);
+        let end = end.and_then(|f| surf_of(f).map(|s| (s, f)));
         for f in faces {
             let Some(s) = surf_of(&f) else { continue };
+            if end.as_ref().is_some_and(|(e, ef)| same_surface(&s, &f, e, ef)) {
+                self.add_named(fid, &f, "end", 0);
+                continue;
+            }
             if s.kind == PLANE && s.normal.dot(dir).abs() > 1.0 - 1e-6 {
                 caps.push((s.at.dot(dir), f));
             } else if let (Some((_, fr)), Some(curves)) = (&sk, &curves) {
@@ -258,9 +346,9 @@ impl Model<'_> {
         }
     }
 
-    pub(super) fn name_extruded(&mut self, fid: FeatId, tools: &[Shape], faces: &[(Face, crate::sketch::Frame)], sketches: &[Option<FeatId>], sign: f64) {
+    pub(super) fn name_extruded(&mut self, fid: FeatId, tools: &[Shape], faces: &[(Face, crate::sketch::Frame)], sketches: &[Option<FeatId>], sign: f64, end: Option<&Face>) {
         for ((t, (_, fr)), sk) in tools.iter().zip(faces).zip(sketches) {
-            self.name_prism(fid, t, fr.normal() * sign, *sk);
+            self.name_prism(fid, t, fr.normal() * sign, *sk, end);
         }
     }
 

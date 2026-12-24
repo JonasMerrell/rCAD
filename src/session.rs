@@ -12,6 +12,7 @@ use egui::{Key, RichText};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{App, ToastKind};
+use crate::disk_files::{DiskFiles, Replace};
 use crate::expr::Units;
 use crate::theme;
 use crate::units_switch::UnitChange;
@@ -40,6 +41,16 @@ pub struct PathPrompt {
     then: Option<PathUse>,
     focus: bool,
     error: Option<String>,
+}
+
+/// The document's file holds a version this window didn't open or save: waiting for the user's choice.
+#[derive(Clone, Debug)]
+pub struct DiskChange {
+    pub path: PathBuf,
+    /// The fingerprint of what is there (what "Overwrite" may replace).
+    pub theirs: String,
+    /// What a sync that brought it in said.
+    pub synced: Option<String>,
 }
 
 /// A workspace before a tab operation, for undoing it.
@@ -88,6 +99,9 @@ pub struct Session {
     /// e.g. in command search, doesn't also answer it).
     confirm_seen: bool,
     allow_close: bool,
+    /// What this window last had of the document files here, and the save (or sync) that met another version.
+    pub disk: DiskFiles,
+    pub disk_change: Option<DiskChange>,
     /// Closing waits for a save still going to another computer, since then.
     closing: Option<Instant>,
     /// The system has no file dialog: use the built-in prompt.
@@ -126,6 +140,8 @@ impl Default for Session {
             after_save: None,
             confirm_seen: false,
             allow_close: false,
+            disk: Default::default(),
+            disk_change: None,
             closing: None,
             no_native_dialog: std::env::var_os("CAD_NO_FILE_DIALOG").is_some(),
             prompt: None,
@@ -175,6 +191,11 @@ fn save_prefs(p: &Prefs) {
 /// Write a file so that it is either the old or the new content, never half of one: write a
 /// temporary file next to it, flush it to disk, then rename it over the original.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_if(path, bytes, |_| Ok(()))
+}
+
+/// `write_atomic`, unless `check` (given the file it would replace) fails right before the rename.
+pub fn write_atomic_if(path: &Path, bytes: &[u8], check: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     use std::io::Write;
     // through a symlink to the file it points at
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -190,6 +211,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if let Ok(m) = std::fs::metadata(&path) {
             let _ = std::fs::set_permissions(&tmp, m.permissions());
         }
+        check(&path)?;
         std::fs::rename(&tmp, &path)
     })();
     if res.is_err() {
@@ -263,6 +285,7 @@ pub fn leftover_autosaves() -> Vec<PathBuf> {
 fn remove_autosave(file: &Path) {
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_file(file.with_extension("path"));
+    let _ = std::fs::remove_file(file.with_extension("seen"));
 }
 
 fn file_name(p: &Path) -> String {
@@ -401,6 +424,12 @@ impl App {
         let _ = std::fs::create_dir_all(file.parent().unwrap());
         let ok = serde_json::to_string_pretty(&ws).ok().map(|j| write_atomic(&file, j.as_bytes()).is_ok()).unwrap_or(false);
         let _ = std::fs::write(file.with_extension("path"), self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+        // the version of the file the work was made from, for its first save after it is recovered
+        let seen = self.path.as_ref().and_then(|p| self.session.disk.known(p));
+        let _ = match seen {
+            Some(s) => std::fs::write(file.with_extension("seen"), s),
+            None => std::fs::remove_file(file.with_extension("seen")),
+        };
         if !ok {
             log::warn!("could not write the autosave {}", file.display());
         }
@@ -488,6 +517,7 @@ impl App {
 
     /// Called after a save: carries on with what the save was for.
     pub fn saved_ok(&mut self, p: &Path) {
+        self.session.disk_change = None;
         self.mark_saved();
         crate::home::touch(self, p);
         if let Some(next) = self.session.after_save.take() {
@@ -711,7 +741,12 @@ pub fn windows(app: &mut App, ctx: &egui::Context) {
     if app.session.allow_close {
         close_when_sent(app, ctx);
     }
-    if let Some(p) = app.session.confirm.clone() {
+    if app.session.disk_change.is_some() {
+        // (a path being typed for the copy comes first)
+        if app.session.prompt.is_none() {
+            disk_change_window(app, ctx);
+        }
+    } else if let Some(p) = app.session.confirm.clone() {
         save_prompt(app, ctx, p);
     } else {
         app.session.confirm_seen = false;
@@ -813,6 +848,58 @@ fn save_prompt(app: &mut App, ctx: &egui::Context, p: Pending) {
             app.session.after_save = None;
         }
         None => {}
+    }
+}
+
+/// The document's file was changed by something else since it was opened here: overwrite it, save this
+/// version as a copy, or take the file's.
+fn disk_change_window(app: &mut App, ctx: &egui::Context) {
+    let Some(c) = app.session.disk_change.clone() else { return };
+    let name = file_name(&c.path);
+    let mut choice = None;
+    egui::Modal::new(egui::Id::new("disk-change")).show(ctx, |ui| {
+        modal_frame(ui, &format!("“{name}” changed since you opened it"));
+        let who = match &c.synced {
+            Some(m) => format!("{m}, and with it a newer version of {name}."),
+            None => "Another rCAD, an agent or a GitHub sync wrote a newer version of the file.".into(),
+        };
+        ui.label(format!("{who} Your changes here aren't in it, and aren't saved yet."));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("Save mine as a copy…").color(egui::Color32::WHITE)).fill(theme::accent())).on_hover_text("Keep both: yours goes to a file of its own").clicked() {
+                choice = Some(0);
+            }
+            if ui.button("Overwrite").on_hover_text("Save yours over the file; the newer version in it is lost").clicked() {
+                choice = Some(1);
+            }
+            if ui.button("Reload").on_hover_text("Open the file as it is now; your unsaved changes here are lost").clicked() {
+                choice = Some(2);
+            }
+            if ui.button("Cancel").on_hover_text("Keep working here; the next save asks again").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                choice = Some(3);
+            }
+        });
+    });
+    let Some(choice) = choice else { return };
+    app.session.disk_change = None;
+    match choice {
+        0 => {
+            let stem = c.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let names = std::iter::once(format!("{stem} (mine).json")).chain((2..).map(|n| format!("{stem} (mine {n}).json")));
+            let free = names.into_iter().find(|n| !c.path.with_file_name(n).exists()).unwrap_or_default();
+            crate::vcs_ui::save_dropped(app);
+            app.save_as("Save mine as a copy", &free);
+        }
+        1 => app.save_over(c.path, Replace::This(c.theirs)),
+        n => {
+            // what the save was for (closing, opening another document, a commit) is off
+            app.session.after_save = None;
+            crate::vcs_ui::save_dropped(app);
+            if n == 2 {
+                app.session.confirm = None;
+                app.open_path(c.path);
+            }
+        }
     }
 }
 
@@ -991,6 +1078,20 @@ fn recover_prompt(app: &mut App, ctx: &egui::Context) {
                     let when = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
                     if let Some(p) = &orig {
                         crate::remote_ui::document_recovered(app, p, when);
+                    }
+                    if let Some(p) = &orig {
+                        // its first save asks if the file isn't what the work was made from
+                        match std::fs::read_to_string(file.with_extension("seen")) {
+                            Ok(s) => app.session.disk.set(p, s),
+                            // (an autosave from before that was kept: go by the times)
+                            Err(_) => {
+                                let newer = std::fs::metadata(p).and_then(|m| m.modified()).ok().zip(when).is_some_and(|(f, w)| f > w);
+                                match std::fs::read(p) {
+                                    Ok(b) if !newer => app.session.disk.had(p, &b),
+                                    _ => app.session.disk.set(p, String::new()),
+                                }
+                            }
+                        }
                     }
                     app.path = orig;
                     // unsaved until the user saves it

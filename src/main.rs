@@ -43,6 +43,8 @@ mod machine_ui;
 #[cfg(feature = "cam")]
 mod cam_machine_ui;
 #[cfg(feature = "cam")]
+mod cam_save_ui;
+#[cfg(feature = "cam")]
 mod cam_sheet;
 #[cfg(feature = "cam")]
 mod cam_template;
@@ -52,6 +54,8 @@ mod cam_tool_import;
 mod cam_part_job;
 #[cfg(feature = "cam")]
 mod cam_paths;
+#[cfg(feature = "cam")]
+mod cam_export;
 #[cfg(feature = "cam")]
 mod cam_post;
 #[cfg(feature = "cam")]
@@ -98,6 +102,7 @@ mod github_cli;
 #[cfg(feature = "claude")]
 mod claude_ui;
 mod dialog;
+mod disk_files;
 mod doc;
 mod drawing;
 mod drawing_export;
@@ -107,6 +112,8 @@ mod expr;
 mod fea;
 #[cfg(feature = "fea")]
 mod fea_adv;
+#[cfg(feature = "fea")]
+mod fea_contact;
 #[cfg(feature = "fea")]
 mod fea_mesh;
 #[cfg(feature = "fea")]

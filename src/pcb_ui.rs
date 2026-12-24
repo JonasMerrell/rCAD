@@ -1520,6 +1520,103 @@ fn wizard_ui(app: &mut App, ui: &mut Ui, pi: usize) {
     }
 }
 
+/// The hole and solder paste of a library footprint's pads.
+fn pads_ui(ui: &mut Ui, f: &mut pcb_lib::Footprint, part: u64) {
+    use pcb_lib::Paste;
+    egui::CollapsingHeader::new("Holes and paste").id_salt(("pcb-pads", part)).show(ui, |ui| {
+        ui.label(RichText::new(format!("Pads of {}, for every part that uses it", f.name)).color(theme::muted()).size(11.5));
+        let id = egui::Id::new(("pcb-pad-pick", part));
+        let mut k = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(f.pads.len().saturating_sub(1));
+        let name = |i: usize, x: &pcb_lib::Pad| if x.num.is_empty() { format!("no number ({})", i + 1) } else { x.num.clone() };
+        let Some(now) = f.pads.get(k).map(|x| name(k, x)) else { return };
+        row(ui, "Pad", |ui| {
+            egui::ComboBox::from_id_salt("pcb-pad").width(140.0).selected_text(now).height(320.0).show_ui(ui, |ui| {
+                for (i, x) in f.pads.iter().enumerate() {
+                    ui.selectable_value(&mut k, i, name(i, x));
+                }
+            });
+        });
+        ui.data_mut(|d| d.insert_temp(id, k));
+        let x = &mut f.pads[k];
+        let mut next = x.clone();
+        let mm = |ui: &mut Ui, v: &mut f64, lo: f64, hi: f64| ui.add(egui::DragValue::new(v).speed(0.01).range(lo..=hi).max_decimals(3).suffix(" mm"));
+        if x.drill > 0.0 {
+            let mut size = x.slot.unwrap_or([x.drill; 2]);
+            let mut slot = x.slot.is_some();
+            row(ui, "Hole", |ui| {
+                ui.selectable_value(&mut slot, false, "Round");
+                ui.selectable_value(&mut slot, true, "Slot");
+            });
+            if slot != x.slot.is_some() {
+                size = if slot { [x.drill, x.drill * 2.0] } else { [x.drill; 2] };
+            }
+            if slot {
+                row(ui, "Slot x, y", |ui| {
+                    mm(ui, &mut size[0], 0.1, 20.0);
+                    mm(ui, &mut size[1], 0.1, 20.0);
+                });
+            } else {
+                row(ui, "Diameter", |ui| {
+                    mm(ui, &mut size[0], 0.1, 20.0);
+                });
+                size[1] = size[0];
+            }
+            if slot != x.slot.is_some() || size != x.slot.unwrap_or([x.drill; 2]) {
+                next.set_hole(size[0], size[1]);
+                // (stays a slot while its length is dragged past its width)
+                next.slot = slot.then_some(size);
+            }
+            let mut plated = !x.npth;
+            row(ui, "", |ui| {
+                ui.checkbox(&mut plated, "Plated").on_hover_text("Off: just a hole, with no copper and no net (locating pegs, screws). It goes in the non-plated drill file");
+            });
+            next.npth = !plated;
+            if next.npth {
+                next.paste = None;
+            }
+        }
+        if !next.npth {
+            let holed = x.drill > 0.0;
+            let kind = |p: &Option<Paste>| match p {
+                None if holed => 1,
+                None => 0,
+                Some(Paste::Off) => 1,
+                Some(Paste::Margin(_)) => 2,
+                Some(Paste::Windows(_)) => 3,
+            };
+            let mut pick = kind(&x.paste);
+            row(ui, "Paste", |ui| {
+                if !holed {
+                    ui.selectable_value(&mut pick, 0, "Full").on_hover_text("Solder paste over the whole pad");
+                }
+                ui.selectable_value(&mut pick, 1, "Off").on_hover_text("No solder paste");
+                ui.selectable_value(&mut pick, 2, "Margin").on_hover_text("The stencil's opening is this much larger than the pad on each side (negative: smaller)");
+                if let Some(Paste::Windows(w)) = &x.paste {
+                    ui.selectable_value(&mut pick, 3, format!("{} openings", w.len())).on_hover_text("Openings of their own, from the imported footprint");
+                }
+            });
+            if pick != kind(&x.paste) {
+                next.paste = match pick {
+                    0 => None,
+                    1 if holed => None,
+                    1 => Some(Paste::Off),
+                    _ => Some(Paste::Margin([0.0; 2])),
+                };
+            }
+            if let Some(Paste::Margin(m)) = &mut next.paste {
+                row(ui, "Margin x, y", |ui| {
+                    let least = |s: f64| 0.005 - s / 2.0;
+                    mm(ui, &mut m[0], least(x.size[0]).min(0.0), 10.0);
+                    mm(ui, &mut m[1], least(x.size[1]).min(0.0), 10.0);
+                });
+            }
+        }
+        if next != *x && next.check().is_ok() {
+            *x = next;
+        }
+    });
+}
+
 pub(crate) fn selection_ui(app: &mut App, ui: &mut Ui, s: Sel) {
     let Some(pi) = index(app) else { return };
     let board = app.pcb.view == View::Board;
@@ -1626,6 +1723,13 @@ pub(crate) fn selection_ui(app: &mut App, ui: &mut Ui, s: Sel) {
             row(ui, "Package", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut part.package).desired_width(120.0).hint_text("supplier's name"));
             });
+            let (name, id) = (part.footprint.clone(), part.id);
+            if board {
+                if let Some(f) = p.footprints.iter_mut().find(|f| f.name == name) {
+                    pads_ui(ui, f, id);
+                }
+            }
+            let part = &mut p.parts[i];
             if matches!(part.symbol.as_str(), "U" | "J") || !part.pin_names.is_empty() {
                 // pin names as one comma separated line, committed when the box loses focus
                 if app.pcb.pin_text_for != Some(part.id) {

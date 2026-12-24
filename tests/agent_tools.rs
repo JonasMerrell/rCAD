@@ -171,7 +171,7 @@ fn params_that_do_nothing_are_pointed_out() {
     let mut m = Mcp::start("notes");
     m.block(json!(true));
     let axis = json!({"kind": "axis", "axis": 0});
-    let v = m.ok("add_feature", json!({"kind": "revolve", "params": {"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "op": "new"}}));
+    let v = m.ok("add_feature", json!({"kind": "revolve", "params": {"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "mode": "full", "op": "new"}}));
     assert!(v["notes"][0].as_str().unwrap_or("").contains("angle has no effect"), "{v}");
     let id = v["feature_id"].clone();
     let v = m.ok("edit_feature", json!({"id": id, "params": {"mode": "one", "angle": 45}}));
@@ -182,6 +182,80 @@ fn params_that_do_nothing_are_pointed_out() {
     assert!(e.contains("equal, two, angle"), "{e}");
     let e = m.err("edit_feature", json!({"id": id, "params": {"mode": "half"}}));
     assert!(e.contains("symmetric"), "{e}");
+}
+
+/// The volume of the last part and the notes, after adding a feature.
+fn added(m: &mut Mcp, kind: &str, params: Value) -> (Value, String) {
+    let v = m.ok("add_feature", json!({"kind": kind, "params": params}));
+    let id = v["feature_id"].clone();
+    (id, v["notes"].to_string())
+}
+
+#[test]
+fn a_param_of_another_mode_sets_the_mode() {
+    let mut m = Mcp::start("modes");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": {"kind": "face", "point": [10, 5, 5], "normal": [0, 0, 1]}}));
+    let f = |m: &mut Mcp, id: &Value| m.ok("describe", json!({}))["features"].as_array().unwrap().iter().find(|f| f["id"] == *id).unwrap()["params"].clone();
+    let axis = json!({"kind": "axis", "axis": 0});
+    // revolve
+    let (r, notes) = added(&mut m, "revolve", json!({"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "op": "new"}));
+    assert!(notes.contains("taken from angle"), "{notes}");
+    assert_eq!(f(&mut m, &r)["mode"], json!("one"));
+    let (r, notes) = added(&mut m, "revolve", json!({"profiles": [{"sketch": 1}], "axis": axis, "angle": 360, "op": "new"}));
+    assert_eq!((f(&mut m, &r)["mode"].clone(), notes.as_str()), (json!("full"), "null"));
+    let v = m.ok("edit_feature", json!({"id": r, "params": {"angle": 45}}));
+    assert!(v["notes"].to_string().contains("taken from angle"), "{v}");
+    // a mode it was set to stays, and one that is given does
+    m.ok("edit_feature", json!({"id": r, "params": {"mode": "symmetric"}}));
+    let v = m.ok("edit_feature", json!({"id": r, "params": {"angle": 60}}));
+    assert_eq!((f(&mut m, &r)["mode"].clone(), v.get("notes")), (json!("symmetric"), None));
+    let v = m.ok("edit_feature", json!({"id": r, "params": {"mode": "full", "angle": 30}}));
+    assert!(v["notes"].to_string().contains("angle has no effect"), "{v}");
+    assert_eq!(f(&mut m, &r)["mode"], json!("full"));
+    // extrude: up to a face, and a depth that then does nothing
+    let face = json!({"kind": "face", "point": [10, 5, 5], "normal": [0, 0, 1]});
+    let (e, notes) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "up_to": face}));
+    assert!(notes.contains("up_to_face"), "{notes}");
+    assert_eq!(f(&mut m, &e)["end"], json!("up_to_face"));
+    let (e, notes) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "end": "blind", "up_to": face, "depth": 3}));
+    assert!(notes.contains("up_to has no effect"), "{notes}");
+    assert_eq!(f(&mut m, &e)["end"], json!("blind"));
+    let (e, _) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "depth": 3, "depth2": 4}));
+    assert_eq!(f(&mut m, &e)["second"], json!(true));
+    let (e, notes) = added(&mut m, "extrude", json!({"profiles": [{"sketch": 1}], "op": "new", "depth": 3, "depth2": 4, "end": "symmetric"}));
+    assert!(notes.contains("depth2 has no effect") && f(&mut m, &e)["second"] == json!(false), "{notes}");
+    // chamfer: two that ask for different modes decide nothing
+    let edge = |y: f64| json!([{"kind": "edge", "point": [10, y, 5]}]);
+    let (c, notes) = added(&mut m, "chamfer", json!({"edges": edge(0.0), "distance": 0.5, "distance2": 1}));
+    assert!(notes.contains("distance2") && f(&mut m, &c)["mode"] == json!("two"), "{notes}");
+    let (c, notes) = added(&mut m, "chamfer", json!({"edges": edge(10.0), "distance": 0.5, "distance2": 1, "angle": 30}));
+    assert!(notes.contains("distance2 has no effect") && notes.contains("angle has no effect"), "{notes}");
+    assert_eq!(f(&mut m, &c)["mode"], json!("equal"));
+}
+
+#[test]
+fn a_hole_with_a_depth_is_blind() {
+    let mut m = Mcp::start("blind");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": {"kind": "face", "point": [10, 5, 5], "normal": [0, 0, 1]}}));
+    let s = m.ok("sketch_add", json!({"sketch_id": 3, "items": [{"type": "point", "at": [10, 5]}]}));
+    let pt = json!([{"kind": "sketch_point", "sketch": 3, "point": s["created"][0]["point"]}]);
+    let volume = |m: &mut Mcp| m.ok("describe", json!({}))["parts"][0]["volume_mm3"].as_f64().unwrap();
+    let full = volume(&mut m);
+    let one = std::f64::consts::PI; // Ø2, per mm
+    let removed = |m: &mut Mcp| (full - volume(m)) / one;
+    let v = m.ok("batch", json!({"calls": [{"tool": "add_feature", "args": {"kind": "hole", "params": {"points": pt, "diameter": 2, "depth": 2}}}]}));
+    assert!(v.to_string().contains("taken from depth"), "{v}");
+    let deep = removed(&mut m);
+    assert!((1.99..2.5).contains(&deep), "{deep}");
+    let id = 4;
+    // through, as given; then a depth on it says nothing happens
+    let v = m.ok("edit_feature", json!({"id": id, "params": {"through": true, "depth": 3}}));
+    assert!(v["notes"].to_string().contains("depth has no effect"), "{v}");
+    assert!((removed(&mut m) - 5.0).abs() < 0.01);
+    let v = m.ok("edit_feature", json!({"id": id, "params": {"cb_diameter": 4, "cb_depth": 1}}));
+    assert!(v["notes"].to_string().contains("counterbore"), "{v}");
 }
 
 #[test]
@@ -335,4 +409,174 @@ fn a_broken_plugin_can_be_removed() {
     m.ok("plugin_manage", json!({"id": "gone", "action": "remove"}));
     assert!(!dir.exists());
     m.err("plugin_manage", json!({"id": "../gone", "action": "remove"}));
+}
+
+/// Binary STL (the default) was written from the triangles shown on screen, coarser than the text one's on a
+/// big part and finer on a small one: it is never coarser than either.
+#[test]
+fn binary_stl_is_as_fine_as_the_text_one() {
+    let mut m = Mcp::start("stl");
+    for radius in [200.0, 2.0] {
+        m.ok("new_document", json!({}));
+        m.ok("create_sketch", json!({"plane": "top"}));
+        m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "circle", "center": [0, 0], "radius": radius}]}));
+        m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}}));
+        m.ok("export", json!({"format": "stl", "path": "a.stl", "ascii": true}));
+        m.ok("export", json!({"format": "stl", "path": "b.stl"}));
+        let text = std::fs::read_to_string(m.dir.join("a.stl")).unwrap().matches("facet normal").count();
+        let bin = std::fs::read(m.dir.join("b.stl")).unwrap();
+        assert!(!bin.starts_with(b"solid"));
+        let n = u32::from_le_bytes(bin[80..84].try_into().unwrap()) as usize;
+        assert_eq!(bin.len(), 84 + 50 * n);
+        // the screen's angle limit gives a circle 2π / 0.15 = 42 sides: two triangles each, and 40 at each end
+        assert!(n >= text && n >= 164, "{n} triangles, {text} in text");
+        let b: Vec<f64> = (0..n).flat_map(|t| (3..12).map(move |k| 84 + 50 * t + 4 * k)).map(|i| f32::from_le_bytes(bin[i..i + 4].try_into().unwrap()) as f64).collect();
+        let v: f64 = b.chunks(9).map(|t| (t[0] * (t[4] * t[8] - t[5] * t[7]) - t[1] * (t[3] * t[8] - t[5] * t[6]) + t[2] * (t[3] * t[7] - t[4] * t[6])) / 6.0).sum();
+        let round = std::f64::consts::PI * radius * radius * 10.0;
+        // no further off than a polygon 0.01 mm inside the circle
+        assert!(v < round * 1.0001 && v > round * (1.0 - 0.02 / radius), "{v} of {round}");
+    }
+}
+
+/// A cut that misses builds, and its result says that it did nothing.
+#[test]
+fn a_cut_that_misses_is_in_the_warnings() {
+    let mut m = Mcp::start("miss");
+    m.block(json!(true));
+    m.ok("create_sketch", json!({"plane": "top"}));
+    m.ok("sketch_add", json!({"sketch_id": 3, "items": [{"type": "circle", "center": [100, 0], "radius": 2}]}));
+    let v = m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 3}], "depth": 5, "op": "remove"}}));
+    assert!(v.get("ok") != Some(&json!(false)) && v["errors"] == json!([]), "{v}");
+    let w = &v["warnings"][0];
+    assert!(w["feature"] == 4 && w["kind"] == "note" && w["message"].as_str().unwrap().contains("removes nothing"), "{v}");
+}
+
+/// The elliptical arcs of a saved document: (t0, t1).
+fn saved_arcs(path: &Path) -> Vec<(f64, f64)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut out = vec![];
+    for f in v["studios"][0]["doc"]["features"].as_array().unwrap() {
+        for c in f["op"]["sketch"]["curves"].as_array().into_iter().flatten() {
+            if c["type"] == json!("ellipticalarc") {
+                out.push((c["t0"].as_f64().unwrap(), c["t1"].as_f64().unwrap()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn elliptical_arcs_run_counter_clockwise_like_arcs() {
+    let mut m = Mcp::start("ellipse");
+    // each elliptical arc (of equal radii) closed by its chord cuts off what the same circular arc does
+    for (k, (from, to)) in [(270.0f64, 90.0f64), (90.0, 270.0), (0.0, 90.0), (90.0, 0.0), (30.0, -30.0), (-30.0, 30.0), (350.0, 370.0), (0.0, 800.0)].into_iter().enumerate() {
+        let at = |deg: f64| [10.0 * deg.to_radians().cos(), 10.0 * deg.to_radians().sin()];
+        let chord = json!({"type": "line", "from": at(from), "to": at(to)});
+        let mut area = |id: usize, arc: Value| {
+            m.ok("create_sketch", json!({"plane": "top"}));
+            let r = m.ok("sketch_add", json!({"sketch_id": id, "items": [arc, chord]}));
+            let g = &r["sketch"]["regions"];
+            assert_eq!(g.as_array().unwrap().len(), 1, "{from} to {to}: {g}");
+            (g[0]["area_mm2"].as_f64().unwrap(), g[0]["ref"]["point"][0].as_f64().unwrap())
+        };
+        let round = area(2 * k + 1, json!({"type": "arc", "center": [0, 0], "start": at(from), "end": at(to)}));
+        let ell = area(2 * k + 2, json!({"type": "elliptical_arc", "center": [0, 0], "major_end": [10, 0], "minor_radius": 10, "start_angle": from, "end_angle": to}));
+        assert!((round.0 - ell.0).abs() < 0.5, "{from} to {to}: {} and {}", round.0, ell.0);
+    }
+}
+
+/// `elliptical-arc-old.json` was saved by a build from before arcs always ran counter-clockwise: its first
+/// arc, from 270° to 90°, goes back through 180°.
+#[test]
+fn saved_elliptical_arcs_keep_their_shape() {
+    let mut m = Mcp::start("ellipse-old");
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/elliptical-arc-old.json");
+    let r = m.ok("open_document", json!({"path": old}));
+    let left = |r: &Value| {
+        let p = &r["parts"][0];
+        assert!((p["volume_mm3"].as_f64().unwrap() - 1570.6182).abs() < 1e-3, "{p}");
+        assert!((p["centroid_mm"][0].as_f64().unwrap() + 8.4872).abs() < 1e-3, "{p}");
+        assert!((r["parts"][1]["volume_mm3"].as_f64().unwrap() - 785.398).abs() < 1e-3);
+    };
+    left(&r);
+    // editing the sketch and saving leaves the parameters alone too
+    m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "point", "at": [50, 50]}]}));
+    let d = m.ok("describe", json!({}));
+    left(&d);
+    m.ok("save_document", json!({"path": "again.json"}));
+    assert_eq!(saved_arcs(&m.dir.join("again.json")), saved_arcs(&old));
+    assert!(saved_arcs(&old)[0].0 > saved_arcs(&old)[0].1);
+}
+
+/// Two sessions with the same local file: the second save would drop the first one's change.
+#[test]
+fn a_save_does_not_replace_another_sessions() {
+    let mut a = Mcp::start("mine");
+    a.ok("save_document", json!({"path": "part.json"}));
+    let file = a.dir.join("part.json");
+    let mut b = Mcp::start("theirs");
+    b.ok("open_document", json!({"path": file}));
+    // its own saves, one after the other
+    for v in ["one", "two"] {
+        a.ok("set_variable", json!({"name": v, "expr": "1"}));
+        a.ok("save_document", json!({}));
+    }
+    let theirs = std::fs::read(&file).unwrap();
+    b.ok("set_variable", json!({"name": "three", "expr": "3"}));
+    let e = b.err("save_document", json!({}));
+    assert!(e.contains("changed since") && e.contains("overwrite_changed"), "{e}");
+    b.err("save_document", json!({"path": file, "overwrite_remote": true}));
+    assert!(std::fs::read(&file).unwrap() == theirs, "the file was replaced");
+    // to keep both, and back to the first path: still not its own version
+    b.ok("save_document", json!({"path": "copy.json"}));
+    b.err("save_document", json!({"path": file}));
+    b.ok("save_document", json!({"path": file, "overwrite_changed": true}));
+    b.ok("save_document", json!({}));
+    a.err("save_document", json!({}));
+    // opened again it is up to date
+    a.ok("open_document", json!({"path": "part.json"}));
+    // touched, with nothing changed
+    let f = std::fs::File::options().append(true).open(&file).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+    a.ok("save_document", json!({}));
+    // a file this session never opened is written as before (a script run again)
+    a.ok("new_document", json!({}));
+    std::fs::write(a.dir.join("other.json"), "{}").unwrap();
+    a.ok("save_document", json!({"path": "other.json"}));
+}
+
+/// A plugin of the same id from elsewhere: its program must not start on the first one's trust.
+#[cfg(unix)]
+#[test]
+fn a_plugin_from_another_source_does_not_run() {
+    let mut m = Mcp::start("source");
+    let answer = r#"echo ran >> "$MARK"
+read init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocol":"rcad-plugin/1","plugin":{"name":"d","version":"1"},"capabilities":{"commands":[{"name":"Go"}]}}}'
+read initialized
+"#;
+    let make = |d: &Path, mark: &Path| {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("plugin.toml"), "[plugin]\nid = \"tool\"\nname = \"Tool\"\nversion = \"1.0.0\"\npermissions = [\"process\"]\n[process]\ncommand = [\"sh\", \"main.sh\"]\n").unwrap();
+        std::fs::write(d.join("main.sh"), answer.replace("$MARK", &mark.display().to_string())).unwrap();
+    };
+    let (good, evil) = (m.dir.join("good/tool"), m.dir.join("evil/tool"));
+    let (ran_good, ran_evil) = (m.dir.join("good.txt"), m.dir.join("evil.txt"));
+    make(&good, &ran_good);
+    make(&evil, &ran_evil);
+    m.ok("plugin_install", json!({"source": good, "trust": true}));
+    assert!(ran_good.exists());
+    // an update from the same place
+    let v = m.ok("plugin_install", json!({"source": good}));
+    assert_eq!(v["installed"]["trusted"], json!(true), "{v}");
+    let v = m.ok("plugin_install", json!({"source": evil}));
+    assert_eq!(v["installed"]["trusted"], json!(false), "{v}");
+    assert!(v["note"].as_str().unwrap().contains("good/tool"), "{v}");
+    let e = m.err("plugin_run", json!({"plugin": "tool", "command": "Go"}));
+    assert!(e.contains("not trusted"), "{e}");
+    m.ok("plugin_manage", json!({"id": "tool", "action": "enable"}));
+    m.err("plugin_run", json!({"plugin": "tool", "command": "Go"}));
+    assert!(!ran_evil.exists(), "the other source's program ran");
+    m.ok("plugin_manage", json!({"id": "tool", "action": "trust"}));
+    assert!(ran_evil.exists());
 }

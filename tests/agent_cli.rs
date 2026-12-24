@@ -1091,3 +1091,30 @@ fn saving_never_writes_into_the_old_file() {
     assert!(std::fs::read_to_string(dir.join("part.json")).unwrap().contains("second"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The 3D board has a part's slots and non-plated holes cut right through it.
+#[test]
+fn the_3d_board_has_slots() {
+    let dir = scratch("slots");
+    let script = json!([
+        {"tool": "create_pcb", "args": {"name": "S", "width": 30, "height": 20}},
+        {"tool": "pcb_library", "args": {"pcb": 0, "generate": [{"family": "chip", "size": "1206", "kind": "R"}]}},
+        {"tool": "pcb_library", "args": {"pcb": 0, "pads": [
+            {"footprint": "RESC3216X55N", "pad": "1", "slot": [1.0, 0.5]},
+            {"footprint": "RESC3216X55N", "pad": "2", "slot": [0.8, 1.4], "plated": false}
+        ]}},
+        {"tool": "pcb_add_parts", "args": {"pcb": 0, "parts": [{"symbol": "U", "footprint": "RESC3216X55N"}]}},
+        {"tool": "pcb_edit", "args": {"pcb": 0, "parts": [{"reference": "U1", "at": [15, 10], "rot": 30}]}},
+        {"tool": "pcb_3d", "args": {"pcb": 0}},
+        {"tool": "mass_properties", "args": {"density": 1.0}}
+    ]);
+    std::fs::write(dir.join("s.json"), script.to_string()).unwrap();
+    let o = Command::new(exe()).args(["run", "s.json"]).current_dir(&dir).output().unwrap();
+    let r: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(o.status.success(), "{r:?}");
+    let slot = |w: f64, l: f64| w * (l - w) + std::f64::consts::PI * w * w / 4.0;
+    let want = 1.6 * (600.0 - slot(0.5, 1.0) - slot(0.8, 1.4));
+    let vol = r[6]["result"]["parts"][0]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{}", r[6]));
+    assert!((vol - want).abs() < 0.01, "{vol} instead of {want}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

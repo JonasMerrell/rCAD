@@ -106,6 +106,9 @@ fn run(args: &[String]) -> Result<i32, String> {
         "install" => {
             let p = store.install(&need(0, "a source")?, flag(rest, "--trust"))?;
             println!("{}", json!({"installed": p.id(), "version": p.manifest.plugin.version, "trusted": p.trusted, "permissions": p.manifest.plugin.permissions}));
+            if let Some(m) = p.moved() {
+                eprintln!("{m}");
+            }
             if !p.trusted {
                 eprintln!("{} is not trusted yet, so it provides nothing: `rcad plugin trust {}` (or open rCAD) once you are happy with what it asks for", p.id(), p.id());
             }
@@ -118,6 +121,9 @@ fn run(args: &[String]) -> Result<i32, String> {
         "update" => {
             let p = store.install_from_index(&need(0, "an id")?, false)?;
             println!("{}", json!({"updated": p.id(), "version": p.manifest.plugin.version, "trusted": p.trusted}));
+            if let Some(m) = p.moved() {
+                eprintln!("{m}: `rcad plugin trust {}` once you are happy with that", p.id());
+            }
             Ok(0)
         }
         "new" => {
@@ -152,7 +158,7 @@ fn run(args: &[String]) -> Result<i32, String> {
 fn run_one(store: &Store, id: &str, name: &str, rest: &[String]) -> Result<i32, String> {
     let p = store.get(id).ok_or_else(|| format!("no plugin {id} is installed"))?;
     if !p.active() {
-        return Err(format!("{id} is not trusted or is disabled"));
+        return Err(format!("{}{id} is not trusted or is disabled", p.moved().map(|m| format!("{m}. ")).unwrap_or_default()));
     }
     let inputs: serde_json::Map<String, Value> = match opt(rest, "--inputs") {
         Some(t) => serde_json::from_str(&t).map_err(|e| format!("--inputs: {e}"))?,
@@ -241,7 +247,7 @@ fn same_parts(a: &[(String, f64, Vec<f64>)], b: &[(String, f64, Vec<f64>)]) -> b
 fn test(dir: &Path) -> Result<i32, String> {
     let dir = &std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let m = Manifest::read(dir)?;
-    let probe = Plugin { dir: dir.to_path_buf(), manifest: m.clone(), enabled: true, trusted: true };
+    let probe = Plugin { dir: dir.to_path_buf(), manifest: m.clone(), enabled: true, trusted: true, source: None, trusted_from: None };
     probe.check_scripts()?;
     let id = m.plugin.id.clone();
     // a settings folder of its own, so the user's plugins (and other settings) don't take part;

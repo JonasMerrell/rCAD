@@ -375,7 +375,7 @@ read bye
         std::fs::write(dir.join("main.sh"), script).unwrap();
         let toml = "[plugin]\nid = \"fake\"\nname = \"Fake\"\nversion = \"1.0.0\"\npermissions = [\"process\"]\n[process]\ncommand = [\"sh\", \"main.sh\"]\n";
         std::fs::write(dir.join("plugin.toml"), toml).unwrap();
-        Plugin { dir: dir.to_path_buf(), manifest: crate::plugin::Manifest::read(dir).unwrap(), enabled: true, trusted: true }
+        Plugin { dir: dir.to_path_buf(), manifest: crate::plugin::Manifest::read(dir).unwrap(), enabled: true, trusted: true, source: None, trusted_from: None }
     }
 
     #[test]
@@ -420,7 +420,7 @@ read bye
             "[plugin]\nid = \"dead\"\nname = \"D\"\nversion = \"1.0.0\"\npermissions = [\"process\"]\n[process]\ncommand = [\"sh\", \"-c\", \"read x; exit 3\"]\n",
         )
         .unwrap();
-        let p = Plugin { dir: dir.clone(), manifest: crate::plugin::Manifest::read(&dir).unwrap(), enabled: true, trusted: true };
+        let p = Plugin { dir: dir.clone(), manifest: crate::plugin::Manifest::read(&dir).unwrap(), enabled: true, trusted: true, source: None, trusted_from: None };
         let e = Conn::start(&p).err().unwrap();
         assert!(e.contains("stopped"), "{e}");
         std::fs::write(
@@ -428,7 +428,7 @@ read bye
             "[plugin]\nid = \"dead\"\nname = \"D\"\nversion = \"1.0.0\"\npermissions = [\"process\"]\n[process]\ncommand = [\"no-such-program-rcad\"]\n",
         )
         .unwrap();
-        let p = Plugin { dir: dir.clone(), manifest: crate::plugin::Manifest::read(&dir).unwrap(), enabled: true, trusted: true };
+        let p = Plugin { dir: dir.clone(), manifest: crate::plugin::Manifest::read(&dir).unwrap(), enabled: true, trusted: true, source: None, trusted_from: None };
         assert!(Conn::start(&p).err().unwrap().contains("can't start"));
         let _ = std::fs::remove_dir_all(&dir);
     }

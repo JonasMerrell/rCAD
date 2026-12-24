@@ -533,6 +533,18 @@ pub struct Input {
     pub min_radius: Option<f64>,
     /// The plane of each global face that is planar, as its CAD normal and a point on it (None: curved).
     pub planar: Vec<Option<(DVec3, DVec3)>>,
+    /// The axis and radius of each global face that is a cylinder.
+    pub round: Vec<Option<Round>>,
+    /// How far each triangle may lie off the curved face it stands for (mm; 0 on a flat one).
+    pub bulge: Vec<f64>,
+}
+
+/// A cylindrical face.
+#[derive(Clone, Copy, Debug)]
+pub struct Round {
+    pub at: DVec3,
+    pub dir: DVec3,
+    pub radius: f64,
 }
 
 /// Triangles of the parts a study analyses (all visible parts when none are chosen).
@@ -556,11 +568,21 @@ pub fn input(bodies: &[BodyMesh], doc: Option<&Document>, sel: &[BodyId]) -> Inp
             out.tris.push([p(t[0]), p(t[1]), p(t[2])]);
             out.face.push(face_base + b.tri_face.get(ti).copied().unwrap_or(0));
             out.body.push(bi);
+            // the sagitta of an arc whose ends turn by the angle between the corners' normals
+            let n = |i: u32| b.normals.get(3 * i as usize..3 * i as usize + 3).map_or(DVec3::ZERO, |n| DVec3::new(n[0] as f64, n[1] as f64, n[2] as f64).normalize_or_zero());
+            let flat = b.tri_face.get(ti).and_then(|f| b.faces.get(*f as usize)).is_none_or(|f| f.planar);
+            let bow = |x: u32, y: u32| p(x).distance(p(y)) * n(x).dot(n(y)).clamp(-1.0, 1.0).acos() / 8.0;
+            out.bulge.push(if flat { 0.0 } else { bow(t[0], t[1]).max(bow(t[1], t[2])).max(bow(t[2], t[0])) });
         }
         face_base += b.faces.len().max(1) as u32;
         out.planar.extend(b.faces.iter().map(|f| Some((DVec3::from(f.normal).normalize_or_zero(), DVec3::from(f.center))).filter(|p| f.planar && p.0 != DVec3::ZERO)));
+        out.round.extend(b.faces.iter().map(|f| match f.surf {
+            Some((1, Some((at, dir, radius)))) => Some(Round { at: DVec3::from(at), dir: DVec3::from(dir).normalize_or_zero(), radius }).filter(|r| r.dir != DVec3::ZERO),
+            _ => None,
+        }));
         if b.faces.is_empty() {
             out.planar.push(None);
+            out.round.push(None);
         }
         for e in &b.edges {
             if let Some((_, _, r)) = e.circle {
@@ -967,12 +989,31 @@ fn missed_warning(input: &Input, mesh: &Mesh) -> Option<String> {
     }
 }
 
-/// Mesh the study's parts: as one when they share a material, part by part (bonded) when they don't.
+/// Mesh the study's parts: as one when they share a material, part by part (bonded) when they don't. Parts
+/// that don't touch are never joined, however large the elements (`fea_contact`).
 pub fn mesh_input(study: &Study, input: &Input, size: f64, cancel: &dyn Fn() -> bool) -> Result<Mesh, String> {
     let surf = Surface::new(input.tris.clone(), input.face.clone(), input.body.clone());
     let sz = sizing(study, input, size);
-    let m = if mixed(study, input) { crate::fea_mesh::mesh_parts(&surf, size, &sz, cancel) } else { crate::fea_mesh::mesh(&surf, size, &sz, cancel) };
-    m.map_err(|e| {
+    let meshed = || {
+        if input.body.iter().all(|b| *b == 0) {
+            return crate::fea_mesh::mesh(&surf, size, &sz, cancel);
+        }
+        let c = crate::fea_contact::contacts(input, &surf, crate::fea_mesh::reach(&surf, size)?);
+        let touch = |a: u32, b: u32| c.touch(a, b);
+        if mixed(study, input) {
+            crate::fea_mesh::mesh_parts(&surf, size, &sz, &touch, cancel)
+        } else if c.near.is_empty() {
+            // nothing the elements could join by mistake
+            crate::fea_mesh::mesh(&surf, size, &sz, cancel)
+        } else {
+            let mut volume = vec![0.0; input.body.iter().map(|b| *b as usize + 1).max().unwrap_or(0)];
+            for (t, b) in input.tris.iter().zip(&input.body) {
+                volume[*b as usize] += t[0].dot(t[1].cross(t[2])) / 6.0;
+            }
+            crate::fea_mesh::mesh_apart(&surf, size, &sz, &c.clusters(&volume), &touch, cancel)
+        }
+    };
+    meshed().map_err(|e| {
         if !e.starts_with("The mesh is empty") {
             return e;
         }
@@ -984,6 +1025,20 @@ pub fn mesh_input(study: &Study, input: &Input, size: f64, cancel: &dyn Fn() -> 
             crate::expr::trim(size, 3),
             crate::expr::trim(nice(wall.min(size * 0.8)), 3)
         )
+    })
+}
+
+/// How far the part at `p` is from the nearest part it isn't bonded to, for a message about it being loose.
+pub fn gap_note(input: &Input, p: DVec3) -> String {
+    if input.body.iter().all(|b| *b == input.body[0]) {
+        return String::new();
+    }
+    let surf = Surface::new(input.tris.clone(), input.face.clone(), input.body.clone());
+    let touch = crate::fea_contact::TOUCH;
+    crate::fea_contact::gap_round(input, &surf, p).filter(|d| *d > touch).map_or(String::new(), |d| {
+        // (a gap just over the tolerance must not read as the tolerance)
+        let d = if d < 0.1 { format!("{d:.4}") } else { crate::expr::trim(d, 2).to_string() };
+        format!("; the nearest part it isn't joined to is {d} mm away, and parts count as touching within {touch} mm")
     })
 }
 
@@ -1214,16 +1269,24 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
     }
     let problem = Problem { mesh: &mesh, mat, body_mats: body_mats.clone(), fixes, force, couplings: vec![], masses: vec![] };
     let free = crate::fea_solve::is_free(&problem);
+    let loose = crate::fea_solve::loose_parts(&problem);
+    // why a part isn't held, and how far it is from the parts it may have been meant to touch
+    let why = |l: &crate::fea_solve::Loose| {
+        let at = format!("({:.1}, {:.1}, {:.1})", l.mid.x, l.mid.y, l.mid.z);
+        let gap = gap_note(input, l.on);
+        if l.held {
+            format!("The supports don't hold the model fully: the part around {at} can still slide or turn as a whole{gap}. Add supports")
+        } else {
+            format!("Nothing holds the part around {at}: it has no support and doesn't touch a part that is held (only parts that touch are bonded){gap}. Add a support, make the parts touch, or leave it out of the study")
+        }
+    };
+    let unheld_part = loose.iter().find(|l| !l.held);
     let solution = match study.analysis {
         Analysis::Flow => unreachable!("flow studies return before meshing"),
         Analysis::Static => {
-            if let Some((p, held)) = crate::fea_solve::loose_part(&problem) {
-                let at = format!("({:.1}, {:.1}, {:.1})", p.x, p.y, p.z);
-                let why = if held {
-                    format!("The supports don't hold the model fully: the part around {at} can still slide or turn as a whole. Add supports")
-                } else {
-                    format!("Nothing holds the part around {at}: it has no support and doesn't touch a part that is held (only parts that touch are bonded). Add a support, make the parts touch, or leave it out of the study")
-                };
+            // (a part nothing holds first: what it should touch may be why another can still move)
+            if let Some(l) = unheld_part.or(loose.first()) {
+                let why = why(l);
                 return Err(missed.map_or(why.clone(), |m| format!("{why}. {m}")));
             }
             progress("Solving", 0.3);
@@ -1254,10 +1317,20 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
             progress("Finding modes", 0.3);
             // a free part: its six rigid-body modes come first, then the modes asked for
             let want = study.modes.clamp(1, 50);
-            let modes = crate::fea_solve::modal(&problem, if free { want + 6 } else { want }, cancel)?;
+            // (each part that nothing holds has six of its own)
+            let adrift = loose.iter().filter(|l| !l.held).count();
+            let mut modes = crate::fea_solve::modal(&problem, want + 6 * adrift, cancel)?;
             let rigid = modes.iter().filter(|m| m.rigid).count();
-            if rigid > 0 && free {
+            if adrift > 1 || !free {
+                modes.truncate(rigid + want);
+            }
+            if rigid > 0 && free && adrift > 1 {
+                let gap = gap_note(input, loose[0].on);
+                warnings.push(format!("No supports and {adrift} groups of parts that don't touch each other{gap}: the first {rigid} modes are them moving as a whole (0 Hz); their vibration modes follow"));
+            } else if rigid > 0 && free {
                 warnings.push(format!("No supports: the first {rigid} modes are the part moving as a whole (0 Hz); its vibration modes follow"));
+            } else if let Some(l) = unheld_part {
+                warnings.push(format!("{}. The first {rigid} modes are motions as a whole (0 Hz), not vibration", why(l)));
             } else if rigid > 0 {
                 warnings.push(format!("The supports don't hold the part fully: {rigid} mode{} the part (or a part) sliding or turning as a whole (0 Hz), not vibration; add supports to hold it", if rigid == 1 { " is" } else { "s are" }));
             }
@@ -1266,6 +1339,9 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
         Analysis::Transient => {
             let t = &study.transient;
             let s = TransientSettings { duration: t.duration, steps: t.steps.clamp(10, 20000), damping: t.damping.clamp(0.0, 1.0), profile: t.profile(), frames: 120 };
+            if let Some(l) = unheld_part.filter(|_| !free) {
+                return Err(why(l));
+            }
             progress("Time stepping", 0.1);
             let r = crate::fea_solve::transient(&problem, &s, &|f| progress("Time stepping", 0.1 + 0.9 * f), cancel)?;
             if r.free {
@@ -1874,7 +1950,9 @@ mod tests {
             s.load_mut(id).unwrap().faces = vec![pick([40.0, 5.0, 2.5], [1.0, 0.0, 0.0])];
             s
         };
-        let input = beside(bar(), bar(), DVec3::new(0.0, 0.0, 5.3));
+        // a slit in one part (parts that don't touch are meshed apart: `parts_that_dont_touch_stay_apart`)
+        let mut input = beside(bar(), bar(), DVec3::new(0.0, 0.0, 5.3));
+        input.body.fill(0);
         let o = run(&study(2.5), &input, None, &|_, _| {}, &|| false).unwrap();
         assert!(o.warnings.iter().any(|w| w.starts_with("The gap at") && w.contains("0.3 mm wide")), "{:?}", o.warnings);
         // parts that touch, or are further apart than the elements, have nothing to report
@@ -1891,6 +1969,183 @@ mod tests {
         let input = beside(bar(), block(DVec3::splat(0.5)), DVec3::new(0.0, 0.0, 20.0));
         let m = mesh_input(&study(2.5), &input, 2.5, &|| false).unwrap();
         assert!(missed_warning(&input, &m).is_some_and(|w| w.starts_with("Too small")));
+    }
+
+    /// The mesh nodes on or in each of the parts, as meshed.
+    fn groups(m: &Mesh) -> usize {
+        let c = crate::fea_solve::components(m);
+        m.tets.iter().map(|t| c[t[0] as usize]).collect::<std::collections::BTreeSet<u32>>().len()
+    }
+
+    fn held_at_x0(size: f64, at: &[[f64; 3]]) -> Study {
+        let mut s = Study { material: "Steel".into(), mesh_size: Some(size), refine: false, ..Default::default() };
+        let id = s.add_support(SupportKind::Fixed);
+        s.support_mut(id).unwrap().faces = at.iter().map(|p| pick(*p, [-1.0, 0.0, 0.0])).collect();
+        s
+    }
+
+    #[test]
+    fn parts_that_dont_touch_stay_apart() {
+        // two cantilevers 0.3 mm apart, meshed with 2.5 mm elements, the lower one loaded: it bends as if
+        // the other weren't there
+        let (l, b, h) = (100.0, 10.0, 10.0);
+        let bar = || block(DVec3::new(l, b, h));
+        let input = beside(bar(), bar(), DVec3::new(0.0, 0.0, h + 0.3));
+        let mut s = held_at_x0(2.5, &[[0.0, 5.0, 5.0], [0.0, 5.0, 15.3]]);
+        let id = s.add_load(LoadKind::Force);
+        let f = s.load_mut(id).unwrap();
+        (f.value, f.faces) = (100.0, vec![pick([l, 5.0, 5.0], [1.0, 0.0, 0.0])]);
+        let o = run(&s, &input, None, &|_, _| {}, &|| false).unwrap();
+        assert_eq!((groups(&o.mesh), o.warnings.clone()), (2, vec![]));
+        let Solution::Static { u, stress, .. } = &o.solution else { panic!() };
+        let mat = elastic("Steel").unwrap();
+        // Timoshenko's cantilever: bending and shear
+        let theory = 100.0 * l.powi(3) / (3.0 * mat.e * b * h.powi(3) / 12.0) + 100.0 * l / (5.0 / 6.0 * b * h * mat.e / (2.0 * (1.0 + mat.nu)));
+        let most = |upper: bool| {
+            let on = o.mesh.nodes.iter().enumerate().filter(|(_, p)| (p.z > h + 0.15) == upper);
+            on.map(|(i, _)| (DVec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]).length(), crate::fea_solve::von_mises(&stress[i]))).fold((0.0f64, 0.0f32), |a, x| (a.0.max(x.0), a.1.max(x.1)))
+        };
+        assert!((most(false).0 / theory - 1.0).abs() < 0.02, "{} {theory}", most(false).0);
+        assert!(most(true).0 < 1e-12 && most(true).1 < 1e-6, "{:?}", most(true));
+        // both volumes are whole (but for the corners the mesh cuts off along the upper bar's edges)
+        let v: f64 = (0..o.mesh.tets.len()).map(|e| crate::fea_solve::element_volume(&o.mesh, e)).sum();
+        assert!((v / (2.0 * l * b * h) - 1.0).abs() < 1e-3, "{v}");
+        // the same for parts of different materials, and up to the touching tolerance
+        for (gap, materials, want) in [(0.3, ["Steel", "PLA"], 2), (0.02, ["Steel", "Steel"], 2), (0.02, ["Steel", "PLA"], 2), (0.005, ["Steel", "Steel"], 1), (0.0, ["Steel", "PLA"], 1), (0.0, ["Steel", "Steel"], 1)] {
+            let mut input = beside(bar(), bar(), DVec3::new(0.0, 0.0, h + gap));
+            input.materials = materials.map(|m| Some(m.into())).to_vec();
+            s.material.clear();
+            let m = mesh_input(&s, &input, 2.5, &|| false).unwrap();
+            assert_eq!(groups(&m), want, "{gap} {materials:?}");
+        }
+    }
+
+    #[test]
+    fn a_thin_spacer_joins_the_parts_it_touches() {
+        // two bars 0.3 mm apart with a shim between their ends, much thinner than the elements: the bars are
+        // joined through the shim and nowhere else
+        let bar = || block(DVec3::new(100.0, 10.0, 10.0));
+        let shim = beside(beside(bar(), bar(), DVec3::new(0.0, 0.0, 10.3)), block(DVec3::new(10.0, 10.0, 0.3)), DVec3::new(90.0, 0.0, 10.0));
+        let mut s = held_at_x0(2.5, &[[0.0, 5.0, 5.0], [0.0, 5.0, 15.3]]);
+        let id = s.add_load(LoadKind::Force);
+        let f = s.load_mut(id).unwrap();
+        (f.value, f.faces) = (100.0, vec![pick([100.0, 5.0, 5.0], [1.0, 0.0, 0.0])]);
+        let o = run(&s, &shim, None, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(groups(&o.mesh), 1);
+        // no element or node bridges the gap away from the shim
+        let bridge = o.mesh.tets.iter().filter(|t| t.iter().any(|v| o.mesh.nodes[*v as usize].z < 9.9) && t.iter().any(|v| o.mesh.nodes[*v as usize].z > 10.4));
+        assert!(bridge.flat_map(|t| t.iter()).all(|v| o.mesh.nodes[*v as usize].x > 87.0));
+        let tip = o.max_disp();
+        // two leaves joined at the end only: with their ends kept parallel they share the load and bend in
+        // an S each, up to a stiff end block 10 mm long: more than one solid bar twice as high, less than
+        // one bar alone
+        let e = elastic("Steel").unwrap().e;
+        let bend = |h: f64| 100.0 * 100f64.powi(3) / (3.0 * e * 10.0 * h.powi(3) / 12.0);
+        assert!(tip > 1.5 * bend(20.3) && tip < 0.6 * bend(10.0), "{tip} {} {}", bend(20.3), bend(10.0));
+    }
+
+    #[test]
+    fn a_shaft_with_clearance_does_not_touch_its_bore() {
+        use crate::fea_contact::{TOUCH, contacts};
+        // facets of the same angles, turned by half a step: they cut into each other at this clearance
+        let tube = |r: f64, turn: f64, out: f64| {
+            let mut i = Input::default();
+            let n = 24;
+            let p = |k: usize, z: f64| {
+                let a = (k as f64 + turn) / n as f64 * std::f64::consts::TAU;
+                DVec3::new(r * a.cos(), r * a.sin(), z)
+            };
+            for k in 0..n {
+                let q = [p(k, 0.0), p(k + 1, 0.0), p(k + 1, 20.0), p(k, 20.0)];
+                for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    i.tris.push(if out > 0.0 { t } else { [t[0], t[2], t[1]] });
+                    i.face.push(0);
+                    i.body.push(0);
+                    i.bulge.push(r * (1.0 - (std::f64::consts::PI / n as f64).cos()));
+                }
+            }
+            // the ends: the shaft's flat ends, or those of the plate round the bore, level with them
+            for (f, z) in [(1, 0.0), (2, 20.0)] {
+                for k in 0..n {
+                    let c = if out > 0.0 { DVec3::Z * z } else { p(k, z) * 3.0 - DVec3::Z * 2.0 * z };
+                    let mut flat = vec![[p(k, z), p(k + 1, z), c]];
+                    if out < 0.0 {
+                        flat.push([c, p(k + 1, z), p(k + 1, z) * 3.0 - DVec3::Z * 2.0 * z]);
+                    }
+                    for t in flat {
+                        i.tris.push(if (z > 0.0) == (out > 0.0) { t } else { [t[0], t[2], t[1]] });
+                        i.face.push(f);
+                        i.body.push(0);
+                        i.bulge.push(0.0);
+                    }
+                }
+            }
+            i.planar = vec![None, Some((-DVec3::Z, DVec3::ZERO)), Some((DVec3::Z, DVec3::Z * 20.0))];
+            i.round = vec![Some(Round { at: DVec3::ZERO, dir: DVec3::Z, radius: r }), None, None];
+            i.bodies = vec![(1, 0)];
+            i.materials = vec![None];
+            i
+        };
+        for (gap, want) in [(0.05, false), (0.012, false), (0.0, true)] {
+            let (shaft, bore) = (tube(5.0, 0.0, 1.0), tube(5.0 + gap, 0.5, -1.0));
+            let mut both = beside(shaft, bore.clone(), DVec3::ZERO);
+            both.round.extend(bore.round);
+            both.bulge.extend(bore.bulge);
+            let surf = Surface::new(both.tris.clone(), both.face.clone(), both.body.clone());
+            let c = contacts(&both, &surf, 2.0);
+            assert_eq!(c.touch(0, 1), want, "{gap}");
+            if !want {
+                assert!((c.near[0].2 - gap).abs() < 1e-9 && gap > TOUCH, "{:?}", c.near);
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_across_a_gap_is_not_held() {
+        // before, the 0.3 mm gap was meshed shut and the upper bar hung on the lower one
+        let bar = || block(DVec3::new(40.0, 10.0, 10.0));
+        let input = beside(bar(), bar(), DVec3::new(0.0, 0.0, 10.3));
+        let mut s = held_at_x0(2.5, &[[0.0, 5.0, 5.0]]);
+        let id = s.add_load(LoadKind::Force);
+        s.load_mut(id).unwrap().faces = vec![pick([40.0, 5.0, 15.3], [1.0, 0.0, 0.0])];
+        for a in [Analysis::Static, Analysis::Transient] {
+            s.analysis = a;
+            let e = run(&s, &input, None, &|_, _| {}, &|| false).err().unwrap();
+            assert!(e.contains("Nothing holds the part around (20.0, 5.0, 15.3)") && e.contains("0.3 mm away") && e.contains("within 0.01 mm"), "{e}");
+        }
+        // modes: said, and the held part's vibration still found
+        s.analysis = Analysis::Modal;
+        s.modes = 2;
+        let o = run(&s, &input, None, &|_, _| {}, &|| false).unwrap();
+        assert!(o.warnings.iter().any(|w| w.starts_with("Nothing holds the part around (20.0, 5.0, 15.3)")), "{:?}", o.warnings);
+        let Solution::Modal { modes } = &o.solution else { panic!() };
+        assert_eq!(modes.iter().map(|m| m.rigid).collect::<Vec<_>>(), [vec![true; 6], vec![false; 2]].concat());
+        // with no supports both float
+        s.supports.clear();
+        let o = run(&s, &input, None, &|_, _| {}, &|| false).unwrap();
+        let Solution::Modal { modes } = &o.solution else { panic!() };
+        assert_eq!(modes.iter().filter(|m| m.rigid).count(), 12, "{:?}", modes.iter().map(|m| m.freq).collect::<Vec<_>>());
+        // the advanced solver, which would pin it somewhere of its own accord
+        let mut s = Study { material: "Steel".into(), mesh_size: Some(2.5), refine: false, mode: SimMode::Advanced, ..Default::default() };
+        let id = s.add_adv_bc("fixed").unwrap();
+        s.advanced.bc_mut(id).unwrap().faces = vec![pick([0.0, 5.0, 5.0], [-1.0, 0.0, 0.0])];
+        s.advanced.gravity = Some([0.0, 0.0, -1.0]);
+        let e = run(&s, &input, None, &|_, _| {}, &|| false).err().unwrap();
+        assert!(e.starts_with("Nothing holds the part") && e.contains("0.3 mm away"), "{e}");
+    }
+
+    #[test]
+    fn touching_parts_are_meshed_as_before() {
+        // nothing near without touching: the very mesh the mesher made for them as one
+        let bar = || block(DVec3::new(40.0, 10.0, 10.0));
+        for at in [DVec3::new(0.0, 0.0, 10.0), DVec3::new(3.0, 2.0, 9.0), DVec3::new(0.0, 0.0, 30.0)] {
+            let input = beside(bar(), bar(), at);
+            let s = held_at_x0(2.5, &[]);
+            let m = mesh_input(&s, &input, 2.5, &|| false).unwrap();
+            let surf = Surface::new(input.tris.clone(), input.face.clone(), input.body.clone());
+            let one = crate::fea_mesh::mesh(&surf, 2.5, &sizing(&s, &input, 2.5), &|| false).unwrap();
+            assert!(m.nodes == one.nodes && m.tets == one.tets && m.faces == one.faces);
+        }
     }
 
     #[test]

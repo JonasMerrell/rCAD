@@ -921,15 +921,16 @@ mod tests {
         std::fs::create_dir_all(dir.join("Jack.pretty")).unwrap();
         let text = r#"(footprint "Jack" (layer "F.Cu")
   (pad "1" thru_hole oval (at 0 0) (size 2 3.5) (drill oval 1 2.5) (layers "*.Cu" "*.Mask"))
-  (pad "" np_thru_hole circle (at 5 0) (size 2 2) (drill 2) (layers "*.Cu" "*.Mask")))"#;
+  (pad "" np_thru_hole circle (at 5 0) (size 3 3) (drill 2) (layers "*.Cu" "*.Mask"))
+  (pad "2" smd rect (at 9 0) (size 1 1) (layers "B.Cu" "B.Mask")))"#;
         std::fs::write(dir.join("Jack.pretty/Jack.kicad_mod"), text).unwrap();
         let root = Root { label: String::new(), symbols: dir.clone(), footprints: dir.clone(), models: None };
         let f = FpEntry { lib: "Jack".into(), name: "Jack".into(), ..Default::default() };
         let mut notes = vec![];
         let fp = load_footprint_notes(&root, &f, &mut notes);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(fp.unwrap().pads.len(), 1);
-        assert!(notes.iter().any(|n| n.contains("non-plated")) && notes.iter().any(|n| n.contains("slotted")), "{notes:?}");
+        assert_eq!(fp.unwrap().pads.len(), 2);
+        assert!(notes.iter().any(|n| n.contains("non-plated")) && notes.iter().any(|n| n.contains("bottom copper")), "{notes:?}");
     }
 
     #[test]

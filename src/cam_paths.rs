@@ -4289,6 +4289,51 @@ mod tests {
         assert!(!crate::cam_post::gcode(&c, &paths, origin, safe).contains("G53"));
     }
 
+    /// GRBL keeps no tool lengths, so its programs say to set Z again at each tool change, right before the pause;
+    /// no other post's program says it.
+    #[test]
+    fn grbl_asks_for_the_tool_length_at_each_change() {
+        let part = plate();
+        let (mut c, _) = setup();
+        let mut small = crate::cam::presets().into_iter().find(|t| t.kind == ToolKind::Flat && t.diameter == 3.0).unwrap();
+        crate::cam::suggest(&mut small, "Aluminium", c.max_rpm, c.min_rpm);
+        let small = c.add_tool(small);
+        for (kind, tool) in [(OpKind::Contour, 1), (OpKind::Contour, small), (OpKind::Contour, 1)] {
+            c.add_op(kind, tool);
+        }
+        let paths = generate(&c, &part);
+        let post = |c: &Cam| {
+            let ctx = Ctx::new(c, &part);
+            crate::cam_post::gcode(c, &paths, ctx.origin, ctx.safe())
+        };
+        c.post = "grbl".into();
+        let g = post(&c);
+        assert!(g.contains("(set the tool length: zero Z again with T2 in G54 before you go on)\nM0\n"), "{g}");
+        assert!(g.contains("(set the tool length: zero Z again with T1 in G54 before you go on)\nM0\n"), "{g}");
+        // two changes; the tool that is in from the start is what the work zero was set with
+        assert_eq!(g.matches("set the tool length").count(), 2, "{g}");
+        assert_eq!(g.lines().filter(|l| *l == "M0").count(), 2, "{g}");
+        // still read back as the tools it changes to
+        let ctx = Ctx::new(&c, &part);
+        let back = crate::cam_verify::parse(&g, &c, ctx.origin, ctx.safe()).unwrap();
+        assert_eq!(back.iter().map(|p| p.tool).collect::<Vec<_>>(), paths.iter().map(|p| p.tool).collect::<Vec<_>>());
+        // a touch plate sets it, and the setter's own note asks for it
+        for (mode, note) in [("plate", "put the touch plate"), ("setter", "set the work Z zero for T2 by hand")] {
+            c.probe.mode = mode.into();
+            let g = post(&c);
+            assert!(!g.contains("set the tool length") && g.contains(note), "{mode}: {g}");
+        }
+        c.probe.mode = "off".into();
+        // your own tool change replaces all of it
+        c.post_text.tool_change = "M0 (T{tool})".into();
+        assert!(!post(&c).contains("set the tool length"));
+        c.post_text.tool_change.clear();
+        for other in ["linuxcnc", "fanuc", "mach3", "rcnc"] {
+            c.post = other.into();
+            assert!(!post(&c).contains("set the tool length"), "{other}");
+        }
+    }
+
     #[test]
     fn tapping_on_a_high_speed_spindle() {
         let part = plate();
