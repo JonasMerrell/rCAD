@@ -235,6 +235,8 @@ pub struct App {
     /// Sketch button pressed with no plane selected: the next planar pick starts the sketch.
     pub awaiting_sketch_plane: bool,
     pub was_narrow: Option<bool>,
+    /// A text box other than a dialog's had the keyboard at the end of the last frame.
+    typing: bool,
     /// Model-check problem being pointed at in the viewport.
     pub issue_focus: Option<[f64; 3]>,
     /// Isolate: only some parts (or assembly instances) are shown until it ends. View state only.
@@ -356,6 +358,7 @@ impl App {
             home: Default::default(),
             awaiting_sketch_plane: false,
             was_narrow: None,
+            typing: false,
             issue_focus: None,
             isolation: None,
             notes: Default::default(),
@@ -1580,6 +1583,12 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // Esc closes what is on top of the window (the shortcut list, a right-click menu, a text
+        // box being typed in) and does nothing else
+        let on_top = self.session.show_shortcuts || self.context_menu.is_some() || self.typing;
+        if on_top && ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
         let (ctrl, shift) = key_mods(ctx);
@@ -4441,7 +4450,7 @@ impl eframe::App for App {
             self.notes.edit = None;
         }
         // while Claude changes the document the editor is locked (claude_ui), keys included
-        if !self.claude_busy() {
+        if !self.claude_busy() && !keys_taken(&ctx) {
             crate::palette::shortcut(self, &ctx);
             self.shortcuts(&ctx);
         }
@@ -4591,11 +4600,26 @@ impl eframe::App for App {
         crate::session::windows(self, &ctx);
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled document".into());
         let on = crate::remote_ui::status(self).map(|s| format!(" ({s})")).unwrap_or_default();
+        self.typing = typing_outside_dialog(&ctx);
         let title = format!("rCAD · {}{name}{on}", if self.is_dirty() { "• " } else { "" });
         if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
+}
+
+/// The keyboard belongs to a prompt over the window or to an open menu or dropdown (which Esc
+/// closes): the editor's shortcuts stay quiet.
+fn keys_taken(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some()
+}
+
+/// A text box has the keyboard, and it isn't in one of the dialogs that Esc cancels as a whole.
+fn typing_outside_dialog(ctx: &egui::Context) -> bool {
+    let dialogs = ["feature-dialog", "dim-edit", "sk-pattern", "mate-dialog", "cam-settings"].map(egui::Id::new);
+    // (not `read_response`: in the frame of a click that takes the focus from a box just given it)
+    let layer = ctx.memory(|m| m.focused()).and_then(|id| ctx.viewport(|v| v.this_pass.widgets.get(id).map(|w| w.layer_id.id)));
+    ctx.text_edit_focused() && layer.is_some_and(|l| !dialogs.contains(&l))
 }
 
 // ---------------------------------------------------------------- widgets
@@ -4896,5 +4920,74 @@ mod view_filter_tests {
         let old: Document = serde_json::from_str(&plain).unwrap();
         assert!(old.view.is_default());
         assert_eq!(crate::build_cache::key(&d, String::new), key, "hiding sketches needs no rebuild");
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// One frame drawing `add`; true when the shortcuts would be quiet at the start of the next.
+    fn frame(ctx: &egui::Context, add: impl FnMut(&mut Ui)) -> bool {
+        let _ = ctx.run_ui(Default::default(), add);
+        keys_taken(ctx)
+    }
+
+    #[test]
+    fn prompts_and_dropdowns_keep_the_keys() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, |_| {}));
+        // a prompt over the window, until it is gone
+        frame(&ctx, |ui| {
+            egui::Modal::new(egui::Id::new("prompt")).show(ui.ctx(), |ui| ui.label("Sure?"));
+        });
+        let mut taken = false;
+        let _ = ctx.run_ui(Default::default(), |ui| taken = keys_taken(ui.ctx()));
+        assert!(taken, "a prompt is open");
+        frame(&ctx, |_| {});
+        assert!(!frame(&ctx, |_| {}));
+        // an open dropdown
+        egui::Popup::open_id(&ctx, egui::Id::new("combo"));
+        assert!(keys_taken(&ctx));
+    }
+
+    #[test]
+    fn typing_in_a_dialog_is_not_typing_elsewhere() {
+        for (area, want) in [("feature-dialog", false), ("command-search", true)] {
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            for _ in 0..3 {
+                let _ = ctx.run_ui(Default::default(), |ui| {
+                    egui::Area::new(egui::Id::new(area)).show(ui.ctx(), |ui| ui.text_edit_singleline(&mut text).request_focus());
+                });
+            }
+            assert!(ctx.text_edit_focused());
+            let mut typing = false;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                egui::Area::new(egui::Id::new(area)).show(ui.ctx(), |ui| ui.text_edit_singleline(&mut text));
+                typing = typing_outside_dialog(ui.ctx());
+            });
+            assert_eq!(typing, want, "{area}");
+        }
+    }
+
+    #[test]
+    fn a_box_opened_by_a_click_keeps_the_keyboard() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(300.0, 300.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut text = String::new();
+        // the click's release opens a box elsewhere, which asks for the focus
+        for (events, open) in [(vec![egui::Event::PointerMoved(at), button(true)], false), (vec![button(false)], true)] {
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if open {
+                    egui::Area::new(egui::Id::new("note-editor")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
+                        ui.text_edit_singleline(&mut text).request_focus();
+                    });
+                }
+                typing_outside_dialog(ui.ctx());
+            });
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some());
     }
 }
