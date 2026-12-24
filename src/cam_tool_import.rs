@@ -190,7 +190,7 @@ fn fusion_tool(e: &Value) -> Result<Option<Tool>, String> {
         "drill" => ToolKind::Drill,
         "spot drill" => ToolKind::SpotDrill,
         "center drill" => ToolKind::CenterDrill,
-        "tap right hand" | "tap left hand" | "tap" => ToolKind::Tap,
+        "tap right hand" | "tap" => ToolKind::Tap,
         "reamer" => ToolKind::Reamer,
         "counter bore" => ToolKind::Flat,
         _ => return Err(format!("{ty} isn't supported")),
@@ -406,6 +406,13 @@ mod tests {
         assert_eq!((c.kind, c.angle, c.diameter, c.rpm), (ToolKind::Chamfer, 90.0, 12.7, 0.0));
         let tap = &r.tools[2];
         assert_eq!((tap.kind, tap.pitch, tap.feed), (ToolKind::Tap, 1.0, 500.0));
+    }
+
+    #[test]
+    fn a_left_hand_tap_isnt_read_as_a_right_hand_one() {
+        let r = import_json(&LIB.replace("tap right hand", "tap left hand")).unwrap();
+        assert!(r.tools.iter().all(|t| t.kind != ToolKind::Tap));
+        assert!(r.skipped.iter().any(|s| s.contains("left hand")), "{:?}", r.skipped);
     }
 
     #[test]

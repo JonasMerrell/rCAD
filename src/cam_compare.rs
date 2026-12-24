@@ -125,6 +125,7 @@ pub fn read(text: &str) -> Result<Program, String> {
     let (mut motion, mut feed, mut tool, mut rpm) = (0u8, 0.0f64, None::<u32>, None::<f64>);
     let mut pos = DVec3::new(0.0, 0.0, TOP);
     let mut started = false;
+    let (mut incremental, mut waiting) = (false, None::<f64>);
     let mut name = String::new();
     let mut kind = String::new();
     let event = |p: &mut Program, n: usize, station: &str, name: &str, text: String| {
@@ -147,6 +148,12 @@ pub fn read(text: &str) -> Result<Program, String> {
             } else if upper.starts_with("RCNC ") || upper.starts_with("MSG,") {
                 event(&mut p, n, &station, &name, c.to_string());
                 started = true;
+            } else if let Some(t) = crate::cam_verify::manual_change(c) {
+                // GRBL's tool changes are comments (and an M0)
+                tool = Some(t);
+                cur = None;
+                started = true;
+                event(&mut p, n, &station, &name, format!("T{t} by hand"));
             } else if !started && n > 0 && !c.starts_with("SIM OK:") && !c.starts_with("UNSAFE:") && !c.starts_with("estimated time") {
                 p.header.push(c.to_string());
             }
@@ -161,7 +168,15 @@ pub fn read(text: &str) -> Result<Program, String> {
         let get = |l: char| w.iter().find(|x| x.0 == l).map(|x| x.1);
         let g: Vec<i64> = w.iter().filter(|x| x.0 == 'G').map(|x| (x.1 * 10.0).round() as i64).collect();
         let m: Vec<i64> = w.iter().filter(|x| x.0 == 'M').map(|x| x.1.round() as i64).collect();
+        // G91 G28 Z0 is Fanuc's way up to the machine's top; the program goes back to G90 for its moves
+        let home = g.contains(&280);
+        if g.contains(&900) {
+            incremental = false;
+        }
         if g.contains(&910) {
+            incremental = true;
+        }
+        if incremental && !home && w.iter().any(|x| matches!(x.0, 'X' | 'Y' | 'Z' | 'I' | 'J' | 'R')) {
             return Err(format!("line {}: incremental moves (G91) aren't read", n + 1));
         }
         if let Some(wcs) = g.iter().find(|v| (540..=590).contains(*v) && *v % 10 == 0) {
@@ -172,8 +187,20 @@ pub fn read(text: &str) -> Result<Program, String> {
                 event(&mut p, n, &station, &name, station.clone());
             }
         }
+        // what every number after it means, and which tool's length the heights are for
+        for (gc, txt) in [(200, "G20 [inches]"), (180, "G18"), (190, "G19"), (490, "G49")] {
+            if g.contains(&gc) {
+                event(&mut p, n, &station, &name, txt.to_string());
+            }
+        }
+        if g.contains(&430) {
+            event(&mut p, n, &station, &name, format!("G43 H{}", crate::cam_post::num(get('H').unwrap_or(0.0))));
+        }
+        if let Some(t) = get('T') {
+            waiting = Some(t);
+        }
         if m.contains(&6) {
-            tool = get('T').map(|t| t.round() as u32);
+            tool = waiting.map(|t| t.round() as u32);
             cur = None;
             event(&mut p, n, &station, &name, format!("T{} M6", tool.unwrap_or(0)));
         }
@@ -202,7 +229,7 @@ pub fn read(text: &str) -> Result<Program, String> {
                 _ => {}
             }
         }
-        let machine = g.contains(&530);
+        let machine = g.contains(&530) || home;
         let to = if machine {
             // a machine-coordinate move: only its Z (up to the top) is followed
             if get('Z').is_none() {
@@ -215,6 +242,9 @@ pub fn read(text: &str) -> Result<Program, String> {
         let arc = motion >= 2 && !machine && (get('I').is_some() || get('J').is_some());
         if to == pos && !arc {
             continue;
+        }
+        if motion >= 2 && !machine && !arc {
+            return Err(format!("line {}: only arcs with a centre (I, J) are read", n + 1));
         }
         let k = match cur {
             Some(k) => k,
@@ -562,6 +592,26 @@ mod tests {
         let r = compare(&a, &a, 0.01);
         assert_eq!(r["same"], true, "{r}");
         assert_eq!(r["summary"]["identical"], 2);
+    }
+
+    #[test]
+    fn units_length_offsets_and_hand_changes_are_differences() {
+        let m = A.replace("T24 M6", "T24 M6\nG43 H24");
+        let a = read(&m).unwrap();
+        for (from, to, only) in [("G21 G90", "G20 G90", "G20 [inches]"), ("G43 H24", "G43 H2", "G43 H2")] {
+            let b = read(&m.replace(from, to)).unwrap();
+            let r = compare(&a, &b, 0.01);
+            assert_eq!(r["same"], false, "{from} -> {to}");
+            assert!(r["control_lines"].as_array().unwrap().iter().any(|e| e["event"]["text"] == only), "{r}");
+        }
+        // GRBL's tool changes are comments
+        let g = read("(x)\n(Rough - Pocket)\n(load T1: D6)\nG0 X0 Y0 Z1\nG1 Z0 F100\n(Fine - Pocket)\n(change to T2: D3)\nM0\nG0 X9 Z1\nG1 Z0\n").unwrap();
+        assert_eq!(g.ops.iter().map(|o| o.tool).collect::<Vec<_>>(), vec![Some(1), Some(2)]);
+        // Fanuc's way up to the top is no reason to refuse its programs
+        let f = read("(x)\n(Rough - Pocket)\nG91 G28 Z0\nG90\nT1 M6\nG0 X0 Y0 Z1\nG1 Z0 F100\nG91 G28 Z0\nG90\n").unwrap();
+        assert_eq!(f.ops[0].retracts, 1);
+        assert!(read("(x)\nG91\nG0 X1\n").is_err());
+        assert!(read("(x)\nG2 X10 Y0 R5 F100\n").is_err());
     }
 
     #[test]

@@ -1558,15 +1558,16 @@ impl Session {
                     let (jc, jpart, jpaths, sim) = self.job_sim(&j, res)?;
                     let o = cam_paths::work_origin(&jc, &jpart);
                     let names = |id: u64| jc.op(id).map(|o| o.name.clone()).unwrap_or_default();
-                    let problems: Vec<Value> = sim
+                    let mut problems: Vec<Value> = sim
                         .events
                         .iter()
                         .map(|e| json!({"kind": e.kind.key(), "what": if e.what.is_empty() { e.kind.label() } else { e.what.as_str() }, "operation": names(e.op), "op_id": e.op, "at": [round(e.at[0] - o.x), round(e.at[1] - o.y), round(e.at[2] - o.z)], "depth": round(e.depth)}))
                         .collect();
+                    problems.extend(j.problems().into_iter().map(setup_problem));
                     let all: Vec<Toolpath> = j.stations.iter().flat_map(|s| s.paths.iter().cloned()).collect();
                     let hash = crate::cam_verify::toolpath_hash(&all);
                     let allow = a.get("allow_problems").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let first: Vec<String> = problems.iter().take(5).map(|p| format!("{} in '{}' at {} ({} mm)", p["what"].as_str().unwrap_or(""), p["operation"].as_str().unwrap_or(""), p["at"], p["depth"])).collect();
+                    let first: Vec<String> = problems.iter().take(5).map(problem_text).collect();
                     let (path, line) = crate::cam_verify::gate(problems.len(), &first, allow, &path, hash)?;
                     let text = crate::cam_verify::stamped(&j.gcode(), &line);
                     super::write_out(&path, &text)?;
@@ -1591,11 +1592,12 @@ impl Session {
                 }
                 let (part, paths, sim, left) = self.cam_sim_left(ci, res)?;
                 let c = &self.ws.cams[ci];
-                let problems = self.sim_problems(ci, &part, &sim);
+                let mut problems = self.sim_problems(ci, &part, &sim);
+                problems.extend(crate::cam_verify::tool_problems(&[(c, &paths)]).into_iter().map(setup_problem));
                 let found = Self::found_outline(c, &part, left.as_ref());
                 let hash = crate::cam_verify::toolpath_hash(&paths);
                 let allow = a.get("allow_problems").and_then(|v| v.as_bool()).unwrap_or(false);
-                let first: Vec<String> = problems.iter().take(5).map(|p| format!("{} in '{}' at {} ({} mm)", p["what"].as_str().unwrap_or(""), p["operation"].as_str().unwrap_or(""), p["at"], p["depth"])).collect();
+                let first: Vec<String> = problems.iter().take(5).map(problem_text).collect();
                 let (path, line) = crate::cam_verify::gate(problems.len(), &first, allow, &path, hash)?;
                 let text = crate::cam_verify::stamped(&crate::cam_ui::gcode_found(c, &part, &paths, found), &line);
                 super::write_out(&path, &text)?;
@@ -1709,26 +1711,38 @@ impl Session {
             // a job's program: each station's stretch read back with that station's setup, then the
             // combined simulation (both stations on the machine), as export_gcode gated it
             let mut items: Vec<(usize, Toolpath)> = vec![];
-            for (si, chunk) in j.split_program(&text) {
+            let mut wrong: Vec<String> = vec![];
+            let stretches = j.split_program(&text);
+            for (i, s) in j.stations.iter().enumerate() {
+                if j.order.iter().any(|o| o.0 == i) && !stretches.iter().any(|c| c.0 == i) {
+                    wrong.push(format!("{}: the program never switches to it (its station comment and G{})", s.cam.name, 53 + s.cam.wcs() as u32));
+                }
+            }
+            for (si, chunk) in stretches {
                 let s = &j.stations[si];
                 let o = cam_paths::work_origin(&s.cam, &s.part);
-                let stock = cam_paths::stock_box(&s.cam, &s.part);
-                let safe = stock.1.z.max(s.part.hi.z) + 25.0;
-                items.extend(crate::cam_verify::parse(&chunk, &s.cam, o, safe)?.into_iter().map(|tp| (si, tp)));
+                // the lines are the stretch's own, not the program's: only the station is said
+                let r = crate::cam_verify::parse_lines(&chunk, &s.cam, o, program_top(&s.cam, &s.part)).map_err(|e| format!("{}: {e} of its stretch of the program", s.cam.name))?;
+                wrong.extend(r.problems.into_iter().map(|p| format!("{}: {}", s.cam.name, p.1)));
+                items.extend(r.paths.into_iter().map(|tp| (si, tp)));
             }
+            wrong.dedup();
+            let mut wrong: Vec<(Option<usize>, String)> = wrong.into_iter().map(|w| (None, w)).collect();
             let moves: usize = items.iter().map(|(_, p)| p.moves.len()).sum();
             let placed = j.place(items);
             let (jc, jpart, _, sim) = j.sim_with(placed, res)?;
             let all: Vec<Toolpath> = j.stations.iter().flat_map(|s| s.paths.iter().cloned()).collect();
             let now = crate::cam_verify::toolpath_hash(&all);
-            return Ok(VerifyRun { ci, path, text, moves, now, sim, part: jpart, job: Some((jc, j.stations.len())), lines: vec![] });
+            wrong.extend(whole_program(&text, &jc, &all, moves));
+            wrong.extend(j.problems().into_iter().map(|w| (None, w)));
+            return Ok(VerifyRun { ci, path, text, moves, now, sim, part: jpart, job: Some((jc, j.stations.len())), lines: vec![], wrong });
         }
         let (part, paths, left) = self.cam_build_from(ci)?;
         let c = self.ws.cams[ci].clone();
         let o = cam_paths::work_origin(&c, &part);
         let stock = cam_paths::stock_box(&c, &part);
-        let safe = stock.1.z.max(part.hi.z) + 25.0;
-        let (read, lines) = crate::cam_verify::parse_lines(&text, &c, o, safe)?;
+        let crate::cam_verify::Read { paths: read, lines, problems } = crate::cam_verify::parse_lines(&text, &c, o, program_top(&c, &part))?;
+        let mut wrong: Vec<(Option<usize>, String)> = problems.into_iter().map(|(l, w)| (Some(l), w)).collect();
         let mut sim = Sim::new(&c, &part, stock, &read, res);
         if let Some(m) = &left {
             sim.start_from(m);
@@ -1741,7 +1755,9 @@ impl Session {
         crate::cam_sim_saves::keep_ops(&mut sim, &c, &read, 0);
         let now = crate::cam_verify::toolpath_hash(&paths);
         let moves: usize = read.iter().map(|p| p.moves.len()).sum();
-        Ok(VerifyRun { ci, path, text, moves, now, sim, part, job: None, lines })
+        wrong.extend(whole_program(&text, &c, &paths, moves));
+        wrong.extend(crate::cam_verify::tool_problems(&[(&c, &paths)]).into_iter().map(|w| (None, w)));
+        Ok(VerifyRun { ci, path, text, moves, now, sim, part, job: None, lines, wrong })
     }
 
     /// The result of a program's check once its simulation has run.
@@ -1764,6 +1780,13 @@ impl Session {
             if let Some(l) = v.lines.get(e.step) {
                 p["line"] = json!(l);
             }
+        }
+        for (l, w) in &v.wrong {
+            let mut p = setup_problem(w.clone());
+            if let Some(l) = l {
+                p["line"] = json!(l);
+            }
+            problems.push(p);
         }
         let stamp = crate::cam_verify::read_stamp(&v.text);
         let stamp_v = match stamp {
@@ -1910,6 +1933,40 @@ fn job_report(j: &crate::cam_job::Job, v: &mut Value) {
     v["job"] = json!({"stations": stations, "tool_changes": j.tool_changes(), "cycle_time_s": round(j.cycle_time().round())});
 }
 
+/// Something wrong with a program or its setup that isn't at one place of the simulation, as a problem of it.
+fn setup_problem(what: String) -> Value {
+    json!({"kind": "program", "what": what, "operation": "", "depth": 0.0})
+}
+
+/// A problem in a line: what, in which operation, where and how deep.
+fn problem_text(p: &Value) -> String {
+    let what = p["what"].as_str().unwrap_or("");
+    match p.get("at") {
+        Some(at) => format!("{what} in '{}' at {at} ({} mm)", p["operation"].as_str().unwrap_or(""), p["depth"]),
+        None => what.to_string(),
+    }
+}
+
+/// The height (setup Z) a program's moves to the machine's top are read as: over the stock, the part and the
+/// fixtures.
+fn program_top(c: &cam::Cam, part: &Part) -> f64 {
+    let ctx = cam_paths::Ctx::new(c, part);
+    ctx.safe().max(ctx.stock.1.z.max(part.hi.z) + 25.0)
+}
+
+/// What is wrong with a program as a whole: it stops before its end, or has none of the moves its setup makes.
+fn whole_program(text: &str, c: &cam::Cam, paths: &[Toolpath], moves: usize) -> Vec<(Option<usize>, String)> {
+    let mut out = vec![];
+    if !crate::cam_verify::ends(text) {
+        out.push((None, "the program has no end (M30): it was cut short, and leaves the tool where its last line does".to_string()));
+    }
+    let cuts = paths.iter().any(|p| !p.moves.is_empty() && c.tool(p.tool).is_some_and(|t| t.kind != ToolKind::Probe));
+    if moves == 0 && cuts {
+        out.push((None, "no moves were read from the program".to_string()));
+    }
+    out
+}
+
 /// A program `verify_gcode` checks: read back, its simulation set up (run in between), what it is checked
 /// against (`now`: the hash of the toolpaths its setup makes now), and for a job's program the combined setup
 /// and how many stations it has.
@@ -1924,4 +1981,6 @@ struct VerifyRun {
     job: Option<(Cam, usize)>,
     /// The program line each simulated move was read from (one setup's program; empty for a job's).
     lines: Vec<usize>,
+    /// What is wrong with the program besides what the simulation finds, with the line where there is one.
+    wrong: Vec<(Option<usize>, String)>,
 }

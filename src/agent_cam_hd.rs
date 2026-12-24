@@ -127,6 +127,8 @@ impl Session {
             let (part, paths, _) = self.cam_build_from(k)?;
             built.push((self.ws.cams[k].clone(), part, paths));
         }
+        // what is wrong with the program besides the shape its moves leave
+        let mut wrong: Vec<String> = vec![];
         if let Some(prog) = program {
             let name = &self.ws.cams[ci].name;
             if !prog.iter().any(|p| &p.0 == name) {
@@ -135,9 +137,9 @@ impl Session {
             for (c, part, paths) in built.iter_mut() {
                 let Some((_, text)) = prog.iter().find(|p| p.0 == c.name) else { continue };
                 let o = cam_paths::work_origin(c, part);
-                let stock = cam_paths::stock_box(c, part);
-                let safe = stock.1.z.max(part.hi.z) + 25.0;
-                *paths = crate::cam_verify::parse_fine(text, c, o, safe, ARC_SAG)?;
+                let read = crate::cam_verify::parse_fine(text, c, o, super::program_top(c, part), ARC_SAG)?;
+                wrong.extend(read.problems.into_iter().map(|p| if prog.len() > 1 { format!("{}: {}", c.name, p.1) } else { format!("line {}: {}", p.0, p.1) }));
+                *paths = read.paths;
                 if paths.iter().all(|p| p.moves.is_empty()) {
                     return Err(format!("the program has no moves for {}", c.name));
                 }
@@ -148,7 +150,11 @@ impl Session {
         let sel = crate::cam_jaws::input_bodies(&self.ws.cams, ci);
         let doc = self.studio_doc(studio);
         let bodies = design_bodies(self.bodies(studio), doc, &sel);
-        detail_of(&built, &bodies, ask, t_build)
+        let mut d = detail_of(&built, &bodies, ask, t_build)?;
+        if !wrong.is_empty() {
+            d.summary["program_problems"] = json!(wrong);
+        }
+        Ok(d)
     }
 }
 

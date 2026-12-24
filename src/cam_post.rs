@@ -41,7 +41,7 @@ fn comment(text: &str) -> String {
 
 /// Comment text in plain ASCII (some controllers and senders mangle anything else): Ø → D, ° → deg, × → x,
 /// accented letters without their accents, other characters dropped. Parentheses can't nest in G-code comments.
-fn ascii(text: &str) -> String {
+pub(crate) fn ascii(text: &str) -> String {
     let mut t = String::new();
     for c in text.chars() {
         match c {

@@ -403,6 +403,8 @@ pub struct Sim {
     pass_of: Option<usize>,
     pass_n: u32,
     pass_cut: f32,
+    /// How far in from an undercut cutter's rim the last position it was at took material, mm.
+    under: f64,
 }
 
 /// Cells per side of a `Bounds` block.
@@ -863,6 +865,7 @@ impl Sim {
             pass_of: None,
             pass_n: 0,
             pass_cut: 0.0,
+            under: 0.0,
             fixtures: crate::cam_paths::fixture_boxes(cam, part, crate::cam_paths::work_origin(cam, part)).into_iter().map(|f| (f.1, f.2)).collect(),
         };
         // part height map: highest upward surface over each cell centre
@@ -1483,6 +1486,11 @@ impl Sim {
             // wall the grid shows a little inside it)
             let rising = to.z > from.z && (to - from).truncate().length() < 1e-9;
             let (removed, deepest) = self.stamp(ci, op, step, p, rapid && !rising, k % check_every == 0 || k == n);
+            // but an undercut cutter's head goes up through what it cut under (further in than the grid's
+            // rounding along its rim)
+            if rapid && rising && deepest > 0.02 && self.under > 1.5 * self.cell {
+                self.event(EventKind::Rapid, op, step, p, deepest as f64);
+            }
             if self.removed_by_move.as_ref().is_some_and(|r| step < r.len()) {
                 // material within two cells of the tool's side, at or above its tip: as good as touching
                 let near = if removed > 0.0 { 1.0 } else { self.near_material(ci, p, 2.0 * self.cell + 0.05) };
@@ -1827,6 +1835,7 @@ impl Sim {
         // slides along an edge taking a little more of each cell at every position
         let passes = c.chamfer_cut.is_some() && !rapid;
         self.pass_cut = 0.0;
+        self.under = 0.0;
         if passes {
             if self.pass_of != Some(ci) || self.pass.len() != self.stock.len() {
                 self.pass.clear();
@@ -1945,6 +1954,7 @@ impl Sim {
                         if cut > 0.0 {
                             removed += cut * area;
                             deepest = deepest.max(cut);
+                            self.under = self.under.max(c.radius - rho);
                             let h = &mut self.cuts[k];
                             if h[0].0 != tag {
                                 h.rotate_right(1);
@@ -2402,6 +2412,27 @@ mod tests {
         }
         s.bounds.refresh(&a.stock, nx, ny);
         assert!(a.floor <= a.lo.iter().copied().fold(f32::INFINITY, f32::min));
+    }
+
+    /// A slot mill under a ledge it cut: straight up from there goes through the ledge, out the way it came doesn't.
+    #[test]
+    fn an_undercut_cutter_rising_through_what_it_cut_under_is_a_rapid_into_stock() {
+        let part = Part::new(&[], &[], "top");
+        let mut cam = Cam::default();
+        let slot = crate::cam::presets().into_iter().find(|t| t.kind == ToolKind::Slot).unwrap();
+        let r = slot.radius();
+        let t = cam.add_tool(slot);
+        let stock = (DVec3::new(0.0, 0.0, 0.0), DVec3::new(60.0, 40.0, 12.0));
+        let run = |out: Vec<Move>| {
+            // in from the side, 0.4 mm into it at half its height
+            let mut moves = vec![Move::Rapid([30.0, -r - 5.0, 20.0]), Move::Rapid([30.0, -r - 5.0, 4.0]), Move::Feed([30.0, 0.4 - r, 4.0], 200.0), Move::Feed([40.0, 0.4 - r, 4.0], 200.0)];
+            moves.extend(out);
+            let mut sim = Sim::new(&cam, &part, stock, &[Toolpath { op: 1, tool: t, moves, ..Default::default() }], 600);
+            sim.run_to(usize::MAX, usize::MAX);
+            sim.events.iter().filter(|e| e.kind == EventKind::Rapid).count()
+        };
+        assert_eq!(run(vec![Move::Rapid([40.0, -r - 5.0, 4.0]), Move::Rapid([40.0, -r - 5.0, 20.0])]), 0);
+        assert!(run(vec![Move::Rapid([40.0, 0.4 - r, 20.0])]) > 0);
     }
 
     /// A drill pecking down through a plate: every re-entry rapid stops 0.3 mm above the last depth, so it
