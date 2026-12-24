@@ -2706,8 +2706,9 @@ pub fn build_bodies(doc: &Document) -> Vec<Body> {
     build_model(doc).0
 }
 
-/// The bodies (see `build_bodies`), each feature's status and the frames of planes and sketches.
-fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId, Frame>) {
+/// The bodies (see `build_bodies`), each feature's status, the frames of planes and sketches and the
+/// faces the features named.
+fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId, Frame>, Vec<naming::Named>) {
     let mut out = RebuildResult::default();
     // a studio derived from another that itself derives from others can come out differently by how deep
     // that goes (see Op::Derived), so what is built for it there isn't kept
@@ -2715,7 +2716,7 @@ fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId
     let skip = known_bad(doc);
     if !resume_enabled() || nested {
         let (m, _) = run_features(doc, &skip, None, &mut out, &mut |_| ());
-        return (m.bodies, out.features, m.frames);
+        return (m.bodies, out.features, m.frames, m.named);
     }
     let hashes = feature_hashes(doc, &skip);
     let (m, steps) = run_features(doc, &skip, Some(&hashes), &mut out, &mut |_| ());
@@ -2724,7 +2725,7 @@ fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId
         // (faceted imports are shared between builds as it is, with their exact triangles)
         if unique_faces(s).len() >= 1500 { dup(s) } else { occ::copy(s).unwrap_or_else(|_| dup(s)) }
     };
-    (m.bodies.iter().map(|b| Body { id: b.id, shape: own(&b.shape) }).collect(), out.features, m.frames)
+    (m.bodies.iter().map(|b| Body { id: b.id, shape: own(&b.shape) }).collect(), out.features, m.frames, m.named)
 }
 
 /// How far the triangles of an exported STL may be off the part (mm).
@@ -5202,6 +5203,24 @@ pub struct ProjEdge {
     /// A circle seen edge on: its centre and its axis direction in the view.
     #[serde(default)]
     pub axis: Option<[f64; 4]>,
+    /// How far each of `pts` is towards the viewer (mm): with it they are model points.
+    #[serde(default)]
+    pub depth: Vec<f64>,
+    /// Views not square to the model (isometric): a circle's or arc's centre in the view, how far that is
+    /// towards the viewer, and its radius in the model.
+    #[serde(default)]
+    pub round: Option<[f64; 4]>,
+    /// What the edge is called: see `EdgeFaces`. None when it isn't between two faces, or those aren't named.
+    #[serde(default)]
+    pub names: Option<EdgeFaces>,
+}
+
+/// The names of the faces an edge is between, and of those it runs into at its start and its end. A face
+/// can have several names (flush faces of two features joined to one).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct EdgeFaces {
+    pub sides: [Vec<crate::doc::FaceName>; 2],
+    pub ends: [Vec<crate::doc::FaceName>; 2],
 }
 
 /// A hole from a Hole feature, as seen in a view.
@@ -5261,9 +5280,9 @@ struct HoleSpec {
     v2: f64,
 }
 
-/// Build the document, noting the holes its Hole features make.
-fn build_with_holes(doc: &Document) -> (Vec<Body>, Vec<HoleSpec>) {
-    let (bodies, statuses, frames) = build_model(doc);
+/// Build the document, noting the holes its Hole features make and the faces its features named.
+fn build_with_holes(doc: &Document) -> (Vec<Body>, Vec<HoleSpec>, Vec<naming::Named>) {
+    let (bodies, statuses, frames, named) = build_model(doc);
     // for the holes' sizes and places, which come from the document and its sketches' frames alone
     let m = Model { frames, ..Model::new(doc) };
     let ok = |id: FeatId| statuses.iter().any(|s| s.id == id && s.error.is_none());
@@ -5283,7 +5302,7 @@ fn build_with_holes(doc: &Document) -> (Vec<Body>, Vec<HoleSpec>) {
             }
         }
     }
-    (bodies, holes)
+    (bodies, holes, named)
 }
 
 fn polylines_2d(s: &Shape) -> Vec<Vec<[f64; 2]>> {
@@ -5294,17 +5313,22 @@ fn polylines_2d(s: &Shape) -> Vec<Vec<[f64; 2]>> {
 /// Section views cut the parts square to the view (through the middle unless a cut is given)
 /// and hatch the cut.
 pub fn project(doc: &Document, views: &[ProjReq]) -> Vec<ProjView> {
-    let mut built: Option<(Vec<Body>, Vec<HoleSpec>)> = None;
+    let mut built: Option<(Vec<Body>, Vec<HoleSpec>, Vec<naming::Named>)> = None;
     views
         .iter()
         .map(|req| {
             // the parts to show, each with an identity for dimension anchors
             let mut parts: Vec<(BodyId, Shape)> = vec![];
             let mut holes: Vec<(DVec3, DVec3, &HoleSpec)> = vec![];
+            let mut cache: HashMap<usize, (Vec<Body>, Vec<naming::Named>)> = HashMap::new();
+            // where each part is, and which body of which Part Studio in `cache` it is (none: the document's own)
+            let mut placed: Vec<(DMat3, DVec3, Option<(usize, BodyId)>)> = vec![];
             if req.items.is_empty() {
-                let (bodies, specs) = built.get_or_insert_with(|| build_with_holes(doc));
+                built.get_or_insert_with(|| build_with_holes(doc));
+                let Some((bodies, specs, _)) = &built else { return ProjView::default() };
                 for b in bodies.iter().filter(|b| req.bodies.is_empty() || req.bodies.contains(&b.id)) {
                     parts.push((b.id, dup(&b.shape)));
+                    placed.push((DMat3::IDENTITY, DVec3::ZERO, None));
                 }
                 // holes in the parts shown
                 for h in specs.iter() {
@@ -5314,17 +5338,41 @@ pub fn project(doc: &Document, views: &[ProjReq]) -> Vec<ProjView> {
                 }
             } else {
                 let studios = STUDIOS.lock().map(|s| s.clone()).unwrap_or_default();
-                let mut cache: HashMap<usize, Vec<Body>> = HashMap::new();
                 for (k, (studio, body, m)) in req.items.iter().enumerate() {
-                    let bs = cache.entry(*studio).or_insert_with(|| studios.get(*studio).map(build_bodies).unwrap_or_default());
-                    let Some(b) = bs.iter().find(|b| b.id == *body) else { continue };
+                    let bs = cache.entry(*studio).or_insert_with(|| {
+                        studios.get(*studio).map(build_model).map(|(bodies, _, _, named)| (bodies, named)).unwrap_or_default()
+                    });
+                    let Some(b) = bs.0.iter().find(|b| b.id == *body) else { continue };
                     let rot = DMat3::from_cols(DVec3::new(m[0], m[4], m[8]), DVec3::new(m[1], m[5], m[9]), DVec3::new(m[2], m[6], m[10]));
-                    if let Ok(s) = occ::transform(&b.shape, rot, DVec3::new(m[3], m[7], m[11])) {
+                    let t = DVec3::new(m[3], m[7], m[11]);
+                    if let Ok(s) = occ::transform(&b.shape, rot, t) {
                         parts.push(((k as u64, 0), s));
+                        placed.push((rot, t, Some((*studio, *body))));
                     }
                 }
             }
-            project_parts(parts, &holes, req)
+            // what the edges of part `i` (now of shape `s`) are called; `cut` is the section's plane
+            let mut known: HashMap<(usize, BodyId), Vec<Option<EdgeFaces>>> = HashMap::new();
+            let mut names = |i: usize, s: &Shape, cut: Option<(DVec3, DVec3)>| {
+                let (rot, t, item) = &placed[i];
+                let named = match item {
+                    Some((studio, _)) => cache.get(studio).map(|c| c.1.as_slice()),
+                    None => built.as_ref().map(|b| b.2.as_slice()),
+                };
+                // (a part shown several times is named once; a section cuts each its own way)
+                let key = item.filter(|_| cut.is_none());
+                if let Some(n) = key.and_then(|k| known.get(&k)) {
+                    return n.clone();
+                }
+                let back = rot.transpose();
+                let own = if item.is_some() { occ::transform(s, back, -(back * *t)).and_then(|s| occ::copy(&s)) } else { occ::copy(s) };
+                let n = own.map(|s| naming::edge_names(&s, named.unwrap_or_default(), cut.map(|(p, d)| (back * (p - *t), back * d)))).unwrap_or_default();
+                if let Some(k) = key {
+                    known.insert(k, n.clone());
+                }
+                n
+            };
+            project_parts(parts, &holes, req, &mut names)
         })
         .collect()
 }
@@ -5334,7 +5382,8 @@ fn aabb_contains(s: &Shape, p: DVec3, margin: f64) -> bool {
     (p - bb.min()).min_element() > -margin && (bb.max() - p).min_element() > -margin
 }
 
-fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)], req: &ProjReq) -> ProjView {
+/// `names(i, shape, cut)` gives the names of the edges of part `i` (numbered as in `parts`).
+fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)], req: &ProjReq, names: &mut dyn FnMut(usize, &Shape, Option<(DVec3, DVec3)>) -> Vec<Option<EdgeFaces>>) -> ProjView {
     let (d, u) = (DVec3::from(req.dir).normalize_or(DVec3::Z), DVec3::from(req.up).normalize_or(DVec3::Y));
     let vx = u.cross(d).normalize_or(DVec3::X);
     let vy = d.cross(vx);
@@ -5349,7 +5398,8 @@ fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)
             to2((bb.min() + bb.max()) / 2.0)
         }).collect();
     }
-    let mut parts = parts;
+    let mut parts: Vec<(BodyId, Shape, usize)> = parts.into_iter().enumerate().map(|(i, (id, s))| (id, s, i)).collect();
+    let mut plane = None;
     if req.section {
         let bb = opencascade::bounding_box::aabb(&all);
         let size = (bb.max() - bb.min()).length() * 2.0 + 10.0;
@@ -5357,6 +5407,7 @@ fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)
         let cut = req.cut.unwrap_or(mid.dot(d));
         let c = mid + d * (cut - mid.dot(d));
         v.cut = Some(cut);
+        plane = Some((c, d));
         // remove the half towards the viewer, part by part so each keeps its identity
         if let Ok(h) = half_space(c, d, size) {
             for p in parts.iter_mut() {
@@ -5366,7 +5417,7 @@ fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)
             }
         }
         // hatch the faces lying on the cutting plane
-        for (_, s) in &parts {
+        for (_, s, _) in &parts {
             for f in unique_faces(s) {
                 let g = face_geom(&f);
                 if !(g.planar && g.normal.dot(d) > 0.999 && (g.center - c).dot(d).abs() < 1e-4 * size.max(1.0)) {
@@ -5397,8 +5448,11 @@ fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)
     }
     // a hidden edge lying under a visible one is not shown
     v.hidden = drop_covered(&v.hidden, &v.visible, 0.02);
+    // not looking along an axis of the model
+    let tilted = d.abs().max_element() < 0.999;
     // model edges with their identity
-    for (part, s) in &parts {
+    for (part, s, pi) in &parts {
+        let called = names(*pi, s, plane);
         for (i, e) in unique_edges(s).iter().enumerate() {
             let pts3: Vec<DVec3> = e.approximation_segments().collect();
             if pts3.len() < 2 {
@@ -5410,11 +5464,14 @@ fn project_parts(parts: Vec<(BodyId, Shape)>, holes: &[(DVec3, DVec3, &HoleSpec)
                 opencascade::primitives::EdgeType::Circle => 1,
                 _ => 2,
             };
-            let mut pe = ProjEdge { part: *part, index: i as u32, kind, pts: pts3.iter().map(|p| to2(*p)).collect(), circle: None, axis: None };
+            let mut pe = ProjEdge { part: *part, index: i as u32, kind, pts: pts3.iter().map(|p| to2(*p)).collect(), depth: pts3.iter().map(|p| p.dot(d)).collect(), names: called.get(i).cloned().flatten(), ..Default::default() };
             if kind == 1 && pts3.len() >= 3 {
                 if let Some((c, n)) = circle_from_points(&pts3) {
                     let r = (pts3[0] - c).length();
                     let c2 = to2(c);
+                    if tilted {
+                        pe.round = Some([c2[0], c2[1], c.dot(d), r]);
+                    }
                     if n.dot(d).abs() > 0.999 {
                         pe.circle = Some([c2[0], c2[1], r]);
                     } else if n.dot(d).abs() < 1e-3 {

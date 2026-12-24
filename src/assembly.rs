@@ -164,6 +164,12 @@ fn leaf_paths(all: &[Assembly], inst: &Instance) -> Vec<(Vec<u64>, Pose)> {
     out
 }
 
+/// The ids of the instances to go through to each part of an instance in sight (its own first), in the order
+/// of `leaves`.
+pub fn ways(all: &[Assembly], inst: &Instance) -> Vec<Vec<u64>> {
+    leaf_paths(all, inst).into_iter().zip(leaves_shown(all, inst)).filter(|(_, (_, shown))| *shown).map(|((path, _), _)| [vec![inst.id], path].concat()).collect()
+}
+
 /// Remember every mate connector on a part inside a sub-assembly, before the assemblies change;
 /// `put_back` then keeps each on its part.
 pub fn carry(all: &[Assembly]) -> Vec<Carried> {

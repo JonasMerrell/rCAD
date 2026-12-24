@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::doc::BodyId;
+use crate::doc::{BodyId, FaceName};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DrawView {
@@ -197,7 +197,7 @@ pub struct DrawDim {
 }
 
 /// A point on a model edge as seen in a view (see kernel::ProjEdge).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Anchor {
     /// The part (body id, or (item, 0) in an assembly view) and the edge's index in it.
     pub part: BodyId,
@@ -208,6 +208,29 @@ pub struct Anchor {
     pub at: u8,
     #[serde(default)]
     pub t: f64,
+    /// Which edge it is, whatever its number: with it the dimension stays on that edge, or is lost with it.
+    /// Without (older drawings, edges the kernel has no name for) the number is followed, and a renumbered
+    /// part shows in where its dimensions were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<EdgeName>,
+}
+
+/// What a model edge is, independent of its number and place.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct EdgeName {
+    /// The two faces it is between.
+    pub faces: Vec<FaceName>,
+    /// For a point at one of its ends, the face it runs into there; for one along it, those at its start
+    /// and end. Empty when they have no name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<Option<FaceName>>,
+    /// When several places have this name (the two sides of a hole cut through its axis): how many, and which
+    /// it is by the edges' numbers and by where they are in the view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same: Option<[u32; 3]>,
+    /// Assembly views: the instances to go through to the part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item: Vec<u64>,
 }
 
 impl DrawDim {
@@ -223,10 +246,35 @@ impl DrawDim {
 pub enum DimTol {
     /// ±value
     Symmetric { value: f64 },
-    /// +upper / −lower deviations
+    /// +upper / −lower deviations. Each has its own sign: `lower` is how far down, so −0.01 is a lower limit
+    /// of +0.01, and an `upper` of −0.01 an upper one of −0.01.
     Deviation { upper: f64, lower: f64 },
     /// The two limit sizes (nominal + upper, nominal − lower)
     Limits { upper: f64, lower: f64 },
+}
+
+impl DimTol {
+    /// The upper and lower deviations from the nominal size, each with its sign.
+    pub fn deviations(&self) -> [f64; 2] {
+        match *self {
+            DimTol::Symmetric { value } => [value.abs(), -value.abs()],
+            DimTol::Deviation { upper, lower } | DimTol::Limits { upper, lower } => [upper, -lower],
+        }
+    }
+
+    /// Why the tolerance can't be: its upper limit is below its lower one.
+    pub fn check(&self) -> Result<(), String> {
+        let [up, low] = self.deviations();
+        if !(up.is_finite() && low.is_finite()) {
+            return Err("a tolerance's limits have to be numbers".into());
+        }
+        // (limits typed as equal can differ in the last digit)
+        if up < low - 1e-9 {
+            let f = |v: f64| format!("{}{}", if v < 0.0 { "−" } else { "+" }, crate::expr::trim(v.abs(), 6));
+            return Err(format!("the tolerance's upper limit ({}) is below its lower limit ({})", f(up), f(low)));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

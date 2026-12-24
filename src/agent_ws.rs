@@ -546,16 +546,18 @@ impl Session {
             "dimensions": d.dims.iter().map(|x| {
                 let mut j = json!({"id": x.id, "view": x.view, "kind": DIM_KINDS.get(x.kind as usize), "a": x.a.map(round), "b": x.b.map(round), "prefix": x.prefix});
                 let u = d.views.iter().find(|v| v.id == x.view).and_then(|v| self.studio_doc(v.studio)).map(|doc| doc.units).unwrap_or_default();
-                let value = match x.kind {
-                    1 => Some((x.b[0] - x.a[0]).abs()),
-                    2 => Some((x.b[1] - x.a[1]).abs()),
-                    0 => Some(glam::DVec2::from(x.a).distance(x.b.into())),
-                    3 => Some(glam::DVec2::from(x.a).distance(x.b.into())),
-                    4 => Some(glam::DVec2::from(x.a).distance(x.b.into()) * 2.0),
-                    _ => None,
-                };
-                if let Some(v) = value {
-                    j["text"] = json!(format!("{}{}{}{}", x.prefix, match x.kind { 3 => "R", 4 => "Ø", _ => "" }, drawing_ui::fmt_len(d, u, v), x.suffix));
+                let view = d.views.iter().find(|v| v.id == x.view);
+                let size = view.map(|v| drawing_ui::size_of(drawing_ui::view_proj(self, d, v), v, x));
+                let value = size.as_ref().and_then(|s| s.as_ref().ok()).copied();
+                let text = |s: String| json!(format!("{}{}{s}{}", x.prefix, match x.kind { 3 => "R", 4 => "Ø", _ => "" }, x.suffix));
+                match (&size, value) {
+                    (_, Some(v)) if x.kind == 5 => j["text"] = text(format!("{}°", crate::expr::trim(v, d.decimals.unwrap_or(1).max(1) as usize))),
+                    (_, Some(v)) => j["text"] = text(drawing_ui::fmt_len(d, u, v)),
+                    (Some(Err(e)), _) => {
+                        j["text"] = text("?".into());
+                        j["problem"] = json!(e);
+                    }
+                    _ => {}
                 }
                 if !x.suffix.is_empty() {
                     j["suffix"] = json!(x.suffix);
@@ -568,6 +570,10 @@ impl Session {
                 }
                 if let Some(t) = x.tol {
                     j["tolerance"] = json!(t);
+                    j["deviations"] = json!(t.deviations().map(|v| v + 0.0));
+                    if let Some(v) = value {
+                        j["tolerance_text"] = json!(drawing_ui::tol_text(d, u, x.kind, v, t));
+                    }
                 }
                 j
             }).collect::<Vec<_>>(),
@@ -575,7 +581,7 @@ impl Session {
             "gdt": d.gdts.iter().map(|g| json!({"id": g.id, "kind": g.kind, "tolerance": g.tol, "datums": g.datums, "position": g.pos, "sheet": g.sheet + 1})).collect::<Vec<_>>(),
             "title_block": d.title, "decimals": d.decimals,
             "warnings": warnings,
-            "note": "Coordinates: view points/circles are in the view's model mm (pass them to dimension a/b); positions are sheet mm from the bottom-left. Dimensions are attached to the model's edges and follow model changes; 'dangling' ones lost their geometry.",
+            "note": "Coordinates: view points/circles are in the view's model mm (pass them to dimension a/b); positions are sheet mm from the bottom-left. On isometric views linear dimensions, radii and angles say what the model measures, not what the view shows; text '?' has a problem that says why there is no such size. Dimensions are attached to the model's edges and follow model changes; 'dangling' ones lost their geometry.",
         }))
     }
 
@@ -667,6 +673,7 @@ impl Session {
                 d.next_id -= 1;
                 self.project_drawing(di)?;
                 let p = drawing_ui::view_proj(self, &self.ws.drawings[di], &v).cloned();
+                let items = drawing_ui::view_items(&self.ws, &self.ws.drawings[di], &v);
                 let d = &mut self.ws.drawings[di];
                 d.next_id += 1;
                 let b = match kind {
@@ -696,18 +703,30 @@ impl Session {
                     Some(Value::Number(n)) => Some(DimTol::Symmetric { value: n.as_f64().unwrap_or(0.0) }),
                     Some(t) => {
                         let f = |k: &str| t.get(k).and_then(|v| v.as_f64());
-                        match (f("plus").or(f("upper")), f("minus").or(f("lower")), t.get("limits").and_then(|l| l.as_bool()).unwrap_or(false)) {
-                            (Some(u), Some(l), true) => Some(DimTol::Limits { upper: u, lower: l.abs() }),
-                            (Some(u), Some(l), false) => Some(DimTol::Deviation { upper: u, lower: l.abs() }),
-                            _ => return Err("tolerance: a number (±), or {plus, minus} (deviations), with limits:true for limit sizes".into()),
-                        }
+                        let limits = t.get("limits").and_then(|l| l.as_bool()).unwrap_or(false);
+                        // both limits with their signs, or how far up and how far down
+                        let (upper, lower) = match t.get("deviations").map(|d| (d.as_array().map(|d| d.len()), arr2(d))) {
+                            Some((Some(2), Some([u, l]))) if ["plus", "minus", "upper", "lower"].iter().all(|k| t.get(k).is_none()) => (u, -l),
+                            Some(_) => return Err("tolerance: deviations is [upper, lower], both with their sign, e.g. [0.03, 0.01] for +0.03/+0.01, and goes without plus and minus".into()),
+                            None => match (f("plus").or(f("upper")), f("minus").or(f("lower"))) {
+                                (Some(u), Some(l)) => (u, l.abs()),
+                                _ => return Err("tolerance: a number (±), {plus, minus} (how far up and down) or {deviations: [upper, lower]} (each with its sign, e.g. [0.03, 0.01]), with limits:true for limit sizes".into()),
+                            },
+                        };
+                        Some(if limits { DimTol::Limits { upper, lower } } else { DimTol::Deviation { upper, lower } })
                     }
                 };
+                if let Some(t) = &tol {
+                    t.check()?;
+                }
                 let mut dm = DrawDim { id, view: v.id, a, b, kind, offset, extra, prefix, suffix, tol, ..Default::default() };
                 let mut warn = None;
                 match &p {
                     Some(p) => {
-                        drawing_ui::anchor_dim(p, &mut dm);
+                        drawing_ui::attach(p, &items, &v, &mut dm);
+                        if drawing_ui::tilted(&v.dir) {
+                            drawing_ui::true_size(p, &dm)?;
+                        }
                         if dm.anchors.is_empty() {
                             warn = Some("these points are not on the view's edges, so the dimension will not follow model changes (use points, circle centres or line ends from drawing_info)");
                         }

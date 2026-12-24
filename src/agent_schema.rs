@@ -475,7 +475,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
                 "tolerance": json!({"oneOf": [
                     t("string", "GD&T tolerance like 'Ø0.1', or the title block's general tolerance"),
                     t("number", "dimension: ± value"),
-                    obj(json!({"plus": t("number", "upper deviation"), "minus": t("number", "lower deviation"), "upper": t("number", "same as plus"), "lower": t("number", "same as minus"), "limits": t("boolean", "show limit sizes")}), &[], "dimension: deviations")
+                    obj(json!({"plus": t("number", "upper deviation"), "minus": t("number", "lower deviation, how far below the size (0.05 and -0.05 are both −0.05)"), "deviations": json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[upper, lower], each with its own sign: [0.03, 0.01] is +0.03/+0.01, [-0.01, -0.03] is −0.01/−0.03 (instead of plus and minus)"}), "upper": t("number", "same as plus"), "lower": t("number", "same as minus"), "limits": t("boolean", "show limit sizes")}), &[], "dimension: deviations")
                 ], "description": "tolerance"}),
                 "text": t("string", "note text"), "datums": t("string", "GD&T datums, e.g. 'A B'"), "leader": xy("leader end, sheet mm"),
                 "part": t("string", "title block: part name"), "part_no": t("string", "title block: part number"), "material": t("string", "title block: material"), "stock": t("string", "title block: raw stock under the material (default the part's stock size; none leaves it out)"),
