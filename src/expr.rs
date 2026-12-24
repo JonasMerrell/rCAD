@@ -38,6 +38,22 @@ impl Units {
         }
     }
 
+    /// Decimals that a sketch dimension is written with, so that placing one moves nothing by more
+    /// than a couple of microns: three decimals of a metre are whole millimetres.
+    pub fn dim_decimals(self) -> usize {
+        match self {
+            Units::Mm => 3,
+            Units::Cm | Units::In => 4,
+            Units::Ft => 5,
+            Units::M => 6,
+        }
+    }
+
+    /// A sketch dimension's value, given in mm.
+    pub fn fmt_dim(self, mm: f64) -> String {
+        trim(mm / self.scale(), self.dim_decimals())
+    }
+
     /// Format a length given in mm.
     pub fn fmt(self, mm: f64) -> String {
         trim(mm / self.scale(), 3)
@@ -548,6 +564,25 @@ mod tests {
         // a plain number added to an area is one in the document's units too
         let env = Env { vars: &vars, units: Units::In };
         assert!(close(eval("sqrt(w*w + 1)", Kind::Length, &env).unwrap(), (900.0 + 25.4f64 * 25.4).sqrt()));
+    }
+
+    #[test]
+    fn dimensions_keep_a_couple_of_microns_in_any_unit() {
+        for u in Units::ALL {
+            for mm in [1234.5678f64, 12.3456, 0.0254, 58.42] {
+                let t = u.fmt_dim(mm);
+                assert!((t.parse::<f64>().unwrap() * u.scale() - mm).abs() < 2e-3, "{mm} mm reads {t} {}", u.label());
+            }
+            // no zeros for show
+            assert_eq!(u.fmt_dim(3.0 * u.scale()), "3");
+            assert_eq!(u.fmt_dim(2.5 * u.scale()), "2.5");
+        }
+        assert_eq!(Units::M.fmt_dim(12.3456), "0.012346");
+        assert_eq!(Units::Ft.fmt_dim(100.0), "0.32808");
+        assert_eq!(Units::In.fmt_dim(10.0), "0.3937");
+        assert_eq!(Units::Cm.fmt_dim(12.3456), "1.2346");
+        // millimetres as before
+        assert_eq!(Units::Mm.fmt_dim(12.34567), "12.346");
     }
 
     #[test]

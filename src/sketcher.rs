@@ -2373,7 +2373,7 @@ fn offset_selection(app: &mut App, side: DVec2, d: f64) -> bool {
         app.flash("Select the curves to offset first", ToastKind::Info);
         return false;
     }
-    let label = expr::trim(d / app.doc.units.scale(), 4);
+    let label = expr::trim(d / app.doc.units.scale(), app.doc.units.dim_decimals().max(4));
     match offset_curves(app.sk().0, &ids, side, d, &label) {
         Ok(out) => *app.sk_mut() = out,
         Err(e) => {
@@ -3293,7 +3293,7 @@ fn dimension_click(app: &mut App, h: Option<Sel>, raw: DVec2) {
 fn build_dimension(app: &App, pending: &[Sel], at: DVec2) -> Option<Constraint> {
     let (sk, _) = app.sk();
     let u = app.doc.units;
-    let fmt_len = |v: f64| expr::trim(v / u.scale(), 3);
+    let fmt_len = |v: f64| u.fmt_dim(v);
     let mk = |v: String| Dim::new(v, [0.0, 0.0]);
     let line = |id: Id| match sk.curve(id).map(|c| &c.geom) {
         Some(Geom::Line { a, b }) => Some((*a, *b)),
@@ -3857,7 +3857,7 @@ fn dim_text(sk: &Sketch, env: &Env, c: &Constraint) -> Option<String> {
         Constraint::Radius { .. } => "R",
         _ => "",
     };
-    let fmt = |v: f64| if angle { format!("{}°", expr::trim(v, 2)) } else { env.units.fmt(v) };
+    let fmt = |v: f64| if angle { format!("{}°", expr::trim(v, 2)) } else { env.units.fmt_dim(v) };
     if d.driven {
         return Some(match sk.measure(c) {
             Some(v) => format!("({prefix}{})", fmt(v)),
@@ -4584,6 +4584,11 @@ mod tests {
         let mut driven = dia("99");
         driven.dim_mut().unwrap().driven = true;
         assert_eq!(dim_text(&sk, &env, &driven).unwrap(), "(Ø12)");
+        // a label shows the decimals its dimension was given, and no zeros after them
+        let env = Env { vars: &vars, units: crate::expr::Units::M };
+        assert_eq!(dim_text(&sk, &env, &dia("0.012346")).unwrap(), "Ø0.012346");
+        assert_eq!(dim_text(&sk, &env, &dia("0.0120")).unwrap(), "Ø0.012");
+        assert_eq!(dim_text(&sk, &env, &driven).unwrap(), "(Ø0.012)");
     }
 
     #[test]
