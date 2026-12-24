@@ -143,6 +143,7 @@ struct World<'a> {
     vrank: Vec<i32>,
     clear: HashMap<String, f64>,
     layers: Vec<Layer>,
+    holes: Vec<pcb::BareHole>,
 }
 
 /// Copper of two nets that may touch.
@@ -175,6 +176,7 @@ impl<'a> World<'a> {
             vrank: vec![0; p.board.vias.len()],
             clear,
             layers: p.board.copper_layers(),
+            holes: p.bare_holes(),
         }
     }
 
@@ -280,7 +282,7 @@ impl<'a> World<'a> {
         }
         let b0 = &self.p.board;
         let cl = self.cl(&g.net, "");
-        if b0.holes.iter().any(|h| pcb::seg_point(a, b, h.at) < h.d / 2.0 + g.r + cl - 1e-6) {
+        if self.holes.iter().any(|h| pcb::seg_seg(a, b, h.a, h.b) < h.d / 2.0 + g.r + cl - 1e-6) {
             return true;
         }
         let o = &b0.outline;

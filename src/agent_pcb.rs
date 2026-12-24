@@ -756,20 +756,41 @@ impl Session {
                 let fills = pcb::fill_zones(p, &nl, &pads);
                 let its = pcb::items(p, &nl, &pads, &fills);
                 let air = pcb::ratsnest(&its, &pads, &fills);
+                let bare = p.bare_holes();
                 let parts: Vec<Value> = p
                     .parts
                     .iter()
                     .enumerate()
                     .map(|(i, x)| {
                         let (lo, hi) = p.court_world(x);
-                        json!({
+                        let mut v = json!({
                             "reference": x.reference, "value": x.value, "symbol": x.symbol, "footprint": x.footprint,
                             "at": r2(x.at), "rot": round(x.rot), "side": if x.bottom { "bottom" } else { "top" },
                             "courtyard": [r2(lo), r2(hi)], "sch": r2(x.sch), "sheet": p.sheet_name(crate::pcb_sheet::sheet_at(x.sch)), "fitted": p.fitted(i),
                             "bom": {"mpn": x.mpn, "manufacturer": x.manufacturer, "description": x.description, "datasheet": x.datasheet, "digikey": x.digikey, "package": x.package, "fields": x.fields.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<String, Value>>()},
                             "sim": sim_json(x, &p.sim),
-                            "pads": pads.iter().filter(|q| q.part == i).map(|q| json!({"pin": q.num, "at": r2(q.at), "net": q.net.map(|n| nl.nets[n].name.clone())})).collect::<Vec<_>>(),
-                        })
+                            "pads": pads.iter().filter(|q| q.part == i).map(|q| {
+                                let mut v = json!({"pin": q.num, "at": r2(q.at), "net": q.net.map(|n| nl.nets[n].name.clone())});
+                                if q.slot != [0.0; 2] {
+                                    v["slot"] = json!(r2([q.drill + 2.0 * q.slot[0], q.drill + 2.0 * q.slot[1]]));
+                                }
+                                if let Some(paste) = &q.paste {
+                                    v["paste"] = json!(paste);
+                                }
+                                v
+                            }).collect::<Vec<_>>(),
+                        });
+                        let holes: Vec<Value> = bare.iter().filter(|h| h.part == Some(i)).map(|h| {
+                            let mut v = json!({"at": r2(h.at()), "d": round(h.d)});
+                            if h.a != h.b {
+                                v["slot_ends"] = json!([r2(h.a), r2(h.b)]);
+                            }
+                            v
+                        }).collect();
+                        if !holes.is_empty() {
+                            v["non_plated_holes"] = json!(holes);
+                        }
+                        v
                     })
                     .collect();
                 let mut v = self.pcb_summary(pi);
@@ -870,10 +891,31 @@ impl Session {
                     let spec: crate::pcb_ipc::IpcSpec = serde_json::from_value(g.clone()).map_err(|e| format!("generate: {e}"))?;
                     im.footprints.push(crate::pcb_ipc::generate(&spec)?);
                 }
-                let fps: Vec<Value> = im.footprints.iter().map(|f| json!({"name": f.name, "pads": f.pads.len()})).collect();
+                let fps: Vec<Value> = im.footprints.iter().map(|f| {
+                    let mut v = json!({"name": f.name, "pads": f.copper_pads().count()});
+                    let n = f.pads.len() - f.copper_pads().count();
+                    if n > 0 {
+                        v["non_plated_holes"] = json!(n);
+                    }
+                    v
+                }).collect();
                 let syms: Vec<Value> = im.symbols.iter().map(|s| json!({"symbol": s.key, "pins": s.pins.len()})).collect();
                 let p = &mut self.ws.pcbs[pi];
-                let notes = crate::pcb_kicad::add_to(p, im);
+                // the pad edits are checked against the library as it will be, so that a bad one
+                // changes nothing
+                let edits = a.get("pads").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let mut next = p.clone();
+                let notes = crate::pcb_kicad::add_to(&mut next, im);
+                let mut edited: Vec<String> = vec![];
+                for (k, e) in edits.iter().enumerate() {
+                    let name = edit_pads(&mut next, e).map_err(|m| format!("pads[{k}]: {m}"))?;
+                    if !edited.contains(&name) {
+                        edited.push(name);
+                    }
+                }
+                *p = next;
+                p.use_library();
+                let edited: Vec<Value> = edited.iter().filter_map(|n| p.footprints.iter().find(|f| &f.name == n)).map(|f| json!({"name": f.name, "pads": f.pads.iter().enumerate().map(|(i, x)| pad_json(i, x)).collect::<Vec<_>>(), "used_by": p.parts.iter().filter(|q| q.footprint == f.name).map(|q| q.reference.clone()).collect::<Vec<_>>()})).collect();
                 let syms: Vec<Value> = syms.into_iter().map(|mut v| {
                     let key = v["symbol"].as_str().unwrap_or("").to_string();
                     if let Some(s) = p.symbols.iter().find(|s| s.key == key) {
@@ -882,9 +924,13 @@ impl Session {
                     }
                     v
                 }).collect();
-                json!({"pcb": pi, "footprints": fps, "symbols": syms, "notes": notes,
+                let mut v = json!({"pcb": pi, "footprints": fps, "symbols": syms, "notes": notes,
                     "library": {"footprints": p.footprints.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), "symbols": p.symbols.iter().map(|s| s.key.clone()).collect::<Vec<_>>()},
-                    "hint": "add parts with pcb_add_parts using symbol: \"Library:Name\" for imported symbols, and footprint: \"<name>\" for imported or generated footprints"})
+                    "hint": "add parts with pcb_add_parts using symbol: \"Library:Name\" for imported symbols, and footprint: \"<name>\" for imported or generated footprints"});
+                if !edited.is_empty() {
+                    v["edited"] = json!(edited);
+                }
+                v
             }
             "pcb_traces" => self.pcb_traces(a)?,
             "pcb_3d" => {
@@ -1287,14 +1333,14 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "pcb_connect", "description": "Connect pins into nets on the schematic: {\"nets\": {\"VCC\": [\"U1.8\", \"R1.1\"], \"GND\": [\"U1.1\", \"C1.2\"]}}. Pins are REF.PIN by number or by pin name. Each pin gets a short wire and a label (ground and supply ports for names like GND, VCC, +5V, 3V3); nets named by a port get the wider power track width. Returns the netlist.", "inputSchema": obj(json!({"pcb": pcb, "nets": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string", "description": "REF.PIN"}, "description": "pins"}, "description": "net name → list of pins"}}), &["pcb", "nets"])}),
         json!({"name": "pcb_edit", "description": "Change a PCB tab: board size/outline/thickness/colour/rules, parts (place them with at/rot/side, change value or footprint, delete), schematic wires and labels, mounting holes, copper pours (zones), clear_routing, auto_place.", "inputSchema": obj(edit, &["pcb"])}),
         json!({"name": "pcb_route", "description": "Route the board. With no tracks: autoroute every unrouted connection (net: only that one), shortest first on every copper layer with through vias, keeping the clearance; reports what failed. tracks: [{points: [[x, y], …], layer: top | bottom | in1, in2, …, width, net (default the net under the first point)}] and vias: [{at, net}] add copper by hand (auto: true also autoroutes the rest). pairs routes differential pairs together; tune and match lengthen nets with meanders. Returns the unrouted count.", "inputSchema": obj(json!({"pcb": pcb, "auto": {"type": "boolean", "description": "autoroute (default when no tracks or vias are given)"}, "net": {"type": "string", "description": "autoroute only this net"}, "tracks": {"type": "array", "items": {"type": "object", "properties": {"points": pts("track path"), "layer": layer.clone(), "width": num("width mm (default from the rules)"), "net": {"type": "string", "description": "net (default the one under the first point)"}}, "required": ["points"], "additionalProperties": false}, "description": "tracks to add"}, "vias": {"type": "array", "items": {"type": "object", "properties": {"at": xy("via centre, mm"), "net": {"type": "string", "description": "net (default the one under it)"}, "span": {"type": "array", "items": layer.clone(), "minItems": 2, "maxItems": 2, "description": "blind or buried via: the two layers it joins, e.g. [\"top\", \"in1\"] (default: through all layers)"}, "d": num("pad diameter mm (default from the net's rules)"), "drill": num("drill mm (default from the net's rules)")}, "required": ["at"], "additionalProperties": false}, "description": "vias to add"}, "pairs": {"type": "array", "items": {"type": "string", "description": "pair name or all"}, "description": "route these differential pairs (rules.pairs) side by side at their gap, before any autorouting"}, "tune": {"type": "array", "items": {"type": "object", "properties": {"net": {"type": "string", "description": "net"}, "length": num("target routed length, mm")}, "required": ["net", "length"], "additionalProperties": false}, "description": "lengthen nets to a target with meanders on their straight tracks"}, "match": {"type": "string", "description": "tune every net of this length rule up to its longest"}}), &["pcb"])}),
-        json!({"name": "pcb_info", "description": "A PCB tab's parts (board position, rotation, side, courtyard, schematic position, every pad with its board position and net), nets with their pins, the outline, rules and up to 100 airwires (unrouted connections).", "inputSchema": obj(json!({"pcb": pcb}), &["pcb"])}),
-        json!({"name": "check_pcb", "description": "Design rule check of the board (issues): clearances per net class and shorts, track widths, via drills and rings, hole spacing, copper near or off the board edge, keepouts, silkscreen on pads, overlapping courtyards, colliding 3D bodies, part heights, dangling tracks, starved thermals, unrouted connections. And the electrical rule check of the schematic (erc): unconnected pins, one-pin nets, outputs driving each other, power pins with no supply, undriven inputs, no-connect marks on wired pins, dangling labels and wires, duplicate references, unknown footprints. Each issue has its rule id (turn checks off with pcb_edit rules.off). ok:true when there are no errors.", "inputSchema": obj(json!({"pcb": pcb}), &["pcb"])}),
+        json!({"name": "pcb_info", "description": "A PCB tab's parts (board position, rotation, side, courtyard, schematic position, every pad with its board position and net, its slot [w, h] in the footprint's x and y and its paste setting when it has them, and the footprint's non_plated_holes), nets with their pins, the outline, rules and up to 100 airwires (unrouted connections).", "inputSchema": obj(json!({"pcb": pcb}), &["pcb"])}),
+        json!({"name": "check_pcb", "description": "Design rule check of the board (issues): clearances per net class and shorts, copper near mounting and other non-plated holes, track widths, drills and rings (slots by their width), hole spacing, copper near or off the board edge, keepouts, silkscreen on pads, overlapping courtyards, colliding 3D bodies, part heights, dangling tracks, starved thermals, unrouted connections. And the electrical rule check of the schematic (erc): unconnected pins, one-pin nets, outputs driving each other, power pins with no supply, undriven inputs, no-connect marks on wired pins, dangling labels and wires, duplicate references, unknown footprints. Each issue has its rule id (turn checks off with pcb_edit rules.off). ok:true when there are no errors.", "inputSchema": obj(json!({"pcb": pcb}), &["pcb"])}),
         json!({"name": "render_pcb", "description": "PNG of the board (copper of both layers, pours, pads, silkscreen, outline and airwires; layer: the one drawn on top) or of the schematic.", "inputSchema": obj(json!({"pcb": pcb, "view": {"type": "string", "enum": ["board", "schematic"], "description": "default board"}, "sheet": {"type": "string", "description": "schematic: the sheet by name or number (default the first)"}, "layer": {"type": "string", "pattern": "^(top|bottom|in[0-9]+)$", "description": "copper layer drawn on top: top, bottom or in1, in2, …"}, "width": {"type": "integer", "description": "image width px (default 1000)"}, "path": {"type": "string", "description": "also save the PNG here"}}), &["pcb"])}),
-        json!({"name": "export_pcb", "description": "Write the fabrication files: path ending .zip gets a ZIP of Gerbers (copper, mask, paste, silkscreen, edge cuts) and Excellon drill files as board makers such as JLCPCB take it, plus <name>-BOM.csv and <name>-CPL.csv (pick and place) beside it; any other path is a folder that gets every file. job: true (or outputs) runs the PCB's output job instead: every file in one .zip or folder, in gerbers/ (with a Gerber X2 job file and a drill drawing), assembly/ (BOM, pick and place), test/ (IPC-D-356A netlist), odb/ (ODB++) and a PDF of the schematic, assembly drawings and drill drawing.", "inputSchema": obj(json!({"pcb": pcb, "path": {"type": "string", "description": "output .zip or folder"}, "job": {"type": "boolean", "description": "run the output job (all outputs unless outputs turned some off)"}, "variant": {"type": "string", "description": "make this variant active first (\"\" for the base design): the BOM and pick and place follow it"}, "outputs": {"type": "object", "description": "turn job outputs on or off (kept with the PCB) and run the job", "properties": job_props}}), &["pcb", "path"])}),
+        json!({"name": "export_pcb", "description": "Write the fabrication files: path ending .zip gets a ZIP of Gerbers (copper, mask, paste, silkscreen, edge cuts) and Excellon drill files (plated and non-plated holes apart, slots as routed slots) as board makers such as JLCPCB take it, plus <name>-BOM.csv and <name>-CPL.csv (pick and place) beside it; any other path is a folder that gets every file. job: true (or outputs) runs the PCB's output job instead: every file in one .zip or folder, in gerbers/ (with a Gerber X2 job file and a drill drawing), assembly/ (BOM, pick and place), test/ (IPC-D-356A netlist), odb/ (ODB++) and a PDF of the schematic, assembly drawings and drill drawing.", "inputSchema": obj(json!({"pcb": pcb, "path": {"type": "string", "description": "output .zip or folder"}, "job": {"type": "boolean", "description": "run the output job (all outputs unless outputs turned some off)"}, "variant": {"type": "string", "description": "make this variant active first (\"\" for the base design): the BOM and pick and place follow it"}, "outputs": {"type": "object", "description": "turn job outputs on or off (kept with the PCB) and run the job", "properties": job_props}}), &["pcb", "path"])}),
         json!({"name": "kicad_search", "description": "Search KiCad's official community libraries (about 23,000 symbols and 15,000 footprints, most with STEP 3D models; CC-BY-SA 4.0 with a design exception). Downloads them on first use (about 60 MB). Symbols come back as keys like \"Device:R\" or \"MCU_RaspberryPi:RP2040\" with their default footprint: give such a key as pcb_add_parts symbol (and optionally a \"Lib:Name\" footprint) to place it. Power symbols (power: true) are nets: use a power or ground label with that name instead.", "inputSchema": obj(json!({"query": {"type": "string", "description": "words to find in names, keywords and descriptions (\"opamp dual\", \"usb c receptacle\"), or Lib:Name"}, "kind": {"type": "string", "enum": ["symbol", "footprint"], "description": "what to search (default symbol)"}, "for_symbol": {"type": "string", "description": "with kind footprint: only footprints this symbol's filters and pin count accept"}, "power": {"type": "boolean", "description": "only power symbols"}, "limit": {"type": "integer", "description": "most results (default 15)"}}), &["query"])}),
         json!({"name": "digikey_search", "description": "Search Digi-Key for parts (needs the user's Digi-Key API client ID and secret in the PCB tab's Digi-Key settings), or search a CSV downloaded from digikey.com (search table, cart or list) with csv. Returns products with Digi-Key number, MPN, manufacturer, description, datasheet, package, stock, price and parameters, plus the symbol, value and footprint they would get.", "inputSchema": obj(json!({"query": {"type": "string", "description": "part number or keywords (\"10k 0805 1%\"); with csv, text to filter rows by (* for all)"}, "limit": {"type": "integer", "description": "most results (default 10)"}, "csv": {"type": "string", "description": "path of a CSV downloaded from digikey.com, instead of the API"}}), &["query"])}),
         json!({"name": "pcb_digikey", "description": "Use a Digi-Key part on a PCB: fill part reference's MPN, manufacturer, description, datasheet, Digi-Key number, package and BOM fields (and its value and footprint unless set_value is false), or with no reference add a new part from it (symbol, value and footprint from the product). Uses the API, or a CSV from digikey.com with csv.", "inputSchema": obj(json!({"pcb": pcb, "part_number": {"type": "string", "description": "Digi-Key or manufacturer part number, or a digikey.com product link"}, "reference": {"type": "string", "description": "the part to fill (default: add a new part)"}, "set_value": {"type": "boolean", "description": "also set the value and footprint from the product (default true)"}, "symbol": {"type": "string", "description": "new part: symbol key (default from the product's category)"}, "sch": xy("new part: schematic position"), "csv": {"type": "string", "description": "path of a CSV downloaded from digikey.com, instead of the API"}}), &["pcb", "part_number"])}),
-        json!({"name": "pcb_library", "description": "The PCB's own part library. import: a KiCad footprint (.kicad_mod), symbol library (.kicad_sym), a folder (.pretty, .kicad_symdir or a download with both) or a ZIP (SnapEDA, Ultra Librarian, SamacSys and similar give KiCad ZIPs). Symbols become \"Library:Name\" keys with their pins, drawing and electrical pin types (used by the ERC); a symbol's footprint is linked when it was imported too. generate: IPC-7351B land patterns from datasheet dimensions (mm, nominal), named the IPC way (RESC2012X50N, SOIC127P600X175-8N, QFN50P400X400X90-17N): chip {family: chip, size: 0805, kind: R|C|L|D|LED} or {body: [L, W], lead, height}; sop/qfp {pins, pitch, body, span: [toe-to-toe x, y], lead (foot length), lead_w, height, ep}; son/qfn {pins, pitch, body, lead, lead_w, height, ep: [w, h] exposed pad}; bga {pitch, ball, rows, cols, height}. density M, N (default) or L.", "inputSchema": obj(json!({"pcb": pcb, "import": {"type": "string", "description": "KiCad file, folder or ZIP to import"}, "generate": {"type": "array", "description": "IPC-7351 footprints to generate", "items": {"type": "object", "properties": {
+        json!({"name": "pcb_library", "description": "The PCB's own part library. import: a KiCad footprint (.kicad_mod), symbol library (.kicad_sym), a folder (.pretty, .kicad_symdir or a download with both) or a ZIP (SnapEDA, Ultra Librarian, SamacSys and similar give KiCad ZIPs). Symbols become \"Library:Name\" keys with their pins, drawing and electrical pin types (used by the ERC); a symbol's footprint is linked when it was imported too. generate: IPC-7351B land patterns from datasheet dimensions (mm, nominal), named the IPC way (RESC2012X50N, SOIC127P600X175-8N, QFN50P400X400X90-17N): chip {family: chip, size: 0805, kind: R|C|L|D|LED} or {body: [L, W], lead, height}; sop/qfp {pins, pitch, body, span: [toe-to-toe x, y], lead (foot length), lead_w, height, ep}; son/qfn {pins, pitch, body, lead, lead_w, height, ep: [w, h] exposed pad}; bga {pitch, ball, rows, cols, height}. density M, N (default) or L. pads: set slotted holes, non-plated holes and solder paste on pads of the PCB's own footprints (imported or generated ones, not the built-in ones); every part using the footprint gets them. KiCad imports bring theirs along. A footprint named there comes back in `edited` with its pads and their indices; give only `footprint` to list them.", "inputSchema": obj(json!({"pcb": pcb, "import": {"type": "string", "description": "KiCad file, folder or ZIP to import"}, "generate": {"type": "array", "description": "IPC-7351 footprints to generate", "items": {"type": "object", "properties": {
             "family": {"type": "string", "enum": ["chip", "sop", "qfp", "son", "qfn", "bga"], "description": "package family"},
             "kind": {"type": "string", "description": "chip: R, C, L, D, LED or F"},
             "size": {"type": "string", "description": "chip: EIA size 0201 0402 0603 0805 1206 1210 2010 2512"},
@@ -1313,7 +1359,22 @@ pub fn tools() -> Vec<Value> {
             "rows": {"type": "integer", "description": "BGA rows"},
             "cols": {"type": "integer", "description": "BGA columns"},
             "density": {"type": "string", "enum": ["M", "N", "L"], "description": "IPC density level: M most, N nominal, L least"}
-        }, "additionalProperties": false}}}), &["pcb"])}),
+        }, "additionalProperties": false}}, "pads": {"type": "array", "description": "hole and solder paste settings of footprint pads", "items": {"type": "object", "properties": {
+            "footprint": {"type": "string", "description": "a footprint of the PCB's own library"},
+            "pad": {"type": "string", "description": "pad number: every pad with it"},
+            "index": {"type": "integer", "description": "or one pad by its index in the footprint, from 0 (non-plated holes have no number)"},
+            "drill": num("round hole diameter mm (0: a surface mount pad)"),
+            "slot": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "slotted hole: overall size [x, y] mm in the footprint's axes, rounded ends"},
+            "plated": {"type": "boolean", "description": "false: a non-plated hole, with no copper and no net (locating pegs, screws)"},
+            "paste": {"type": ["string", "object"], "properties": {
+                "margin": {"type": ["number", "array"], "items": {"type": "number"}, "description": "mm larger on each side, or [x, y]"},
+                "windows": {"type": "array", "items": {"type": "object", "properties": {
+                    "at": {"type": "array", "items": {"type": "number"}, "description": "centre [x, y]"},
+                    "size": {"type": "array", "items": {"type": "number"}, "description": "[w, h]"},
+                    "shape": {"type": "string", "enum": ["rect", "round", "oval", "round_rect"], "description": "its shape"}
+                }, "additionalProperties": false}, "description": "stencil openings"}
+            }, "additionalProperties": false, "description": "solder paste (without it a surface mount pad is full and a pad with a hole has none): \"full\" (the whole pad), \"off\", {\"margin\": m or [mx, my]} (mm larger on each side than the pad, negative smaller) or {\"windows\": [{\"at\": [x, y], \"size\": [w, h], \"shape\": \"rect\"}]} (these openings, in footprint coordinates; shape rect, round, oval or round_rect)"}
+        }, "required": ["footprint"], "additionalProperties": false}}}), &["pcb"])}),
         json!({"name": "pcb_traces", "description": "Trace solver. pcb: every routed net (or net with a current/impedance target) solved: track length and widths, worst pad-to-pad resistance through tracks and vias and the voltage drop at the net's current, temperature rise (IPC-2221), the width the current needs at the allowed rise, impedance of its tracks (microstrip over the stackup) and the width an impedance target needs; plus the stackup and the current/impedance findings check_pcb also reports. calc: work out one track: current capacity, rise, resistance, drop, power, Z0, εeff, delay and differential impedance, and the widths or gap for z_target / zdiff_target (defaults from the board's top layer when pcb is given).", "inputSchema": obj(json!({"pcb": pcb, "calc": {"type": "object", "properties": {
             "width": num("track width mm"), "copper_oz": num("copper weight oz (1 = 35 µm)"), "layer": {"type": "string", "enum": ["outer", "inner"], "description": "for heating (default outer)"},
             "current": num("A"), "length": num("mm, for resistance and drop"), "temp_rise": num("allowed rise °C (10)"), "ambient": num("°C (25)"),
@@ -1322,6 +1383,86 @@ pub fn tools() -> Vec<Value> {
         }, "additionalProperties": false, "description": "one track to work out"}}), &[])}),
         json!({"name": "pcb_3d", "description": "Make or update the Part Studio \"<pcb name> 3D\": the board (with its holes) and a simple body for every part, as separate parts named by reference and value, ready to insert into assemblies or export as STEP. Running it again updates the same parts. The Part Studio becomes the active one.", "inputSchema": obj(json!({"pcb": pcb}), &["pcb"])}),
     ]
+}
+
+/// A footprint's pad for a tool's result.
+fn pad_json(i: usize, x: &pcb_lib::Pad) -> Value {
+    let mut v = json!({"index": i, "pad": x.num, "at": x.at, "size": x.size, "shape": x.shape});
+    if x.drill > 0.0 {
+        v["drill"] = json!(x.drill);
+        v["plated"] = json!(!x.npth);
+    }
+    if let Some(s) = x.slot {
+        v["slot"] = json!(s);
+    }
+    if let Some(p) = &x.paste {
+        v["paste"] = json!(p);
+    }
+    v
+}
+
+/// One entry of pcb_library's `pads`: the hole and paste of a library footprint's pads. Returns
+/// the footprint's name.
+fn edit_pads(p: &mut Pcb, e: &Value) -> Result<String, String> {
+    let name = e.get("footprint").and_then(|v| v.as_str()).ok_or("give the footprint's name")?.to_string();
+    let Some(f) = p.footprints.iter_mut().find(|f| f.name == name) else {
+        return Err(if pcb_lib::is_builtin_footprint(&name) {
+            format!("{name} is a built-in footprint: only the PCB's own can be changed (import one or generate one)")
+        } else {
+            format!("no footprint {name} in the PCB's library: {}", p.footprints.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "))
+        });
+    };
+    let set = ["drill", "slot", "plated", "paste"].iter().any(|k| e.get(*k).is_some());
+    let which: Vec<usize> = match (e.get("pad").and_then(|v| v.as_str()), e.get("index").and_then(|v| v.as_u64())) {
+        (Some(_), Some(_)) => return Err("give pad or index, not both".into()),
+        (Some(n), None) => (0..f.pads.len()).filter(|&i| f.pads[i].num == n).collect(),
+        (None, Some(i)) => (0..f.pads.len()).filter(|&k| k as u64 == i).collect(),
+        (None, None) if set => return Err("give the pad's number (pad) or its index".into()),
+        (None, None) => return Ok(name),
+    };
+    if which.is_empty() {
+        return Err(format!("{name} has no such pad: it has {} (numbers {})", f.pads.len(), f.pin_numbers().join(", ")));
+    }
+    let pair = |v: &Value| -> Option<[f64; 2]> { Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?]) };
+    for i in which {
+        let x = &mut f.pads[i];
+        if e.get("drill").is_some() && e.get("slot").is_some() {
+            return Err("give drill (round) or slot, not both".into());
+        }
+        if let Some(d) = e.get("drill") {
+            let d = d.as_f64().ok_or("drill is a number")?;
+            x.set_hole(d, d);
+            if d == 0.0 {
+                x.npth = false;
+            }
+        }
+        if let Some(s) = e.get("slot") {
+            let s = pair(s).ok_or("slot is [x, y]")?;
+            if !(s[0] > 0.0 && s[1] > 0.0) {
+                return Err("a slot's sizes are more than 0 mm (drill: 0 takes the hole away)".into());
+            }
+            x.set_hole(s[0], s[1]);
+        }
+        if let Some(pl) = e.get("plated").and_then(|v| v.as_bool()) {
+            x.npth = !pl;
+            if x.npth {
+                x.paste = None;
+            }
+        }
+        if let Some(v) = e.get("paste") {
+            x.paste = match v {
+                Value::String(s) if s == "full" => (x.drill > 0.0).then_some(pcb_lib::Paste::Margin([0.0; 2])),
+                Value::String(s) if s == "off" && x.drill > 0.0 && !x.npth => None,
+                Value::Object(o) if o.len() == 1 && o.get("margin").is_some_and(|m| m.is_number()) => {
+                    let m = o["margin"].as_f64().unwrap_or(0.0);
+                    Some(pcb_lib::Paste::Margin([m, m]))
+                }
+                v => Some(serde_json::from_value(v.clone()).map_err(|_| "paste is \"full\", \"off\", {\"margin\": mm or [x, y]} or {\"windows\": [{\"at\", \"size\", \"shape\"}]}")?),
+            };
+        }
+        x.check()?;
+    }
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -1336,6 +1477,46 @@ mod tests {
         assert!(apply_board(&mut p, &json!({"thickness": 1.0})).is_ok());
         assert_eq!(p.board.thickness, 1.0);
         assert_eq!(clean_name(" a\nb "), "a b");
+    }
+
+    #[test]
+    fn library_pads_take_slots_bare_holes_and_paste() {
+        let mut s = Session::new();
+        s.call("create_pcb", &json!({"name": "L", "width": 30, "height": 20})).unwrap();
+        let gen_one = json!([{"family": "sop", "pins": 8, "pitch": 1.27, "body": [4.9, 3.9], "span": [6.0, 6.0], "lead": 0.8, "lead_w": 0.4, "height": 1.75}]);
+        let (v, _) = s.call("pcb_library", &json!({"pcb": 0, "generate": gen_one})).unwrap();
+        assert!(v.get("edited").is_none(), "{v}");
+        let name = v["footprints"][0]["name"].as_str().unwrap().to_string();
+        let (v, _) = s.call("pcb_library", &json!({"pcb": 0, "pads": [
+            {"footprint": name, "pad": "1", "slot": [1.0, 0.5]},
+            {"footprint": name, "index": 1, "drill": 0.6, "plated": false},
+            {"footprint": name, "pad": "3", "paste": "off"},
+            {"footprint": name, "pad": "4", "paste": {"margin": -0.05}},
+        ]})).unwrap();
+        let pads = v["edited"][0]["pads"].as_array().unwrap();
+        assert_eq!((&pads[0]["slot"], &pads[0]["drill"], &pads[0]["plated"]), (&json!([1.0, 0.5]), &json!(0.5), &json!(true)));
+        assert_eq!((&pads[1]["plated"], &pads[2]["paste"], &pads[3]["paste"]), (&json!(false), &json!("off"), &json!({"margin": [-0.05, -0.05]})));
+        // a bad entry changes nothing
+        let was = s.ws.pcbs[0].footprints.clone();
+        for (bad, why) in [
+            (json!({"footprint": name, "pad": "9", "drill": 1}), "no such pad"),
+            (json!({"footprint": "SOIC-8", "pad": "1", "drill": 1}), "built-in"),
+            (json!({"footprint": name, "pad": "5", "plated": false}), "only a hole"),
+            (json!({"footprint": name, "index": 1, "paste": "off"}), "takes no paste"),
+            (json!({"footprint": name, "pad": "5", "paste": {"margin": -2}}), "no opening"),
+            (json!({"footprint": name, "pad": "5", "paste": "none"}), "paste is"),
+            (json!({"footprint": name, "slot": [1, 2]}), "index"),
+        ] {
+            let e = s.call("pcb_library", &json!({"pcb": 0, "pads": [{"footprint": name, "pad": "6", "drill": 0.7}, bad]})).unwrap_err();
+            assert!(e.contains(why) && e.contains("pads[1]"), "{why}: {e}");
+        }
+        assert_eq!(s.ws.pcbs[0].footprints, was);
+        // the part's pads and holes
+        s.call("pcb_add_parts", &json!({"pcb": 0, "parts": [{"symbol": "U", "footprint": name}]})).unwrap();
+        s.call("pcb_edit", &json!({"pcb": 0, "parts": [{"reference": "U1", "at": [15, 10], "rot": 30}]})).unwrap();
+        let (v, _) = s.call("pcb_info", &json!({"pcb": 0})).unwrap();
+        let u = &v["parts"][0];
+        assert_eq!((u["pads"].as_array().unwrap().len(), &u["pads"][0]["slot"], &u["non_plated_holes"][0]["d"]), (7, &json!([1.0, 0.5]), &json!(0.6)));
     }
 
     #[test]

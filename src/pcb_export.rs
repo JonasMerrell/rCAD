@@ -242,7 +242,12 @@ pub fn board_scene(p: &Pcb, nl: &Netlist, pads: &[WPad], fills: &[Fill], air: &[
     // plated holes and vias on top of both layers
     for pad in pads.iter().filter(|x| x.layer.is_none()) {
         out.push(d(a(colors::PAD, 255), Prim::Fill(vec![pad_outline(pad, 0.0)])));
-        out.push(d([20, 20, 20, 255], Prim::Circle { c: pad.at, r: pad.drill / 2.0, w: 0.0, fill: true }));
+        let (e0, e1) = pad.hole_ends();
+        if e0 == e1 {
+            out.push(d([20, 20, 20, 255], Prim::Circle { c: pad.at, r: pad.drill / 2.0, w: 0.0, fill: true }));
+        } else {
+            out.push(d([20, 20, 20, 255], Prim::Seg { a: e0, b: e1, w: pad.drill }));
+        }
     }
     for via in &b.vias {
         out.push(d([190, 190, 190, 255], Prim::Circle { c: via.at, r: via.d / 2.0, w: 0.0, fill: true }));
@@ -262,9 +267,14 @@ pub fn board_scene(p: &Pcb, nl: &Netlist, pads: &[WPad], fills: &[Fill], air: &[
             }
         }
     }
-    for h in &b.holes {
-        out.push(d([8, 8, 8, 255], Prim::Circle { c: h.at, r: h.d / 2.0, w: 0.0, fill: true }));
-        out.push(d(a(colors::EDGE, 255), Prim::Circle { c: h.at, r: h.d / 2.0, w: 0.1, fill: false }));
+    for h in &p.bare_holes() {
+        if h.a == h.b {
+            out.push(d([8, 8, 8, 255], Prim::Circle { c: h.a, r: h.d / 2.0, w: 0.0, fill: true }));
+            out.push(d(a(colors::EDGE, 255), Prim::Circle { c: h.a, r: h.d / 2.0, w: 0.1, fill: false }));
+        } else {
+            out.push(d(a(colors::EDGE, 255), Prim::Seg { a: h.a, b: h.b, w: h.d + 0.1 }));
+            out.push(d([8, 8, 8, 255], Prim::Seg { a: h.a, b: h.b, w: (h.d - 0.1).max(0.0) }));
+        }
     }
     if v.silk {
         // the outer side nearest the active layer (the top for an inner one) drawn last
@@ -770,17 +780,49 @@ pub fn copper_file(base: &str, p: &Pcb, l: Layer) -> String {
     }
 }
 
-fn mask_layer(pads: &[WPad], l: Layer) -> String {
+fn mask_layer(p: &Pcb, pads: &[WPad], l: Layer) -> String {
     let mut g = Gerber::new();
     for pad in pads.iter().filter(|x| x.on(l)) {
         g.pad(pad, 0.05);
     }
+    // a footprint's holes without plating are open too, by as much
+    for h in p.bare_holes().iter().filter(|h| h.part.is_some()) {
+        if h.a == h.b {
+            g.flash_circle(h.a, h.d + 0.1);
+        } else {
+            g.line(h.a, h.b, h.d + 0.1);
+        }
+    }
     g.finish(if l == Layer::Top { "Soldermask,Top" } else { "Soldermask,Bot" }, "Negative")
 }
 
-fn paste_layer(pads: &[WPad], l: Layer) -> String {
+/// The stencil's openings on an outer layer, as pads: each surface mount pad, or what its own
+/// paste settings make of it, and the plated holes whose settings ask for paste.
+pub fn paste_openings(p: &Pcb, pads: &[WPad], l: Layer) -> Vec<WPad> {
+    let mut out = vec![];
+    for x in pads.iter().filter(|x| x.layer == Some(l) || x.layer.is_none() && x.paste.is_some() && p.parts[x.part].side() == l) {
+        match &x.paste {
+            None => out.push(x.clone()),
+            Some(pcb_lib::Paste::Off) => {}
+            Some(pcb_lib::Paste::Margin(m)) => {
+                let size = [x.size[0] + 2.0 * m[0], x.size[1] + 2.0 * m[1]];
+                if size[0] > 1e-6 && size[1] > 1e-6 {
+                    out.push(WPad { size, ..x.clone() });
+                }
+            }
+            Some(pcb_lib::Paste::Windows(ws)) => {
+                for w in ws {
+                    out.push(WPad { at: p.parts[x.part].xf(w.at), size: w.size, shape: w.shape, ..x.clone() });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn paste_layer(p: &Pcb, pads: &[WPad], l: Layer) -> String {
     let mut g = Gerber::new();
-    for pad in pads.iter().filter(|x| x.layer == Some(l)) {
+    for pad in &paste_openings(p, pads, l) {
         g.pad(pad, 0.0);
     }
     g.finish(if l == Layer::Top { "Paste,Top" } else { "Paste,Bot" }, "Positive")
@@ -815,14 +857,18 @@ fn edge_layer(p: &Pcb) -> String {
     g.finish("Profile,NP", "Positive")
 }
 
+/// A hole to drill: the centres of its rounded ends (the same point unless it is a slot), its width.
+type Drill = (P, P, f64);
+
 /// Drill file for holes from layer `span.0` to `span.1` (numbers from the top); `kind` is
-/// Blind or Buried for a via span, empty for through holes.
-fn excellon_span(holes: &[(P, f64)], plated: bool, span: (usize, usize), kind: &str) -> String {
+/// Blind or Buried for a via span, empty for through holes. Slots are routed (as KiCad writes them)
+/// with a tool of their width, after the round holes of that tool.
+fn excellon_span(holes: &[Drill], plated: bool, span: (usize, usize), kind: &str) -> String {
     // tools by diameter as written (to the micron), so two sizes that print alike are one tool
     let um = |d: f64| (d * 1000.0).round() / 1000.0;
-    let holes: Vec<(P, f64)> = holes.iter().map(|(at, d)| (*at, um(*d))).collect();
+    let holes: Vec<Drill> = holes.iter().map(|(a, b, d)| (*a, *b, um(*d))).collect();
     let mut sizes: Vec<f64> = vec![];
-    for (_, dia) in &holes {
+    for (_, _, dia) in &holes {
         if !sizes.iter().any(|s| (s - dia).abs() < 1e-6) {
             sizes.push(*dia);
         }
@@ -838,8 +884,11 @@ fn excellon_span(holes: &[(P, f64)], plated: bool, span: (usize, usize), kind: &
     s += "%\nG05\n";
     for (i, dia) in sizes.iter().enumerate() {
         let _ = writeln!(s, "T{}", i + 1);
-        for (at, _) in holes.iter().filter(|h| (h.1 - dia).abs() < 1e-6) {
+        for (at, _, _) in holes.iter().filter(|h| (h.2 - dia).abs() < 1e-6 && h.0 == h.1) {
             let _ = writeln!(s, "X{:.3}Y{:.3}", at[0], at[1]);
+        }
+        for (a, b, _) in holes.iter().filter(|h| (h.2 - dia).abs() < 1e-6 && h.0 != h.1) {
+            let _ = writeln!(s, "G00X{:.3}Y{:.3}\nM15\nG01X{:.3}Y{:.3}\nM16\nG05", a[0], a[1], b[0], b[1]);
         }
     }
     s += "T0\nM30\n";
@@ -858,18 +907,18 @@ pub fn gerbers(p: &Pcb) -> Vec<(String, String)> {
     let base = if base.is_empty() { "board".to_string() } else { base };
     let mut out: Vec<(String, String)> = p.board.copper_layers().into_iter().map(|l| (copper_file(&base, p, l), copper_layer(p, &pads, &fills, l))).collect();
     out.extend([
-        (format!("{base}-F_Mask.gts"), mask_layer(&pads, Layer::Top)),
-        (format!("{base}-B_Mask.gbs"), mask_layer(&pads, Layer::Bottom)),
-        (format!("{base}-F_Paste.gtp"), paste_layer(&pads, Layer::Top)),
-        (format!("{base}-B_Paste.gbp"), paste_layer(&pads, Layer::Bottom)),
+        (format!("{base}-F_Mask.gts"), mask_layer(p, &pads, Layer::Top)),
+        (format!("{base}-B_Mask.gbs"), mask_layer(p, &pads, Layer::Bottom)),
+        (format!("{base}-F_Paste.gtp"), paste_layer(p, &pads, Layer::Top)),
+        (format!("{base}-B_Paste.gbp"), paste_layer(p, &pads, Layer::Bottom)),
         (format!("{base}-F_Silkscreen.gto"), silk_layer(p, Layer::Top)),
         (format!("{base}-B_Silkscreen.gbo"), silk_layer(p, Layer::Bottom)),
         (format!("{base}-Edge_Cuts.gm1"), edge_layer(p)),
     ]);
     let n = p.board.copper_layers().len();
-    let mut pth: Vec<(P, f64)> = pads.iter().filter(|x| x.drill > 0.0).map(|x| (x.at, x.drill)).collect();
-    pth.extend(p.board.vias.iter().filter(|v| v.kind() == "through").map(|v| (v.at, v.drill)));
-    let npth: Vec<(P, f64)> = p.board.holes.iter().map(|h| (h.at, h.d)).collect();
+    let mut pth: Vec<Drill> = pads.iter().filter(|x| x.drill > 0.0).map(|x| (x.hole_ends().0, x.hole_ends().1, x.drill)).collect();
+    pth.extend(p.board.vias.iter().filter(|v| v.kind() == "through").map(|v| (v.at, v.at, v.drill)));
+    let npth: Vec<Drill> = p.bare_holes().iter().map(|h| (h.a, h.b, h.d)).collect();
     out.push((format!("{base}-PTH.drl"), excellon_span(&pth, true, (1, n), "")));
     // a drill file per blind or buried span
     let mut spans: Vec<(usize, usize, &'static str)> = vec![];
@@ -882,7 +931,7 @@ pub fn gerbers(p: &Pcb) -> Vec<(String, String)> {
     }
     spans.sort();
     for (x, y, kind) in spans {
-        let holes: Vec<(P, f64)> = p.board.vias.iter().filter(|v| v.span.is_some_and(|[a, b]| layer_number(p, a).min(layer_number(p, b)) == x && layer_number(p, a).max(layer_number(p, b)) == y)).map(|v| (v.at, v.drill)).collect();
+        let holes: Vec<Drill> = p.board.vias.iter().filter(|v| v.span.is_some_and(|[a, b]| layer_number(p, a).min(layer_number(p, b)) == x && layer_number(p, a).max(layer_number(p, b)) == y)).map(|v| (v.at, v.at, v.drill)).collect();
         out.push((format!("{base}-PTH-L{x}-L{y}.drl"), excellon_span(&holes, true, (x, y), kind)));
     }
     if !npth.is_empty() {
@@ -1089,10 +1138,28 @@ fn board_script(p: &Pcb) -> String {
     let pads = p.pads(&nl);
     let pts: Vec<String> = p.board.outline.iter().map(|q| format!("[{}, {}]", num(q[0]), num(q[1]))).collect();
     let hole = |at: P, d: f64| format!("[{}, {}, {}]", num(at[0]), num(at[1]), num(d / 2.0));
-    let mut holes: Vec<String> = pads.iter().filter(|x| x.drill > 0.0).map(|x| hole(x.at, x.drill)).collect();
+    let bare = p.bare_holes();
+    let mut holes: Vec<String> = pads.iter().filter(|x| x.drill > 0.0 && x.slot == [0.0; 2]).map(|x| hole(x.at, x.drill)).collect();
     // blind and buried vias don't go through the board
     holes.extend(p.board.vias.iter().filter(|v| v.drill > 0.0 && v.kind() == "through").map(|v| hole(v.at, v.drill)));
-    holes.extend(p.board.holes.iter().filter(|h| h.d > 0.0).map(|h| hole(h.at, h.d)));
+    holes.extend(bare.iter().filter(|h| h.d > 0.0 && h.a == h.b).map(|h| hole(h.a, h.d)));
+    // slots: the centres of their rounded ends and their radius
+    let slot = |a: P, b: P, d: f64| format!("[{}, {}, {}, {}, {}]", num(a[0]), num(a[1]), num(b[0]), num(b[1]), num(d / 2.0));
+    let mut slots: Vec<String> = pads.iter().filter(|x| x.drill > 0.0 && x.slot != [0.0; 2]).map(|x| slot(x.hole_ends().0, x.hole_ends().1, x.drill)).collect();
+    slots.extend(bare.iter().filter(|h| h.d > 0.0 && h.a != h.b).map(|h| slot(h.a, h.b, h.d)));
+    let slots = if slots.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "let SLOTS = [{}];\n\
+             for s in SLOTS {{\n    \
+             let a = vec3(s[0], s[1], -1);\n    let b = vec3(s[2], s[3], -1);\n    let u = (b - a).normalize();\n    let r = s[4];\n    \
+             let n = vec3(-u.y * r, u.x * r, 0);\n    \
+             let edge = join([wire([a - n, b - n], false), arc(b - n, b + u * r, b + n), wire([b + n, a + n], false), arc(a + n, a - u * r, a - n)]);\n    \
+             cuts.push(extrude(face(edge), vec3(0, 0, thickness + 2)));\n}}\n",
+            slots.join(", ")
+        )
+    };
     // the name goes in a comment: no line breaks or other control characters
     let name: String = p.name.chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
     format!(
@@ -1100,7 +1167,7 @@ fn board_script(p: &Pcb) -> String {
          let OUTLINE = [{}];\nlet HOLES = [{}];\n\
          let b = extrude(polygon(OUTLINE), vec3(0, 0, thickness));\n\
          let cuts = [];\nfor h in HOLES {{ cuts.push(cylinder(vec3(h[0], h[1], -1), vec3(0, 0, 1), h[2], thickness + 2)); }}\n\
-         if cuts.len() > 0 {{ b = b.cut(cuts); }}\nb\n",
+         {slots}if cuts.len() > 0 {{ b = b.cut(cuts); }}\nb\n",
         name,
         pts.join(", "),
         holes.join(", ")
@@ -1487,7 +1554,7 @@ mod tests {
 
     #[test]
     fn drill_tools_merge_sizes_that_print_alike() {
-        let s = excellon_span(&[([1.0, 1.0], 0.8), ([2.0, 2.0], 0.8004), ([3.0, 3.0], 1.0)], true, (1, 2), "");
+        let s = excellon_span(&[([1.0; 2], [1.0; 2], 0.8), ([2.0; 2], [2.0; 2], 0.8004), ([3.0; 2], [3.0; 2], 1.0)], true, (1, 2), "");
         assert!(s.contains("T1C0.800\nT2C1.000\n%"), "{s}");
         assert!(!s.contains("T3"), "{s}");
         // no plated holes: the PTH file is still written (upload checkers want one), with no tools
@@ -1557,6 +1624,36 @@ mod tests {
         ws.pcbs[0].board.color = "blue".into();
         to_studio(&mut ws, 0).unwrap();
         assert_eq!(color(&ws, "Board"), Some([1, 2, 3]));
+    }
+
+    #[test]
+    fn slots_bare_holes_and_paste_reach_the_files() {
+        let mut p = crate::pcb::tests::slot_board();
+        let get = |p: &Pcb, end: &str| gerbers(p).into_iter().find(|f| f.0.ends_with(end)).map(|f| f.1).unwrap();
+        // round holes first, then each slot routed between the centres of its ends
+        let pth = get(&p, "-PTH.drl");
+        assert!(pth.ends_with("T1C0.800\n%\nG05\nT1\nX20.000Y18.000\nG00X20.700Y12.000\nM15\nG01X19.300Y12.000\nM16\nG05\nT0\nM30\n"), "{pth}");
+        let npth = get(&p, "-NPTH.drl");
+        assert!(npth.contains("NonPlated,1,2,NPTH") && npth.ends_with("T1C0.900\nT2C1.000\n%\nG05\nT1\nX23.000Y15.000\nT2\nG00X17.000Y14.500\nM15\nG01X17.000Y15.500\nM16\nG05\nT0\nM30\n"), "{npth}");
+        // no copper at the bare holes, and the mask open there
+        for f in ["-F_Cu.gtl", "-B_Cu.gbl"] {
+            assert!(!get(&p, f).contains("X23000000Y15000000"), "{f}");
+        }
+        for f in ["-F_Mask.gts", "-B_Mask.gbs"] {
+            assert!(get(&p, f).contains("X23000000Y15000000D03*") && get(&p, f).contains("%ADD"), "{f}");
+        }
+        // paste: none on 3, a smaller opening on 4 (turned with the part), two windows on 5
+        let paste = get(&p, "-F_Paste.gtp");
+        assert_eq!(paste.matches("D03*").count(), 3, "{paste}");
+        assert!(paste.contains("R,0.6000X1.8000*%") && paste.contains("R,2.0000X1.0000*%") && paste.contains("X23000000Y20000000D03*") && paste.contains("X23000000Y22000000D03*"), "{paste}");
+        // on the bottom they are mirrored with the part
+        p.parts[0].bottom = true;
+        let paste = get(&p, "-B_Paste.gbp");
+        assert!(paste.contains("X23000000Y10000000D03*") && paste.contains("X23000000Y8000000D03*"), "{paste}");
+        assert_eq!(get(&p, "-F_Paste.gtp").matches("D03*").count(), 0);
+        // the board's script gets slots only when there are some
+        assert!(board_script(&p).contains("let SLOTS = [["));
+        assert!(!board_script(&crate::pcb::tests::led_board()).contains("SLOTS"));
     }
 
     #[test]

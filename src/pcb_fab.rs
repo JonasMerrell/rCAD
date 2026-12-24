@@ -278,11 +278,29 @@ fn drill_symbol(out: &mut Vec<Draw>, k: usize, c: P, r: f64, rgba: [u8; 4]) {
     }
 }
 
-/// Every hole as (centre, diameter, plated).
-fn holes(x: &Prep) -> Vec<(P, f64, bool)> {
-    let mut v: Vec<(P, f64, bool)> = x.pads.iter().filter(|p| p.drill > 0.0).map(|p| (p.at, p.drill, true)).collect();
-    v.extend(x.p.board.vias.iter().map(|h| (h.at, h.drill, true)));
-    v.extend(x.p.board.holes.iter().map(|h| (h.at, h.d, false)));
+/// A hole for the drill drawing: the centres of its rounded ends (the same point unless it is a
+/// slot), its width and whether it is plated.
+struct Hole {
+    a: P,
+    b: P,
+    d: f64,
+    plated: bool,
+}
+
+impl Hole {
+    fn at(&self) -> P {
+        if self.a == self.b { self.a } else { [(self.a[0] + self.b[0]) / 2.0, (self.a[1] + self.b[1]) / 2.0] }
+    }
+    /// Its width, overall length and plating: holes of one size are one row of the table.
+    fn size(&self) -> (f64, f64, bool) {
+        (self.d, self.d + pcb::dist(self.a, self.b), self.plated)
+    }
+}
+
+fn holes(x: &Prep) -> Vec<Hole> {
+    let mut v: Vec<Hole> = x.pads.iter().filter(|p| p.drill > 0.0).map(|p| Hole { a: p.hole_ends().0, b: p.hole_ends().1, d: p.drill, plated: true }).collect();
+    v.extend(x.p.board.vias.iter().map(|h| Hole { a: h.at, b: h.at, d: h.drill, plated: true }));
+    v.extend(x.p.bare_holes().iter().map(|h| Hole { a: h.a, b: h.b, d: h.d, plated: false }));
     v
 }
 
@@ -296,17 +314,25 @@ pub fn drill_drawing(p: &Pcb) -> Vec<Draw> {
         out.push(Draw { rgba: ink, prim: Prim::Seg { a: o[i], b: o[(i + 1) % o.len()], w: 0.15 } });
     }
     let hs = holes(&x);
-    let mut sizes: Vec<(f64, bool)> = vec![];
-    for (_, d, pl) in &hs {
-        if !sizes.iter().any(|s| (s.0 - d).abs() < 1e-6 && s.1 == *pl) {
-            sizes.push((*d, *pl));
+    let mut sizes: Vec<(f64, f64, bool)> = vec![];
+    let same = |a: &(f64, f64, bool), b: &(f64, f64, bool)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6 && a.2 == b.2;
+    for h in &hs {
+        if !sizes.iter().any(|s| same(s, &h.size())) {
+            sizes.push(h.size());
         }
     }
-    sizes.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    sizes.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.2.cmp(&a.2)).then(a.1.total_cmp(&b.1)));
     let sym_r = 0.6;
-    for (c, d, pl) in &hs {
-        let k = sizes.iter().position(|s| (s.0 - d).abs() < 1e-6 && s.1 == *pl).unwrap_or(0);
-        drill_symbol(&mut out, k, *c, sym_r, ink);
+    for h in &hs {
+        let k = sizes.iter().position(|s| same(s, &h.size())).unwrap_or(0);
+        drill_symbol(&mut out, k, h.at(), sym_r, ink);
+        // a slot's outline shows which way it runs
+        if h.a != h.b {
+            let c = pcb::capsule(h.a, h.b, h.d / 2.0);
+            for i in 0..c.len() {
+                out.push(Draw { rgba: ink, prim: Prim::Seg { a: c[i], b: c[(i + 1) % c.len()], w: 0.1 } });
+            }
+        }
     }
     // the table under the board
     let (lo, _) = x.p.board.bbox();
@@ -314,11 +340,13 @@ pub fn drill_drawing(p: &Pcb) -> Vec<Draw> {
     let mut y = lo[1] - 5.0;
     // sizes by their symbol, not by tool number: each drill file numbers its own tools
     pcb_export::text(&mut out, "Diameter   Count   Plated", [lo[0] + 3.0, y], 1.6, 0, 0.0, ink, &id);
-    for (k, (d, pl)) in sizes.iter().enumerate() {
+    for (k, size) in sizes.iter().enumerate() {
+        let (d, long, pl) = size;
         y -= 3.2;
         drill_symbol(&mut out, k, [lo[0] + 1.0, y + 0.8], sym_r, ink);
-        let n = hs.iter().filter(|h| (h.1 - d).abs() < 1e-6 && h.2 == *pl).count();
-        pcb_export::text(&mut out, &format!("{:.2} mm    {:<6}  {}", d, n, if *pl { "yes" } else { "no" }), [lo[0] + 3.0, y], 1.6, 0, 0.0, ink, &id);
+        let n = hs.iter().filter(|h| same(&h.size(), size)).count();
+        let d = if long - d > 1e-6 { format!("{d:.2} x {long:.2}") } else { format!("{d:.2}") };
+        pcb_export::text(&mut out, &format!("{} mm    {:<6}  {}", d, n, if *pl { "yes" } else { "no" }), [lo[0] + 3.0, y], 1.6, 0, 0.0, ink, &id);
     }
     y -= 3.2;
     pcb_export::text(&mut out, &format!("{} holes, board {:.2} x {:.2} mm, {} mm thick", hs.len(), x.p.board.size()[0], x.p.board.size()[1], x.p.board.thickness), [lo[0] + 3.0, y], 1.6, 0, 0.0, ink, &id);
@@ -575,13 +603,17 @@ impl Features {
     fn new() -> Features {
         Features { syms: vec![], attrs: vec![], body: String::new() }
     }
-    /// A drill hole with its `.drill` attribute.
-    fn hole(&mut self, at: P, d: f64, kind: usize) {
+    /// A drill hole with its `.drill` attribute: a pad, or a line from `a` to `b` for a slot.
+    fn hole(&mut self, (a, b): (P, P), d: f64, kind: usize) {
         if self.attrs.is_empty() {
             self.attrs.push(".drill".into());
         }
         let i = self.sym(format!("r{}", (d * 1000.0).round() as i64));
-        let _ = writeln!(self.body, "P {:.4} {:.4} {i} P 0 0;0={kind}", at[0], at[1]);
+        if a == b {
+            let _ = writeln!(self.body, "P {:.4} {:.4} {i} P 0 0;0={kind}", a[0], a[1]);
+        } else {
+            let _ = writeln!(self.body, "L {:.4} {:.4} {:.4} {:.4} {i} P 0;0={kind}", a[0], a[1], b[0], b[1]);
+        }
     }
     fn sym(&mut self, s: String) -> usize {
         match self.syms.iter().position(|x| *x == s) {
@@ -685,7 +717,8 @@ pub fn odb(p: &Pcb) -> Vec<(String, Vec<u8>)> {
         layers.push((n.to_string(), t, String::new(), String::new()));
     }
     layers.push(("drill".into(), "DRILL", "top".into(), "bottom".into()));
-    let npth = !x.p.board.holes.is_empty();
+    let bare = x.p.bare_holes();
+    let npth = !bare.is_empty();
     if npth {
         layers.push(("drill_npth".into(), "DRILL", "top".into(), "bottom".into()));
     }
@@ -701,7 +734,7 @@ pub fn odb(p: &Pcb) -> Vec<(String, Vec<u8>)> {
     files.push((format!("{step}/stephdr"), "UNITS=MM\nX_DATUM=0\nY_DATUM=0\nX_ORIGIN=0\nY_ORIGIN=0\n".into()));
     let mut prof = Features::new();
     let mut outline = vec![pcb::ccw(x.p.board.outline.clone())];
-    outline.extend(x.p.board.holes.iter().map(|h| pcb::capsule(h.at, h.at, h.d / 2.0)));
+    outline.extend(bare.iter().map(|h| pcb::capsule(h.a, h.b, h.d / 2.0)));
     prof.surface(&outline);
     files.push((format!("{step}/profile"), prof.text()));
     for &side in &copper {
@@ -729,9 +762,16 @@ pub fn odb(p: &Pcb) -> Vec<(String, Vec<u8>)> {
         let mut paste = Features::new();
         for pad in x.pads.iter().filter(|q| q.on(side)) {
             mask.pad(pad, 0.05);
-            if pad.drill <= 0.0 {
-                paste.pad(pad, 0.0);
+        }
+        for h in bare.iter().filter(|h| h.part.is_some()) {
+            if h.a == h.b {
+                mask.pad_sym(h.a, format!("r{}", ((h.d + 0.1) * 1000.0).round() as i64));
+            } else {
+                mask.line(h.a, h.b, h.d + 0.1);
             }
+        }
+        for pad in &pcb_export::paste_openings(&x.p, &x.pads, side) {
+            paste.pad(pad, 0.0);
         }
         files.push((format!("{step}/layers/{tag}_mask/features"), mask.text()));
         files.push((format!("{step}/layers/{tag}_paste/features"), paste.text()));
@@ -760,23 +800,23 @@ pub fn odb(p: &Pcb) -> Vec<(String, Vec<u8>)> {
     let mut drill = Features::new();
     let through = |v: &pcb::Via| v.kind() == "through";
     for p in x.pads.iter().filter(|p| p.drill > 0.0) {
-        drill.hole(p.at, p.drill, DRILL_PLATED);
+        drill.hole(p.hole_ends(), p.drill, DRILL_PLATED);
     }
     for v in x.p.board.vias.iter().filter(|v| through(v)) {
-        drill.hole(v.at, v.drill, DRILL_VIA);
+        drill.hole((v.at, v.at), v.drill, DRILL_VIA);
     }
     files.push((format!("{step}/layers/drill/features"), drill.text()));
     if npth {
         let mut f = Features::new();
-        for h in &x.p.board.holes {
-            f.hole(h.at, h.d, DRILL_NON_PLATED);
+        for h in &bare {
+            f.hole((h.a, h.b), h.d, DRILL_NON_PLATED);
         }
         files.push((format!("{step}/layers/drill_npth/features"), f.text()));
     }
     for sp in &spans {
         let mut f = Features::new();
         for v in x.p.board.vias.iter().filter(|v| !through(v) && v.span.map(norm_span) == Some(*sp)) {
-            f.hole(v.at, v.drill, DRILL_VIA);
+            f.hole((v.at, v.at), v.drill, DRILL_VIA);
         }
         files.push((format!("{step}/layers/{}/features", span_name(sp)), f.text()));
     }
@@ -831,8 +871,9 @@ pub fn odb(p: &Pcb) -> Vec<(String, Vec<u8>)> {
         let fp = crate::pcb_lib::footprint(name).unwrap_or_else(|| crate::pcb_lib::footprint("R_0805").unwrap());
         let (lo, hi) = fp.court;
         let mut pitch = f64::INFINITY;
-        for (a, pa) in fp.pads.iter().enumerate() {
-            for pb in &fp.pads[a + 1..] {
+        let pads: Vec<&crate::pcb_lib::Pad> = fp.copper_pads().collect();
+        for (a, pa) in pads.iter().enumerate() {
+            for pb in &pads[a + 1..] {
                 pitch = pitch.min(pcb::dist(pa.at, pb.at));
             }
         }
@@ -840,7 +881,7 @@ pub fn odb(p: &Pcb) -> Vec<(String, Vec<u8>)> {
         let _ = writeln!(eda, "# PKG {i}");
         let _ = writeln!(eda, "PKG {} {:.4} {:.4} {:.4} {:.4} {:.4} ;", tok(name), pitch, lo[0], lo[1], hi[0], hi[1]);
         let _ = writeln!(eda, "RC {:.4} {:.4} {:.4} {:.4}", lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]);
-        for pad in &fp.pads {
+        for pad in pads {
             let (ty, mt) = if pad.drill > 0.0 { ("T", "T") } else { ("S", "S") };
             let _ = writeln!(eda, "PIN {} {ty} {:.4} {:.4} 0 E {mt}", tok(&pad.num), pad.at[0], pad.at[1]);
             let (w, h) = (pad.size[0] / 2.0, pad.size[1] / 2.0);
@@ -1049,7 +1090,23 @@ mod tests {
             assert!(ci < comps, "{l}");
         }
         // round rectangles keep their corners
-        assert!(odb_symbol(&WPad { part: 0, num: "1".into(), at: [0.0; 2], size: [1.0, 0.6], shape: crate::pcb_lib::PadShape::RoundRect, rot: 0.0, drill: 0.0, layer: Some(Layer::Top), net: None }, 0.0).unwrap().starts_with("rect1000x600xr150"));
+        assert!(odb_symbol(&WPad { part: 0, num: "1".into(), at: [0.0; 2], size: [1.0, 0.6], shape: crate::pcb_lib::PadShape::RoundRect, rot: 0.0, drill: 0.0, slot: [0.0; 2], paste: None, layer: Some(Layer::Top), net: None }, 0.0).unwrap().starts_with("rect1000x600xr150"));
+    }
+
+    #[test]
+    fn slots_in_the_odb_job_and_the_drill_drawing() {
+        let p = crate::pcb::tests::slot_board();
+        let files = odb(&p);
+        let get = |end: &str| files.iter().find(|f| f.0.ends_with(end)).map(|f| String::from_utf8_lossy(&f.1).to_string()).unwrap();
+        assert!(get("layers/drill/features").contains("L 20.7000 12.0000 19.3000 12.0000 0 P 0;0=0"));
+        let npth = get("layers/drill_npth/features");
+        assert!(npth.contains("L 17.0000 14.5000 17.0000 15.5000 0 P 0;0=1") && npth.contains("P 23.0000 15.0000 1 P 0 0;0=1"), "{npth}");
+        assert_eq!(get("layers/top_paste/features").matches("\nP ").count(), 3);
+        // five pins: the holes without plating are none
+        assert_eq!(get("eda/data").matches("\nPIN ").count(), 5);
+        let size: Vec<_> = holes(&prep(&p)).iter().map(|h| h.size()).map(|(d, l, pl)| ((d * 1e3).round() / 1e3, (l * 1e3).round() / 1e3, pl)).collect();
+        assert_eq!(size, [(0.8, 2.2, true), (0.8, 0.8, true), (1.0, 2.0, false), (0.9, 0.9, false)]);
+        assert!(ipc356(&p).contains("D0800P"));
     }
 
     #[test]

@@ -768,9 +768,37 @@ pub struct WPad {
     pub shape: PadShape,
     pub rot: f64,
     pub drill: f64,
+    /// A slotted hole: from its centre to the middle of its rounded end, along the pad's axes.
+    pub slot: P,
+    pub paste: Option<pcb_lib::Paste>,
     /// Surface mount pads are on their part's side; plated holes on both.
     pub layer: Option<Layer>,
     pub net: Option<usize>,
+}
+
+/// A hole without plating: one of the board's own (`part` None), or one in a part's footprint.
+/// `a` to `b` are the centres of a slot's rounded ends (the same point for a round hole).
+#[derive(Clone, Debug)]
+pub struct BareHole {
+    pub a: P,
+    pub b: P,
+    pub d: f64,
+    pub part: Option<usize>,
+}
+
+impl BareHole {
+    pub fn cu(&self) -> Cu {
+        Cu::Seg { a: self.a, b: self.b, r: self.d / 2.0 }
+    }
+    pub fn at(&self) -> P {
+        [(self.a[0] + self.b[0]) / 2.0, (self.a[1] + self.b[1]) / 2.0]
+    }
+    fn label(&self, pcb: &Pcb) -> String {
+        match self.part {
+            Some(i) => format!("{} non-plated hole", pcb.parts[i].reference),
+            None => "mounting hole".into(),
+        }
+    }
 }
 
 impl WPad {
@@ -789,6 +817,23 @@ impl WPad {
             }
             PadShape::Rect | PadShape::RoundRect => Cu::Poly(self.corners()),
         }
+    }
+    /// The centres of its hole's rounded ends (both the pad's centre for a round hole).
+    pub fn hole_ends(&self) -> (P, P) {
+        if self.slot == [0.0; 2] {
+            return (self.at, self.at);
+        }
+        let d = rot_deg(self.slot, self.rot);
+        (sub(self.at, d), add(self.at, d))
+    }
+    /// The copper left round its hole at the narrowest place.
+    pub fn ring(&self) -> f64 {
+        let least = self.size[0].min(self.size[1]);
+        if self.slot == [0.0; 2] {
+            return (least - self.drill) / 2.0;
+        }
+        let (w, h) = if self.shape == PadShape::Round { (least, least) } else { (self.size[0], self.size[1]) };
+        ((w - self.drill) / 2.0 - self.slot[0]).min((h - self.drill) / 2.0 - self.slot[1])
     }
     pub fn corners(&self) -> Vec<P> {
         let (w, h) = (self.size[0] / 2.0, self.size[1] / 2.0);
@@ -1499,7 +1544,8 @@ impl Pcb {
         let mut v = vec![];
         for (i, p) in self.parts.iter().enumerate() {
             let fp = p.footprint();
-            for pad in &fp.pads {
+            for pad in fp.copper_pads() {
+                let hole = pad.hole();
                 v.push(WPad {
                     part: i,
                     num: pad.num.clone(),
@@ -1507,10 +1553,25 @@ impl Pcb {
                     size: pad.size,
                     shape: pad.shape,
                     rot: p.rot,
-                    drill: pad.drill,
+                    drill: hole.map_or(pad.drill, |h| h.1),
+                    slot: hole.map_or([0.0; 2], |h| h.0),
+                    paste: pad.paste.clone(),
                     layer: if pad.drill > 0.0 { None } else { Some(p.side()) },
                     net: nl.net_of(i, &pad.num),
                 });
+            }
+        }
+        v
+    }
+
+    /// Every hole without plating: the board's own, then those in the parts' footprints.
+    pub fn bare_holes(&self) -> Vec<BareHole> {
+        self.use_library();
+        let mut v: Vec<BareHole> = self.board.holes.iter().map(|h| BareHole { a: h.at, b: h.at, d: h.d, part: None }).collect();
+        for (i, p) in self.parts.iter().enumerate() {
+            for pad in p.footprint().pads.iter().filter(|x| x.unplated()) {
+                let Some((s, d)) = pad.hole() else { continue };
+                v.push(BareHole { a: p.xf(sub(pad.at, s)), b: p.xf(add(pad.at, s)), d, part: Some(i) });
             }
         }
         v
@@ -1869,6 +1930,7 @@ pub fn fill_zones(pcb: &Pcb, nl: &Netlist, pads: &[WPad]) -> Vec<Fill> {
     let r = &b.rules;
     let board = crate::cam_paths::offset(&vec![vec![ccw(b.outline.clone())]], -r.edge);
     let base_items = items(pcb, nl, pads, &[]);
+    let holes = pcb.bare_holes();
     let mut cl_cache: HashMap<String, f64> = HashMap::new();
     let mut clear = |net: &str| -> f64 { *cl_cache.entry(net.to_string()).or_insert_with(|| pcb.net_rules(nl, net).clearance) };
     // smaller pours are filled first and larger ones keep clear of them, so a pour drawn inside
@@ -1894,8 +1956,8 @@ pub fn fill_zones(pcb: &Pcb, nl: &Netlist, pads: &[WPad]) -> Vec<Fill> {
                 obstacles.push(it.cu.polygon(c));
             }
         }
-        for h in &b.holes {
-            obstacles.push(capsule(h.at, h.at, h.d / 2.0 + zc));
+        for h in &holes {
+            obstacles.push(capsule(h.a, h.b, h.d / 2.0 + zc));
         }
         for k in b.keepouts.iter().filter(|k| k.pours && k.on(Some(z.layer)) && k.outline.len() >= 3) {
             obstacles.push(ccw(k.outline.clone()));
@@ -2105,25 +2167,29 @@ pub fn drc(pcb: &Pcb, nl: &Netlist, pads: &[WPad], fills: &[Fill]) -> Vec<Issue>
         }
     }
     // holes too close together
-    let mut drills: Vec<(P, f64, String)> = vec![];
+    let bare = pcb.bare_holes();
+    // (the centres of the hole's rounded ends, the same point unless it is a slot; its width)
+    let mut drills: Vec<((P, P), f64, String)> = vec![];
     for p in pads.iter().filter(|p| p.drill > 0.0) {
-        drills.push((p.at, p.drill, format!("{} pad {}", pcb.parts[p.part].reference, p.num)));
+        drills.push((p.hole_ends(), p.drill, format!("{} pad {}", pcb.parts[p.part].reference, p.num)));
     }
     for v in &b.vias {
-        drills.push((v.at, v.drill, format!("via ({})", if v.net.is_empty() { "no net" } else { &v.net })));
+        drills.push(((v.at, v.at), v.drill, format!("via ({})", if v.net.is_empty() { "no net" } else { &v.net })));
     }
-    for h in &b.holes {
-        drills.push((h.at, h.d, "mounting hole".into()));
+    for h in &bare {
+        drills.push(((h.a, h.b), h.d, h.label(pcb)));
     }
+    let mid = |(a, b): (P, P)| if a == b { a } else { [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] };
     for i in 0..drills.len() {
         for j in i + 1..drills.len() {
-            let c = dist(drills[i].0, drills[j].0);
-            if c < 1e-6 {
+            let ((a0, a1), (b0, b1)) = (drills[i].0, drills[j].0);
+            if dist(mid((a0, a1)), mid((b0, b1))) < 1e-6 {
                 continue;
             }
+            let c = if a0 == a1 && b0 == b1 { dist(a0, b0) } else { seg_seg(a0, a1, b0, b1) };
             let g = c - (drills[i].1 + drills[j].1) / 2.0;
             if g < r.hole_gap - 1e-4 {
-                out.push(Issue::new("hole_gap", drills[i].0, true, format!("Holes {:.3} mm apart (rule {} mm): {} and {}", g.max(0.0), r.hole_gap, drills[i].2, drills[j].2)));
+                out.push(Issue::new("hole_gap", mid(drills[i].0), true, format!("Holes {:.3} mm apart (rule {} mm): {} and {}", g.max(0.0), r.hole_gap, drills[i].2, drills[j].2)));
             }
         }
     }
@@ -2133,26 +2199,34 @@ pub fn drc(pcb: &Pcb, nl: &Netlist, pads: &[WPad], fills: &[Fill]) -> Vec<Issue>
         if let Some(x) = mine.iter().find(|x| x.drill < r.min_drill - 1e-9) {
             out.push(Issue::new("pad_drill", x.at, true, format!("{} pad drill {} mm is under the {} mm minimum", part.reference, x.drill, r.min_drill)));
         }
-        if let Some(x) = mine.iter().find(|x| (x.size[0].min(x.size[1]) - x.drill) / 2.0 < r.min_annular - 1e-9) {
-            let ring = (x.size[0].min(x.size[1]) - x.drill) / 2.0;
+        if let Some(x) = mine.iter().find(|x| x.ring() < r.min_annular - 1e-9) {
+            let ring = x.ring();
             out.push(Issue::new("pad_drill", x.at, true, format!("{} pad annular ring {:.3} mm is under {} mm", part.reference, ring, r.min_annular)));
         }
     }
-    // mounting holes: no copper of any layer near them, and inside the board
-    for h in &b.holes {
-        let hole = Cu::Seg { a: h.at, b: h.at, r: h.d / 2.0 };
+    // mounting holes and other holes without plating: no copper of any layer near them, and
+    // inside the board
+    for h in &bare {
+        let (hole, at, name) = (h.cu(), h.at(), h.label(pcb));
+        if h.part.is_some() && h.d < r.min_drill - 1e-9 {
+            out.push(Issue::new("pad_drill", at, true, format!("{name}: drill {} mm is under the {} mm minimum", h.d, r.min_drill)));
+        }
         for it in &its {
-            let (g, need) = (hole.gap(&it.cu), clr(&it.net));
+            // a footprint's own pads are as far from its holes as the part makes them: only the
+            // board rule
+            let own = matches!(it.kind, ItemKind::Pad(k) if h.part == Some(pads[k].part));
+            let (g, need) = (hole.gap(&it.cu), if own { r.clearance } else { clr(&it.net) });
             if g < need - 1e-4 {
-                out.push(Issue::new("hole", h.at, true, format!("Clearance {:.3} mm < {} mm: mounting hole and {}", g.max(0.0), need, item_label(pcb, pads, it))));
+                out.push(Issue::new("hole", at, true, format!("Clearance {:.3} mm < {} mm: {name} and {}", g.max(0.0), need, item_label(pcb, pads, it))));
             }
         }
         if b.outline.len() >= 3 {
-            let near = outline_dist(&b.outline, h.at) - h.d / 2.0;
-            if !inside(&b.outline, h.at) {
-                out.push(Issue::new("hole", h.at, true, "Mounting hole is off the board".into()));
+            let near = edges(&b.outline).map(|(c, d)| seg_seg(h.a, h.b, c, d)).fold(f64::INFINITY, f64::min) - h.d / 2.0;
+            let name = if h.part.is_some() { name } else { "Mounting hole".into() };
+            if !inside(&b.outline, h.a) || !inside(&b.outline, h.b) {
+                out.push(Issue::new("hole", at, true, format!("{name} is off the board")));
             } else if near < r.edge - 1e-4 {
-                out.push(Issue::new("hole", h.at, true, format!("Mounting hole is {:.2} mm from the board edge (rule {} mm)", near.max(0.0), r.edge)));
+                out.push(Issue::new("hole", at, true, format!("{name} is {:.2} mm from the board edge (rule {} mm)", near.max(0.0), r.edge)));
             }
         }
     }
@@ -2464,6 +2538,101 @@ pub(crate) mod tests {
         p.parts[d].at = [25.0, 20.0];
         p.parts[j].at = [6.0, 20.0];
         p
+    }
+
+    /// A 40 × 30 board with one part, turned 90°, whose footprint has a slotted pad, holes without
+    /// plating and pads with paste settings.
+    pub(crate) fn slot_board() -> Pcb {
+        use crate::pcb_lib::{Pad, Paste, Window};
+        let mut p = Pcb::new("Slots");
+        // (footprints are looked up by name for the whole program: each test has its own)
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!("SlotTest{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        p.board.outline = vec![[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]];
+        let pad = |num: &str, at: P, size: P, shape: PadShape| Pad { num: num.into(), at, size, shape, drill: 0.0, slot: None, npth: false, paste: None };
+        let hole = |mut x: Pad, w: f64, h: f64, npth: bool| {
+            x.set_hole(w, h);
+            x.npth = npth;
+            x
+        };
+        let w = |x: f64| Window { at: [x, -3.0], size: [1.0, 2.0], shape: PadShape::Rect };
+        let pads = vec![
+            hole(pad("1", [-3.0, 0.0], [1.6, 3.0], PadShape::Oval), 0.8, 2.2, false),
+            hole(pad("2", [3.0, 0.0], [1.6, 1.6], PadShape::Round), 0.8, 0.8, false),
+            hole(pad("", [0.0, 3.0], [2.0, 1.0], PadShape::Oval), 2.0, 1.0, true),
+            hole(pad("", [0.0, -3.0], [0.9, 0.9], PadShape::Round), 0.9, 0.9, true),
+            Pad { paste: Some(Paste::Off), ..pad("3", [6.0, 0.0], [1.0, 1.0], PadShape::Rect) },
+            Pad { paste: Some(Paste::Margin([-0.1, -0.2])), ..pad("4", [6.0, 3.0], [2.0, 1.0], PadShape::Rect) },
+            Pad { paste: Some(Paste::Windows(vec![w(5.0), w(7.0)])), ..pad("5", [6.0, -3.0], [3.5, 3.0], PadShape::Rect) },
+        ];
+        let f = pcb_lib::Footprint { name: name.clone(), pads, silk: vec![], court: ([-5.0, -5.0], [9.0, 5.0]), body: vec![], color: [40; 3], model: None, source: String::new() };
+        p.footprints.push(f);
+        p.use_library();
+        let i = p.add_part("U", Some(name.as_str()), None, [0.0, 0.0]).unwrap();
+        p.parts[i].at = [20.0, 15.0];
+        p.parts[i].rot = 90.0;
+        p
+    }
+
+    #[test]
+    fn slots_and_bare_holes_keep_copper_away() {
+        let mut p = slot_board();
+        // the holes without plating are no pins and no pads
+        assert_eq!(p.parts[0].footprint().pin_numbers(), ["1", "2", "3", "4", "5"]);
+        let gnd = p.sch_pins().iter().find(|x| x.num == "2").unwrap().at;
+        p.labels.push(Label { at: gnd, text: "GND".into(), kind: LabelKind::Ground, rot: 0 });
+        let nl = p.netlist();
+        let pads = p.pads(&nl);
+        assert_eq!(pads.len(), 5);
+        let bare = p.bare_holes();
+        assert_eq!(bare.len(), 2);
+        let near = |a: P, b: P| dist(a, b) < 1e-9;
+        // turned with the part, the slot runs along y
+        assert!(near(bare[0].a, [17.0, 14.5]) && near(bare[0].b, [17.0, 15.5]) && bare[0].d == 1.0, "{bare:?}");
+        let (a, b) = pads[0].hole_ends();
+        assert!(near(a, [20.7, 12.0]) && near(b, [19.3, 12.0]) && pads[0].drill == 0.8, "{a:?} {b:?}");
+        assert!((pads[0].ring() - 0.4).abs() < 1e-9);
+        let holes = |p: &Pcb| -> Vec<Issue> { drc(p, &p.netlist(), &p.pads(&p.netlist()), &[]).into_iter().filter(|i| ["hole", "hole_gap", "pad_drill"].contains(&i.rule)).collect() };
+        assert!(holes(&p).is_empty(), "{:?}", holes(&p).iter().map(|i| &i.message).collect::<Vec<_>>());
+        // a track 0.1 mm past the slot's end, clear of a round hole of its width
+        let mut q = p.clone();
+        q.board.tracks.push(Track { a: [15.0, 16.225], b: [19.0, 16.225], width: 0.25, layer: Layer::Top, net: "X".into() });
+        assert!(holes(&q).iter().any(|i| i.rule == "hole" && i.message.contains("non-plated hole")), "{:?}", holes(&q).iter().map(|i| &i.message).collect::<Vec<_>>());
+        // a hole beside the plated slot's end, and one off the board
+        let mut q = p.clone();
+        q.board.holes.push(Hole { at: [21.8, 12.0], d: 1.0 });
+        assert!(holes(&q).iter().any(|i| i.rule == "hole_gap" && i.message.starts_with("Holes 0.200 mm")), "{:?}", holes(&q).iter().map(|i| &i.message).collect::<Vec<_>>());
+        let mut q = p.clone();
+        q.parts[0].at = [3.2, 15.0];
+        assert!(holes(&q).iter().any(|i| i.message.contains("non-plated hole is")), "{:?}", holes(&q).iter().map(|i| &i.message).collect::<Vec<_>>());
+        // a slot too long for its pad leaves no ring
+        let mut q = p.clone();
+        q.footprints[0].pads[0].set_hole(0.8, 2.9);
+        assert!(holes(&q).iter().any(|i| i.rule == "pad_drill" && i.message.contains("annular ring 0.050")), "{:?}", holes(&q).iter().map(|i| &i.message).collect::<Vec<_>>());
+        q.footprints[0].pads[0].set_hole(0.8, 2.2);
+        p.use_library();
+        // a pour stays clear of the whole slot
+        p.board.zones.push(Zone { net: "GND".into(), layer: Layer::Top, outline: p.board.outline.clone(), ..Default::default() });
+        let nl = p.netlist();
+        let fills = fill_zones(&p, &nl, &p.pads(&nl));
+        let filled = |q: P| fills[0].iter().any(|s| inside(&s[0], q) && !s[1..].iter().any(|h| inside(h, q)));
+        assert!(!filled([17.0, 15.9]) && !filled([17.0, 14.1]) && !filled([17.0, 16.1]) && filled([17.0, 16.5]) && filled([15.9, 15.0]));
+    }
+
+    #[test]
+    fn pad_settings_are_left_out_of_files_that_do_not_use_them() {
+        let mut p = led_board();
+        p.footprints.push(crate::pcb_ipc::generate(&serde_json::from_value(serde_json::json!({"family": "chip", "size": "0805", "kind": "R"})).unwrap()).unwrap());
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(["\"slot\"", "\"npth\"", "\"paste\""].iter().all(|k| !text.contains(k)), "{text}");
+        let back: Pcb = serde_json::from_str(&text).unwrap();
+        assert!(back.footprints[0].pads.iter().all(|x| x.slot.is_none() && !x.npth && x.paste.is_none()));
+        assert_eq!(serde_json::to_string(&back).unwrap(), text);
+        // and kept where they are used
+        let q = slot_board();
+        let text = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<Pcb>(&text).unwrap().footprints, q.footprints);
+        assert!(text.contains(r#""slot":[0.8,2.2]"#) && text.contains(r#""paste":"off""#) && text.contains(r#""paste":{"margin":[-0.1,-0.2]}"#), "{text}");
     }
 
     #[test]
