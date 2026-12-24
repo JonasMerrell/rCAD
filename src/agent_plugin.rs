@@ -49,8 +49,9 @@ impl Session {
                 let p = store.install(src, trust)?;
                 let mut v = json!({"installed": p.summary()});
                 if !p.trusted {
+                    let moved = p.moved().map(|m| format!("{m}. ")).unwrap_or_default();
                     v["note"] = json!(format!(
-                        "{} is installed but not trusted, so it provides nothing yet. It asks for: {}. Ask the user, then plugin_manage action trust (or install with trust: true).",
+                        "{moved}{} is installed but not trusted, so it provides nothing yet. It asks for: {}. Ask the user, then plugin_manage action trust (or install with trust: true).",
                         p.id(),
                         if p.manifest.plugin.permissions.is_empty() { "no permissions (shapes only)".to_string() } else { p.manifest.plugin.permissions.join(", ") }
                     ));
@@ -70,7 +71,7 @@ impl Session {
                     "update" => {
                         let was = store.get(id).ok_or_else(|| format!("no plugin {id} is installed"))?;
                         let p = store.install_from_index(id, false)?;
-                        return Ok((json!({"updated": id, "from": was.manifest.plugin.version, "to": p.manifest.plugin.version, "trusted": p.trusted}), None));
+                        return Ok((json!({"updated": id, "from": was.manifest.plugin.version, "to": p.manifest.plugin.version, "trusted": p.trusted, "note": p.moved().map(|m| format!("{m}: ask the user, then plugin_manage action trust"))}), None));
                     }
                     o => return Err(format!("action {o:?}: enable, disable, trust, remove or update")),
                 }
@@ -98,7 +99,8 @@ impl Session {
                 let p = store.get(id).ok_or_else(|| format!("no plugin {id} is installed"))?;
                 if !p.active() {
                     return Err(format!(
-                        "{id} is {}",
+                        "{}{id} is {}",
+                        p.moved().map(|m| format!("{m}. ")).unwrap_or_default(),
                         if !p.trusted {
                             "not trusted yet (plugin_manage action trust, after asking the user)"
                         } else if !p.enabled {
@@ -181,7 +183,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({"name": "plugins", "description": "The installed rCAD plugins (feature types, commands, exporters, permissions, trusted/enabled), broken plugin folders, and which of this document's plugin features have a different copy installed (plugin_update_document). index: true also reads the plugin index (the public rcad-plugins repository) for plugins to install and newer versions. Use a plugin's features with add_feature kind custom, params {name, values}.",
             "inputSchema": {"type": "object", "properties": {"index": {"type": "boolean", "description": "also list the plugin index's plugins (needs the network)"}}}}),
-        json!({"name": "plugin_install", "description": "Install a plugin: source is a folder with a plugin.toml, a .zip (file or URL), a git URL (repo#folder for one folder of it) or a plugin id from the index (e.g. gridfinity). A plugin provides nothing until it is trusted: pass trust: true only when the user agreed to the permissions it asks for (files, network, process); feature-only plugins ask for none. Installing again updates it.",
+        json!({"name": "plugin_install", "description": "Install a plugin: source is a folder with a plugin.toml, a .zip (file or URL), a git URL (repo#folder for one folder of it) or a plugin id from the index (e.g. gridfinity). A plugin provides nothing until it is trusted: pass trust: true only when the user agreed to the permissions it asks for (files, network, process); feature-only plugins ask for none. Installing again updates it; from another source than the trusted copy came from, it has to be trusted again (the user's decision too).",
             "inputSchema": {"type": "object", "properties": {"source": s("folder, .zip, git URL or index id"), "trust": {"type": "boolean", "description": "trust it with the permissions it asks for (the user's decision)"}}, "required": ["source"]}}),
         json!({"name": "plugin_manage", "description": "enable, disable, trust (with the permissions it asks for now; ask the user first), remove, or update (from the index) an installed plugin. Removing one leaves documents that use its features working: they keep their own copies.",
             "inputSchema": {"type": "object", "properties": {"id": s("plugin id"), "action": {"type": "string", "enum": ["enable", "disable", "trust", "remove", "update"], "description": "what to do"}}, "required": ["id", "action"]}}),

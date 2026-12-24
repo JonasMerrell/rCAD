@@ -12,6 +12,7 @@ use std::io::{BufRead, Write};
 use glam::{DVec2, DVec3};
 use serde_json::{json, Map, Value};
 
+use crate::disk_files::{DiskFiles, Replace, SaveError};
 use crate::doc::{Document, FeatId, Op, OriginPlane, Ref};
 use crate::kernel::RebuildResult;
 use crate::regions::find_regions;
@@ -55,6 +56,8 @@ pub struct Session {
     pub path: Option<String>,
     /// What this session holds of the working copy at `path` (a document on another computer).
     seen: Option<crate::remote::Seen>,
+    /// What this session last had of the document files on this computer.
+    disk: DiskFiles,
     pub result: RebuildResult,
     kernel: KernelClient,
     /// The whole document: Part Studios, Assemblies and Drawings.
@@ -158,6 +161,7 @@ impl Session {
             doc: Document::default(),
             path: None,
             seen: None,
+            disk: Default::default(),
             result: RebuildResult::default(),
             kernel,
             ws: Default::default(),
@@ -546,6 +550,7 @@ impl Session {
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("can't open {path}: {e}"))?;
                 let seen = link.map(|l| crate::remote::Seen::new(l, text.as_bytes()));
                 let ws = crate::workspace::Workspace::from_json(&text).map_err(|e| format!("can't open {path}: {e}"))?;
+                self.disk.had(std::path::Path::new(&path), text.as_bytes());
                 self.doc = ws.studios.first().map(|s| s.doc.clone()).unwrap_or_default();
                 self.ws = ws;
                 self.cur = 0;
@@ -581,7 +586,13 @@ impl Session {
                 let others = seen.as_ref().and_then(|s| s.keep_others_unsent(&file));
                 make_parent(&path)?;
                 // all of it or the old file, whatever happens on the way
-                crate::session::write_atomic(&file, self.ws.to_json().as_bytes()).map_err(|e| format!("can't write {path}: {e}"))?;
+                let over = if a.get("overwrite_changed").and_then(|o| o.as_bool()).unwrap_or(false) { Replace::Anything } else { Replace::Known };
+                self.disk.save(&file, self.ws.to_json().as_bytes(), &over).map_err(|e| match e {
+                    SaveError::Io(e) => format!("can't write {path}: {e}"),
+                    SaveError::Changed(_) => format!(
+                        "not saved: {path} changed since it was opened or saved here (another rCAD, another agent or a git sync wrote it), and nothing was written. To keep both, save_document to another path, then open_document {path} again and redo your change on it; overwrite_changed: true saves this version and drops what is in the file, only if the user says so"
+                    ),
+                })?;
                 if self.path.as_deref() != Some(path.as_str()) {
                     self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&file));
                     #[cfg(feature = "cam")]
@@ -756,7 +767,7 @@ impl Session {
             }
             "add_feature" => {
                 let kind = str_arg(a, "kind")?;
-                let mut op = build_op(&kind, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
+                let (mut op, mut notes) = build_op(&kind, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
                 check_values(&op, &self.doc)?;
                 if let Op::Custom { name, select, .. } = &mut op {
                     // a feature of an installed plugin: the document gets its own copy of the script
@@ -765,7 +776,7 @@ impl Session {
                     *select = def.selection.clone();
                     check_custom_values(name, &self.doc, a.get("params").unwrap_or(&Value::Null))?;
                 }
-                let notes = unused_params(&op, a.get("params").unwrap_or(&Value::Null));
+                notes.extend(unused_params(&op, a.get("params").unwrap_or(&Value::Null), None));
                 let auto = match &op {
                     Op::Custom { name, .. } => format!("{name} {}", self.doc.features.iter().filter(|f| matches!(&f.op, Op::Custom { name: n, .. } if n == name)).count() + 1),
                     _ => self.doc.next_name(&kind),
@@ -784,7 +795,8 @@ impl Session {
                 let id = id_arg(a, "id")?;
                 let f = self.doc.feature(id).ok_or("no such feature")?;
                 let mut cur = serde_json::to_value(&f.op).map_err(|e| e.to_string())?;
-                let given = custom_values_as_text(a.get("params").unwrap_or(&json!({})));
+                let mut given = custom_values_as_text(a.get("params").unwrap_or(&json!({})));
+                let mut notes = infer_modes(f.op.kind(), &mut given, Some(&cur));
                 merge(&mut cur, &given, self)?;
                 check_modes(f.op.kind(), &given)?;
                 let op: Op = serde_json::from_value(cur).map_err(|e| format!("bad params: {e}"))?;
@@ -792,7 +804,7 @@ impl Session {
                 if let Op::Custom { name, .. } = &op {
                     check_custom_values(name, &self.doc, &given)?;
                 }
-                let notes = unused_params(&op, &given);
+                notes.extend(unused_params(&op, &given, Some(&f.op)));
                 let recolor = matches!((&f.op, &op), (Op::Wire { colors: a, .. }, Op::Wire { colors: b, .. }) if a != b);
                 if recolor {
                     self.doc.reset_wire_colors(id);
@@ -2228,15 +2240,91 @@ fn check_custom_values(name: &str, doc: &Document, params: &Value) -> R<()> {
     }
 }
 
+/// A whole turn, given as a number or as text.
+fn whole_turn(v: &Value) -> bool {
+    let n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().trim_end_matches("deg").trim_end_matches('°').trim().parse().ok()));
+    n == Some(360.0)
+}
+
+/// A call that gives a param which only counts in another mode, and no mode, means that mode: a hole's
+/// `depth` makes it blind. The mode is added to `params`, and the result says so. A mode the call gives
+/// stays, and so does one an existing feature (`now`, for an edit) was already set to.
+fn infer_modes(kind: &str, params: &mut Value, now: Option<&Value>) -> Vec<String> {
+    let Some(p) = params.as_object_mut() else { return vec![] };
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    let any = |ks: &[&'static str]| ks.iter().copied().find(|k| given(k));
+    let set = |k: &str| now.is_none_or(|n| n.get(k).is_some_and(|v| !v.is_null() && *v != json!([])));
+    // (the mode's key, what it is when nothing is said, the params that ask for another, that one)
+    let mut wants: Vec<(&str, Value, &str, Value)> = vec![];
+    match kind {
+        "revolve" => {
+            if p.get("angle").is_some_and(|v| !v.is_null() && !whole_turn(v)) {
+                wants.push(("mode", json!("full"), "angle", json!("one")));
+            }
+        }
+        "hole" => {
+            if given("depth") {
+                wants.push(("through", json!(true), "depth", json!(false)));
+            }
+            for (k, t) in [(any(&["cb_diameter", "cb_depth"]), "counterbore"), (any(&["cs_diameter", "cs_angle"]), "countersink")] {
+                wants.extend(k.map(|k| ("hole_type", json!("simple"), k, json!(t))));
+            }
+        }
+        "extrude" => {
+            match p.get("up_to").and_then(|r| r.get("kind")).and_then(|k| k.as_str()) {
+                Some("face") => wants.push(("end", json!("blind"), "up_to", json!("up_to_face"))),
+                Some("vertex" | "sketch_point") => wants.push(("end", json!("blind"), "up_to", json!("up_to_vertex"))),
+                _ => {}
+            }
+            let end = p.get("end").or(now.and_then(|n| n.get("end")));
+            if given("depth2") && end != Some(&json!("symmetric")) {
+                wants.push(("second", json!(false), "depth2", json!(true)));
+            }
+        }
+        "chamfer" => {
+            for (k, m) in [("distance2", "two"), ("angle", "angle")] {
+                if given(k) {
+                    wants.push(("mode", json!("equal"), k, json!(m)));
+                }
+            }
+        }
+        "fillet" if given("end_radius") => wants.push(("variable", json!(false), "end_radius", json!(true))),
+        // (an edit of one that is set up as an offset plane, or to move along something, leaves it so)
+        "plane" if given("angle") && !given("offset") && (given("refs") || set("refs")) => wants.push(("mode", json!("offset"), "angle", json!("angle"))),
+        "transform" if !given("direction") && !given("distance") && now.is_none_or(|n| n["direction"].is_null()) => {
+            wants.extend(any(&["angle", "axis"]).map(|k| ("mode", json!("translate"), k, json!("rotate"))));
+        }
+        _ => {}
+    }
+    wants.retain(|(key, unset, ..)| !p.contains_key(*key) && now.is_none_or(|n| n.get(*key) == Some(unset)));
+    let mut notes = vec![];
+    for (key, _, from, to) in &wants {
+        // (two params that ask for different modes: which one is the caller's to say)
+        if !wants.iter().any(|(k, _, _, t)| k == key && t != to) {
+            p.insert(key.to_string(), to.clone());
+            notes.push(format!("{key} {to} taken from {from}, as no {key} was given; give {key} for another"));
+        }
+    }
+    notes
+}
+
 /// Params this call gives that the feature doesn't use as it is set, each with what would make it.
-fn unused_params(op: &Op, params: &Value) -> Vec<String> {
+/// `was`: the feature before the call, for an edit.
+fn unused_params(op: &Op, params: &Value, was: Option<&Op>) -> Vec<String> {
     let (Some(given), Ok(v)) = (params.as_object(), serde_json::to_value(op)) else { return vec![] };
-    let default = Op::new_default(op.kind()).and_then(|d| serde_json::to_value(d).ok()).unwrap_or_default();
+    let before = was.cloned().or_else(|| Op::new_default(op.kind())).and_then(|d| serde_json::to_value(d).ok()).unwrap_or_default();
+    // all of a feature's params, copied from feature_defaults or describe: only what was changed is meant
+    let copy = v.as_object().is_some_and(|v| v.keys().all(|k| k == "type" || given.contains_key(k)));
     let is = |k: &str, x: &str| v[k] == json!(x);
     let on = |k: &str| v[k] == json!(true);
     let mut rules: Vec<(&[&str], bool, &str)> = vec![];
     match op {
         Op::Revolve { .. } => rules.push((&["angle"], is("mode", "full"), "mode \"full\" turns 360°; give mode \"one\" or \"symmetric\"")),
+        Op::Plane { .. } => {
+            rules.push((&["offset"], !is("mode", "offset"), "give mode \"offset\""));
+            rules.push((&["angle"], !is("mode", "angle"), "give mode \"angle\""));
+            rules.push((&["refs"], is("mode", "offset"), "give the mode that uses them (angle, threePoint, normalToCurve or midPlane)"));
+        }
         Op::Hole { .. } => {
             rules.push((&["depth"], on("through"), "the hole goes through; give through: false"));
             rules.push((&["cb_diameter", "cb_depth"], !is("hole_type", "counterbore"), "give hole_type \"counterbore\""));
@@ -2244,7 +2332,9 @@ fn unused_params(op: &Op, params: &Value) -> Vec<String> {
         }
         Op::Extrude { .. } => {
             rules.push((&["up_to"], !is("end", "up_to_face") && !is("end", "up_to_vertex"), "give end \"up_to_face\" or \"up_to_vertex\""));
-            rules.push((&["depth2"], !on("second"), "give second: true"));
+            rules.push((&["depth"], !is("end", "blind") && !is("end", "symmetric"), "give end \"blind\" or \"symmetric\""));
+            rules.push((&["depth2"], is("end", "symmetric"), "end \"symmetric\" goes depth / 2 each way; give end \"blind\" and second: true"));
+            rules.push((&["depth2"], !is("end", "symmetric") && !on("second"), "give second: true"));
         }
         Op::Chamfer { .. } => {
             rules.push((&["distance2"], !is("mode", "two"), "give mode \"two\""));
@@ -2259,7 +2349,8 @@ fn unused_params(op: &Op, params: &Value) -> Vec<String> {
     }
     let mut out = vec![];
     for (keys, unused, fix) in rules {
-        for k in keys.iter().filter(|k| unused && given.contains_key(**k) && v[**k] != default[**k]) {
+        let whole = |k: &str| matches!(op, Op::Revolve { .. }) && whole_turn(&v[k]);
+        for k in keys.iter().filter(|k| unused && given.get(**k).is_some_and(|g| !g.is_null() && *g != json!([])) && !whole(k) && (!copy || v[**k] != before[**k])) {
             out.push(format!("{k} has no effect here: {fix}"));
         }
     }
@@ -2277,12 +2368,15 @@ fn hex_color(text: &str) -> R<[u8; 3]> {
     Ok(if h.len() == 3 { [8, 4, 0].map(|k| (v >> k & 15) as u8 * 17) } else { [16, 8, 0].map(|k| (v >> k) as u8) })
 }
 
-fn build_op(kind: &str, params: &Value, s: &Session) -> R<Op> {
+/// The feature a call describes, and what it says about a mode taken from the params.
+fn build_op(kind: &str, params: &Value, s: &Session) -> R<(Op, Vec<String>)> {
     let base = Op::new_default(kind).ok_or(format!("unknown feature kind {kind}"))?;
     let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
-    merge(&mut v, params, s)?;
-    check_modes(kind, params)?;
-    serde_json::from_value(v).map_err(|e| format!("bad params for {kind}: {e}"))
+    let mut params = params.clone();
+    let notes = infer_modes(kind, &mut params, None);
+    merge(&mut v, &params, s)?;
+    check_modes(kind, &params)?;
+    Ok((serde_json::from_value(v).map_err(|e| format!("bad params for {kind}: {e}"))?, notes))
 }
 
 fn obj(r: &RebuildResult) -> String {
@@ -2555,7 +2649,7 @@ pub(crate) fn tools() -> Value {
     json!([
         {"name": "new_document", "description": "Start a new empty Part Studio. Units: mm (default), cm, m, in, ft.", "inputSchema": obj(json!({"units": {"type": "string"}}), &[])},
         {"name": "open_document", "description": "Open a .json document; its first Part Studio becomes active (see describe for the other tabs). With remote instead of path, a document kept on the computer paired in the editor (netdash's rCAD receiver) is downloaded into a working copy and opened; save_document then sends it back.", "inputSchema": obj(json!({"path": {"type": "string"}, "remote": {"type": "string"}}), &[])},
-        {"name": "save_document", "description": "Save the whole document (Part Studios, Assemblies, Drawings) as a .json file the rCAD GUI can open. A remote document's working copy is sent back too, unless it changed over there since it was opened (an error says so; overwrite_remote: true sends it anyway).", "inputSchema": obj(json!({"path": {"type": "string"}, "overwrite_remote": {"type": "boolean"}}), &[])},
+        {"name": "save_document", "description": "Save the whole document (Part Studios, Assemblies, Drawings) as a .json file the rCAD GUI can open. A remote document's working copy is sent back too, unless it changed over there since it was opened (an error says so; overwrite_remote: true sends it anyway). A local file that something else wrote since it was opened or saved here is refused the same way (overwrite_changed: true replaces it).", "inputSchema": obj(json!({"path": {"type": "string"}, "overwrite_remote": {"type": "boolean"}, "overwrite_changed": {"type": "boolean"}}), &[])},
         {"name": "describe", "description": "Features (with their full params; imported files show only their size and a hash), variables, parts (name, volume, area, bbox, centroid) and feature errors.", "inputSchema": obj(json!({}), &[])},
         {"name": "note", "description": "Pin a note to a face of a Part Studio (action add: at, a point on the face, normal, text), or change (edit: id, text) or remove (delete: id) one. Notes are the user's reminders and requests on the model; describe lists them with their faces. studio defaults to the active one.", "inputSchema": obj(json!({"action": {"type": "string", "enum": ["add", "edit", "delete"]}, "studio": {"type": "integer"}, "id": {"type": "integer"}, "text": {"type": "string"}, "at": {"type": "array", "items": {"type": "number"}}, "normal": {"type": "array", "items": {"type": "number"}}}), &["action"])},
         {"name": "set_variable", "description": "Create or change a variable usable in any value, e.g. name 'w', expr '40' or 'h * 2'.", "inputSchema": obj(json!({"name": {"type": "string"}, "expr": {"type": ["string", "number"]}}), &["name", "expr"])},
@@ -2563,9 +2657,9 @@ pub(crate) fn tools() -> Value {
         {"name": "sketch_add", "description": "Add geometry to a sketch; coordinates are [x, y] in mm in the sketch plane. Item types: point{at}, line{from,to}, polyline{points,closed}, rect{corner1,corner2}, center_rect{center,corner}, circle{center,radius}, arc{center,start,end} (counter-clockwise), ellipse{center,major_end,minor_radius}, elliptical_arc{center,major_end,minor_radius,start_angle,end_angle} (degrees from the major axis, counter-clockwise from start to end like arc: 270 to 90 goes through 0), spline{points,closed}, polygon{center,radius,sides}, text{at,text,height}. Any item may set construction:true. dims makes the item's sizes driving dimensions the user can edit: true dimensions them as drawn, or give expressions (may use variables) that also resize it: line{length}, rect/center_rect{width,height}, circle{diameter or radius}, arc{radius}, polyline{lengths:[...]}; e.g. {type:'center_rect', center:[0,0], corner:[30,20], dims:{width:'w', height:'h'}}. Points at the same position (within 1 µm), also across items and with existing points, are merged into one. Returns created ids and the sketch summary with regions.", "inputSchema": obj(json!({"sketch_id": {"type": "integer"}, "items": {"type": "array"}}), &["sketch_id", "items"])},
         {"name": "sketch_constrain", "description": "Add constraints by point/curve ids. Types: coincident{a,b} (points, or point a on curve b), horizontal{l}, vertical{l}, horizontal_pts{a,b}, vertical_pts{a,b}, parallel{a,b}, perpendicular{a,b}, tangent{a,b}, equal{a,b}, midpoint{p,l}, symmetric{a,b,l}, fix{p,x,y}; dimensions take value (number or expression): distance{a,b}, axis_distance{a,b,axis:0|1}, point_line_distance{p,l}, length{l}, radius{c}, diameter{c}, radial_distance{a,b} (gap between concentric circles/arcs: radius of b minus radius of a), angle{a,b} (degrees); driven:true makes a dimension a reference that only measures. equal_distance{p,l,q,m}: point p as far from line l as point q from line m.", "inputSchema": obj(json!({"sketch_id": {"type": "integer"}, "constraints": {"type": "array"}}), &["sketch_id", "constraints"])},
         {"name": "sketch_info", "description": "Points, curves, degrees of freedom and closed regions (with ready-made region refs) of a sketch.", "inputSchema": obj(json!({"sketch_id": {"type": "integer"}}), &["sketch_id"])},
-        {"name": "add_feature", "description": "Add a feature. kind: extrude, revolve, sweep, loft, fillet, chamfer, shell, hole, draft, thicken, rib, moveFace, deleteFace, helix, plane, linearPattern, circularPattern, curvePattern {kind:'part'|'feature', bodies, path:[curve refs], count, align}, pointPattern {kind, bodies, points:[sketch_point refs], first point = where the original is}, mirror, boolean, split, transform, deleteBody, sheetMetal, heal {bodies, tolerance}, custom. params override the defaults (see describe for the shape). Refs: {kind:'region',sketch,point}, or {sketch:id} for every region of a sketch except holes ({sketch:id, all:true} includes holes); {kind:'face',point,normal}; {kind:'edge',point}; {kind:'body',body:[f,i]}; {kind:'axis',axis:0|1|2}; {kind:'origin_plane',plane:'Top'|'Front'|'Right'}; {kind:'sketch_curve',sketch,curve}; {kind:'sketch_point',sketch,point}; {kind:'feature',feature}; {kind:'curve',feature}. Values are expressions in document units. Examples: extrude {profiles:[{sketch:3}], depth:10, op:'new'|'add'|'remove'|'intersect', end:'blind'|'symmetric'|'through_all'|'up_to_face'|'up_to_next'|'up_to_vertex', up_to:ref, draft:deg (tapers the sides from the profile, both ways when symmetric; not with up_to_face or second)}; up_to_face ends in the face's own shape, curved ones too; fillet {edges:[edge or face refs; a face stands for all its edges, found again at each rebuild], radius:2}; chamfer {edges (edge or face refs), distance, mode:'equal'|'two'|'angle', distance2, angle}; hole {points:[sketch_point refs], diameter:5, through:true}. feature_defaults gives any kind's params and defaults; unknown param names are rejected. A feature that fails to build stays in the history (as in the editor) and the result has ok:false and new_errors; rollback:true undoes the call instead. A cut that removes nothing, or all of a part, builds but says so in warnings (kind note).", "inputSchema": obj(json!({"kind": {"type": "string"}, "params": {"type": "object"}, "name": {"type": "string"}}), &["kind"])},
+        {"name": "add_feature", "description": "Add a feature. kind: extrude, revolve, sweep, loft, fillet, chamfer, shell, hole, draft, thicken, rib, moveFace, deleteFace, helix, plane, linearPattern, circularPattern, curvePattern {kind:'part'|'feature', bodies, path:[curve refs], count, align}, pointPattern {kind, bodies, points:[sketch_point refs], first point = where the original is}, mirror, boolean, split, transform, deleteBody, sheetMetal, heal {bodies, tolerance}, custom. params override the defaults (see describe for the shape). Refs: {kind:'region',sketch,point}, or {sketch:id} for every region of a sketch except holes ({sketch:id, all:true} includes holes); {kind:'face',point,normal}; {kind:'edge',point}; {kind:'body',body:[f,i]}; {kind:'axis',axis:0|1|2}; {kind:'origin_plane',plane:'Top'|'Front'|'Right'}; {kind:'sketch_curve',sketch,curve}; {kind:'sketch_point',sketch,point}; {kind:'feature',feature}; {kind:'curve',feature}. Values are expressions in document units. Examples: extrude {profiles:[{sketch:3}], depth:10, op:'new'|'add'|'remove'|'intersect', end:'blind'|'symmetric'|'through_all'|'up_to_face'|'up_to_next'|'up_to_vertex', up_to:ref, draft:deg (tapers the sides from the profile, both ways when symmetric; not with up_to_face or second)}; up_to_face ends in the face's own shape, curved ones too; fillet {edges:[edge or face refs; a face stands for all its edges, found again at each rebuild], radius:2}; chamfer {edges (edge or face refs), distance, mode:'equal'|'two'|'angle', distance2, angle}; hole {points:[sketch_point refs], diameter:5, through:true}. feature_defaults gives any kind's params and defaults; unknown param names are rejected. A param that only counts in another mode sets that mode when the call gives none (revolve angle: mode 'one'; hole depth: through false; hole cb_* or cs_*: hole_type; extrude up_to: end, depth2: second; chamfer distance2 or angle: mode; fillet end_radius: variable; plane angle and transform angle or axis: mode), and notes in the result says so; a mode you give is kept, and notes names the params it leaves unused. A feature that fails to build stays in the history (as in the editor) and the result has ok:false and new_errors; rollback:true undoes the call instead. A cut that removes nothing, or all of a part, builds but says so in warnings (kind note).", "inputSchema": obj(json!({"kind": {"type": "string"}, "params": {"type": "object"}, "name": {"type": "string"}}), &["kind"])},
         {"name": "feature_defaults", "description": "A feature kind's params with their default values, the shape add_feature params and edit_feature take; without kind, the list of kinds.", "inputSchema": obj(json!({"kind": {"type": "string"}}), &[])},
-        {"name": "edit_feature", "description": "Change a feature's params (same format as add_feature) or suppressed flag.", "inputSchema": obj(json!({"id": {"type": "integer"}, "params": {"type": "object"}, "suppressed": {"type": "boolean"}}), &["id"])},
+        {"name": "edit_feature", "description": "Change a feature's params (same format as add_feature) or suppressed flag. A param that only counts in another mode sets that mode as in add_feature, but only while the feature is still in the kind's default mode; a mode it was set to stays, and notes says the param has no effect.", "inputSchema": obj(json!({"id": {"type": "integer"}, "params": {"type": "object"}, "suppressed": {"type": "boolean"}}), &["id"])},
         {"name": "set_rollback", "description": "Move the rollback bar, as in the editor's feature tree: only the first `at` features are built (later ones stay in the history, unbuilt), and new features go in at the bar. Omit at (or null) to build everything. describe gives the bar's place as rollback (null: at the end).", "inputSchema": obj(json!({"at": {"type": ["integer", "null"]}}), &[])},
         {"name": "delete_feature", "description": "Delete a feature.", "inputSchema": obj(json!({"id": {"type": "integer"}}), &["id"])},
         {"name": "scan_photos", "description": "Photogrammetry: turn a folder of photos of a part (20+ overlapping shots all round it, on a textured table) into a mesh reference body in the active Part Studio, to measure and model against. Runs COLMAP (camera solve; dense surface with CUDA) and OpenMVS (dense surface on the CPU) as separate programs; work files go in <photos>/rcad-scan and a re-run with the same photos and settings carries on. method auto|colmap|openmvs|sparse, quality fast|normal|high. The mesh is cleaned: the table cut away (remove_table), stood on XY (level), thinned to about `triangles` (default 40000). scale: a number (mm per unit), {reference: [a, b, c]} sizes of a block beside the part (a 1-2-3 block is [25.4, 50.8, 76.2]; a ball [d]) found automatically, or {photo, a: [x, y], b: [x, y], mm} two marks clicked on an undistorted photo (rcad-scan/dense/images). Capture-app folders with a session.json reference block are scaled from it by default. dense_size: the depth maps' longest side in pixels (default from quality: 1200/2000/3200; the dense step's time grows with its square). Photos of different pixel sizes get a camera each; the result says how many photos were used and why any were skipped (photos), and cameras_json is the camera solution in JSON (intrinsics, poses, and the frame: x_mm = mm_per_unit * rotation * (x - origin)). Takes minutes to hours.", "inputSchema": obj(json!({"photos": {"type": "string"}, "method": {"type": "string"}, "quality": {"type": "string"}, "gpu": {"type": "boolean"}, "glomap": {"type": "boolean"}, "level": {"type": "boolean"}, "remove_table": {"type": "boolean"}, "triangles": {"type": "integer"}, "dense_size": {"type": "integer"}, "scale": {}, "name": {"type": "string"}}), &["photos"])},
@@ -2746,7 +2840,7 @@ pub fn mcp_main() {
         client = h.client;
         pending = h.pending;
         let what = match (&mut s, &h.document) {
-            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()).unwrap_or_else(|e| {
+            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone(), h.disk.clone()).unwrap_or_else(|e| {
                 // keep what would have been lost where the agent can get it back
                 let keep = std::env::temp_dir().join(format!("rcad-mcp-unsaved-{}.json", std::process::id()));
                 let kept = std::fs::write(&keep, doc).map(|_| format!("; it is kept in {}", keep.display())).unwrap_or_default();
@@ -2906,6 +3000,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
         studio,
         saved_keys,
         seen: s.as_ref().and_then(|s| s.seen.clone()),
+        disk: s.as_ref().map(|s| s.disk.clone()).unwrap_or_default(),
         tools_hash: restart::stable_hash(&tools().to_string()),
     };
     let file = match restart::write_handoff(&h) {
@@ -2929,7 +3024,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
     if had_session {
         let mut fresh = Session::new();
         if let Some(d) = &h.document {
-            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()) {
+            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone(), h.disk.clone()) {
                 *note = Some(format!("rcad couldn't switch to a new build and lost the open document ({e})"));
             }
         }

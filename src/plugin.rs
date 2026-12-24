@@ -3,7 +3,8 @@
 //!
 //! They live in `~/.config/cad-rust-app/plugins/<id>/`; `plugins.json` beside that folder keeps which
 //! are enabled and which permissions the user trusted each with. A plugin that isn't trusted yet
-//! provides nothing until the user (or an agent installing it with `trust`) says so.
+//! provides nothing until the user (or an agent installing it with `trust`) says so. The trust is for
+//! a copy from one source: installed from somewhere else, the plugin has to be trusted again.
 //!
 //! - **Features** are custom features (`script::CustomDef`). Using one copies its script into the
 //!   document with the plugin's id and version, so the document rebuilds where the plugin isn't
@@ -373,8 +374,12 @@ pub struct Plugin {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub enabled: bool,
-    /// The user trusted every permission it asks for.
+    /// The user trusted every permission it asks for, for a copy from where this one came from.
     pub trusted: bool,
+    /// Where it was installed from, if that is known.
+    pub source: Option<String>,
+    /// Not trusted because the user trusted a copy from there, and this one came from elsewhere.
+    pub trusted_from: Option<String>,
 }
 
 impl Plugin {
@@ -385,6 +390,12 @@ impl Plugin {
     /// Enabled and trusted, and this rCAD is new enough: its features and commands are offered.
     pub fn active(&self) -> bool {
         self.enabled && self.trusted && self.manifest.fits_rcad()
+    }
+
+    /// Why a plugin the user trusted before isn't now, when another source is the reason.
+    pub fn moved(&self) -> Option<String> {
+        let was = self.trusted_from.as_ref()?;
+        Some(format!("{} was trusted from {was}; this copy came from {}", self.id(), self.source.as_deref().unwrap_or("elsewhere")))
     }
 
     pub fn has(&self, perm: &str) -> bool {
@@ -438,7 +449,7 @@ impl Plugin {
         json!({
             "id": i.id, "name": i.name, "version": i.version, "author": i.author, "description": i.description,
             "license": i.license, "min_rcad": i.min_rcad, "permissions": i.permissions, "requires": i.requires,
-            "enabled": self.enabled, "trusted": self.trusted, "fits_this_rcad": self.manifest.fits_rcad(),
+            "enabled": self.enabled, "trusted": self.trusted, "source": self.source, "trusted_before_from": self.trusted_from, "fits_this_rcad": self.manifest.fits_rcad(),
             "folder": self.dir.display().to_string(),
             "features": self.manifest.features.iter().map(|f| json!({"name": f.name, "description": f.description, "selection": f.selection,
                 "params": f.params.iter().map(|p| json!({"name": p.name, "label": p.label, "kind": p.kind, "default": p.default_text()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -450,6 +461,45 @@ impl Plugin {
     }
 }
 
+/// Where a plugin came from, as `plugins.json` keeps it and the trust question shows it. Another
+/// version from the same place is the same source; a name or password in an address isn't kept.
+fn source_name(what: &str, at: &str, sub: Option<&str>) -> String {
+    let mut at = at.trim().trim_end_matches('/').to_string();
+    if at.starts_with("http://") || at.starts_with("https://") {
+        let (scheme, rest) = at.split_once("://").unwrap_or(("", ""));
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.rsplit('@').next().unwrap_or(host).to_lowercase();
+        at = format!("{scheme}://{host}{}{path}", if path.is_empty() { "" } else { "/" });
+    }
+    let sub = sub.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()).map(|s| format!("#{s}")).unwrap_or_default();
+    format!("{what} {at}{sub}")
+}
+
+fn local_name(p: &Path) -> String {
+    std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
+}
+
+/// Whether two plugin folders hold the same files.
+fn same_files(a: &Path, b: &Path) -> bool {
+    fn files(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            if e.file_name() == ".git" {
+                continue;
+            }
+            let p = e.path();
+            if e.file_type()?.is_dir() {
+                files(root, &p, out)?;
+            } else {
+                out.insert(p.strip_prefix(root).unwrap_or(&p).to_path_buf(), std::fs::read(&p)?);
+            }
+        }
+        Ok(())
+    }
+    let (mut x, mut y) = (BTreeMap::new(), BTreeMap::new());
+    files(a, a, &mut x).is_ok() && files(b, b, &mut y).is_ok() && x == y
+}
+
 /// What `plugins.json` keeps per plugin.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Entry {
@@ -458,6 +508,13 @@ struct Entry {
     /// The permissions the user trusted it with (None: not trusted yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trusted: Option<Vec<String>>,
+    /// Where the installed copy came from (`source_name`; None: installed before this was kept, or a
+    /// folder copied in by hand). A copy from somewhere else is not trusted until the user says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    /// Where the copy the user trusted came from, once one from elsewhere replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_from: Option<String>,
 }
 
 fn yes() -> bool {
@@ -534,9 +591,9 @@ impl Store {
         for dir in dirs {
             match Manifest::read(&dir) {
                 Ok(m) => {
-                    let e = state.plugins.get(&m.plugin.id).cloned().unwrap_or(Entry { enabled: true, trusted: None });
+                    let e = state.plugins.get(&m.plugin.id).cloned().unwrap_or(Entry { enabled: true, ..Default::default() });
                     let trusted = e.trusted.as_ref().map(|t| m.plugin.permissions.iter().all(|p| t.contains(p))).unwrap_or(false);
-                    ok.push(Plugin { dir, manifest: m, enabled: e.enabled, trusted });
+                    ok.push(Plugin { dir, manifest: m, enabled: e.enabled, trusted, source: e.source, trusted_from: e.trusted_from.filter(|_| !trusted) });
                 }
                 Err(err) => bad.push((dir, err)),
             }
@@ -561,7 +618,7 @@ impl Store {
 
     fn edit(&self, id: &str, f: impl FnOnce(&mut Entry)) -> Result<(), String> {
         let mut s = self.load_state();
-        let e = s.plugins.entry(id.to_string()).or_insert(Entry { enabled: true, trusted: None });
+        let e = s.plugins.entry(id.to_string()).or_insert(Entry { enabled: true, ..Default::default() });
         f(e);
         self.save_state(&s)
     }
@@ -578,6 +635,7 @@ impl Store {
         let perms = p.manifest.plugin.permissions.clone();
         self.edit(id, |e| {
             e.trusted = Some(perms);
+            e.trusted_from = None;
             e.enabled = true;
         })?;
         if p.manifest.process.is_some() {
@@ -633,11 +691,16 @@ impl Store {
     }
 
     /// Install a plugin from a folder holding its plugin.toml: it is copied in (replacing an older
-    /// copy of the same id). A plugin that asks for no more than it was trusted with stays trusted;
-    /// `trust` trusts it now.
+    /// copy of the same id). A plugin from where the trusted one came from that asks for no more than
+    /// it was trusted with stays trusted; `trust` trusts it now.
     pub fn install_dir(&self, src: &Path, trust: bool) -> Result<Plugin, String> {
+        self.place(src, trust, source_name("the folder", &local_name(src), None))
+    }
+
+    /// Put the plugin in `src`, which came from `source`, in the plugins folder.
+    fn place(&self, src: &Path, trust: bool, source: String) -> Result<Plugin, String> {
         let m = Manifest::read(src)?;
-        let probe = Plugin { dir: src.to_path_buf(), manifest: m.clone(), enabled: true, trusted: false };
+        let probe = Plugin { dir: src.to_path_buf(), manifest: m.clone(), enabled: true, trusted: false, source: None, trusted_from: None };
         probe.check_scripts()?;
         if !m.fits_rcad() {
             return Err(format!("{} {} needs rCAD {} or newer; this is {}", m.plugin.id, m.plugin.version, m.plugin.min_rcad, env!("CARGO_PKG_VERSION")));
@@ -649,6 +712,8 @@ impl Store {
             let tmp = self.dir.join(format!(".{}.installing", m.plugin.id));
             let _ = std::fs::remove_dir_all(&tmp);
             copy_tree(src, &tmp)?;
+            // before the files are swapped, so that nothing from another source ever stands there trusted
+            self.now_from(&m.plugin.id, source, &tmp, &dest)?;
             let _ = std::fs::remove_dir_all(&dest);
             std::fs::rename(&tmp, &dest).map_err(|e| format!("can't install into {}: {e}", dest.display()))?;
         }
@@ -665,9 +730,32 @@ impl Store {
         self.get_or_err(&m.plugin.id)
     }
 
+    /// The files in `new`, from `source`, are about to replace the plugin's in `old`: if the user trusted
+    /// a copy from another source, that doesn't hold for these. One trusted before sources were kept
+    /// goes on when it gets the very same files, and its source is known from then on.
+    fn now_from(&self, id: &str, source: String, new: &Path, old: &Path) -> Result<(), String> {
+        let mut s = self.load_state();
+        let e = s.plugins.entry(id.to_string()).or_insert(Entry { enabled: true, ..Default::default() });
+        let same = match &e.source {
+            Some(was) => *was == source,
+            None => e.trusted.is_some() && same_files(new, old),
+        };
+        if !same {
+            if e.trusted.take().is_some() {
+                e.trusted_from = Some(e.source.clone().unwrap_or_else(|| "a source rCAD didn't keep at the time".into()));
+            }
+            // what the other one's program offered
+            s.caps.remove(id);
+        }
+        let e = s.plugins.entry(id.to_string()).or_default();
+        e.trusted_from = e.trusted_from.take().filter(|was| *was != source);
+        e.source = Some(source);
+        self.save_state(&s)
+    }
+
     /// Install from a ZIP archive's bytes: the folder at `sub` inside it (after the archive's own
     /// top folder, as GitHub's archives have), else the one folder holding a plugin.toml.
-    pub fn install_zip(&self, bytes: &[u8], sub: Option<&str>, trust: bool) -> Result<Plugin, String> {
+    fn install_zip(&self, bytes: &[u8], sub: Option<&str>, trust: bool, source: String) -> Result<Plugin, String> {
         let files = crate::grabcad::unzip(bytes)?;
         let tmp = temp_dir("zip")?;
         for (name, data) in &files {
@@ -681,7 +769,7 @@ impl Store {
             std::fs::write(&p, data).map_err(|e| e.to_string())?;
         }
         let root = find_plugin_root(&tmp, sub)?;
-        let r = self.install_dir(&root, trust);
+        let r = self.place(&root, trust, source);
         let _ = std::fs::remove_dir_all(&tmp);
         r
     }
@@ -701,7 +789,7 @@ impl Store {
         }
         let _ = std::fs::remove_dir_all(tmp.join(".git"));
         let root = find_plugin_root(&tmp, sub).map(Ok).unwrap_or_else(|e| if sub.is_none() { find_plugin_root(&tmp, None) } else { Err(e) });
-        let r = root.and_then(|root| self.install_dir(&root, trust));
+        let r = root.and_then(|root| self.place(&root, trust, source_name("the git repository", url.trim_end_matches('/').trim_end_matches(".git"), sub)));
         let _ = std::fs::remove_dir_all(&tmp);
         r
     }
@@ -715,6 +803,7 @@ impl Store {
             .iter()
             .find(|p| p.id == id)
             .ok_or_else(|| format!("{id} isn't in the plugin index {url}; it has {}", index.plugins.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ")))?;
+        let source = source_name("the plugin index", &url, None);
         let local_index = !url.starts_with("http://") && !url.starts_with("https://");
         let archive = e.archive.clone().or(index.archive.clone());
         let bytes = match archive.as_deref() {
@@ -727,10 +816,10 @@ impl Store {
             _ => {
                 // a folder next to a local index (tests, a checkout of the repository)
                 let base = Path::new(url.strip_prefix("file://").unwrap_or(&url)).parent().unwrap_or(Path::new(".")).to_path_buf();
-                return self.install_dir(&base.join(&e.path), trust);
+                return self.place(&base.join(&e.path), trust, source);
             }
         };
-        self.install_zip(&bytes, Some(&e.path), trust)
+        self.install_zip(&bytes, Some(&e.path), trust, source)
     }
 
     /// Install from what the user typed: a folder, a .zip file or URL, a git URL, or an id in the index.
@@ -745,8 +834,9 @@ impl Store {
             return self.install_dir(&if let Some(sub) = sub { safe_join(p, sub)? } else { p.to_path_buf() }, trust);
         }
         if s.to_lowercase().ends_with(".zip") {
-            let bytes = if s.starts_with("http://") || s.starts_with("https://") { download(s)? } else { std::fs::read(p).map_err(|e| format!("can't open {s}: {e}"))? };
-            return self.install_zip(&bytes, sub, trust);
+            let web = s.starts_with("http://") || s.starts_with("https://");
+            let bytes = if web { download(s)? } else { std::fs::read(p).map_err(|e| format!("can't open {s}: {e}"))? };
+            return self.install_zip(&bytes, sub, trust, source_name("the ZIP", &if web { s.to_string() } else { local_name(p) }, sub));
         }
         if s.starts_with("https://") || s.starts_with("http://") || s.starts_with("git@") || s.starts_with("ssh://") || s.ends_with(".git") {
             return self.install_git(s, sub, trust);
@@ -1599,6 +1689,77 @@ default = false
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Boxes from `src`, saying which in its description.
+    fn boxes(src: &Path) {
+        let toml = BOX.replace("license = \"MIT\"", &format!("license = \"MIT\"\ndescription = {:?}", src.display().to_string()));
+        write_plugin(src, &toml, &[("box.rhai", "cube(size, size, size)"), ("lib.rhai", "")]);
+    }
+
+    #[test]
+    fn a_plugin_from_another_source_is_trusted_again() {
+        let base = tmp("source");
+        let (a, b) = (base.join("a/boxes"), base.join("b/boxes"));
+        boxes(&a);
+        boxes(&b);
+        let store = Store::at(&base.join("config"));
+        let install = |d: &Path, trust: bool| store.install(d.to_str().unwrap(), trust).unwrap();
+        assert!(install(&a, true).active());
+        // the same source, with other content: an update
+        write_plugin(&a, &BOX.replace("1.2.0", "1.3.0"), &[]);
+        assert!(install(&a, false).active());
+        // one that asks for no more, from elsewhere
+        let p = install(&b, false);
+        assert!(!p.trusted && !p.active() && store.feature("Box").is_none());
+        let why = p.moved().unwrap();
+        assert!(why.contains("/a/boxes") && why.contains("/b/boxes"), "{why}");
+        // turning it on isn't trusting it
+        store.set_enabled("boxes", true).unwrap();
+        assert!(!store.get("boxes").unwrap().trusted);
+        store.trust("boxes").unwrap();
+        let p = store.get("boxes").unwrap();
+        assert!(p.active() && p.moved().is_none());
+        // now it is the first one that is another source
+        assert!(!install(&a, false).trusted);
+        // from the index: by the index it is in
+        std::fs::write(base.join("a/index.json"), r#"{"format": "rcad-plugins/1", "plugins": [{"id": "boxes", "version": "1.3.0", "path": "boxes"}]}"#).unwrap();
+        store.set_index_url(Some(base.join("a/index.json").display().to_string())).unwrap();
+        assert!(!store.install("boxes", false).unwrap().trusted);
+        store.trust("boxes").unwrap();
+        assert!(store.install_from_index("boxes", false).unwrap().trusted);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_plugin_trusted_before_sources_were_kept_goes_on() {
+        let base = tmp("legacy");
+        let (a, b) = (base.join("a/boxes"), base.join("b/boxes"));
+        boxes(&a);
+        let store = Store::at(&base.join("config"));
+        store.install(a.to_str().unwrap(), true).unwrap();
+        // as an earlier rCAD wrote it
+        let old = || std::fs::write(base.join("config/plugins.json"), r#"{"plugins": {"boxes": {"enabled": true, "trusted": []}}}"#).unwrap();
+        old();
+        assert!(store.get("boxes").unwrap().active(), "it works as before");
+        // the files it has: that is where it came from, as far as it matters
+        let p = store.install(a.to_str().unwrap(), false).unwrap();
+        assert!(p.active() && p.source.as_deref().unwrap().ends_with("/a/boxes"), "{:?}", p.source);
+        old();
+        boxes(&b);
+        let p = store.install(b.to_str().unwrap(), false).unwrap();
+        assert!(!p.active() && p.moved().is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_source_is_named_without_its_password() {
+        let n = |s: &str, sub| source_name("the ZIP", s, sub);
+        assert_eq!(n("https://me:secret@Example.com/a/b.zip", Some("/x/")), "the ZIP https://example.com/a/b.zip#x");
+        assert_eq!(n("https://example.com/", None), n("https://example.com", None));
+        assert_ne!(n("https://example.com/a", None), n("https://example.com/A", None));
+        assert_ne!(n("https://example.com/a", Some("x")), n("https://example.com/a", Some("y")));
+        assert_eq!(n("git@example.com:a/b", None), "the ZIP git@example.com:a/b");
+    }
+
     #[test]
     fn documents_embed_a_copy_and_get_offered_updates() {
         let base = tmp("embed");
@@ -1654,12 +1815,12 @@ default = false
         // a zip with a top folder, as GitHub makes them
         let zip =
             zip_of(&[("rcad-plugins-main/boxes/plugin.toml", BOX.as_bytes()), ("rcad-plugins-main/boxes/box.rhai", b"cube(1, 1, 1)"), ("rcad-plugins-main/boxes/lib.rhai", b"")]);
-        let p = store.install_zip(&zip, Some("boxes"), false).unwrap();
+        let p = store.install_zip(&zip, Some("boxes"), false, "a".into()).unwrap();
         assert_eq!(p.id(), "boxes");
-        let p = store.install_zip(&zip, None, false).unwrap();
+        let p = store.install_zip(&zip, None, false, "a".into()).unwrap();
         assert_eq!(p.id(), "boxes");
         let evil = zip_of(&[("../evil/plugin.toml", BOX.as_bytes())]);
-        assert!(store.install_zip(&evil, None, false).is_err());
+        assert!(store.install_zip(&evil, None, false, "a".into()).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1723,7 +1884,7 @@ default = false
         assert!(root.ends_with("my-thing"));
         let m = Manifest::read(&root).unwrap();
         assert_eq!(m.plugin.id, "my-thing");
-        let p = Plugin { dir: root.clone(), manifest: m, enabled: true, trusted: true };
+        let p = Plugin { dir: root.clone(), manifest: m, enabled: true, trusted: true, source: None, trusted_from: None };
         p.check_scripts().unwrap();
         assert!(scaffold(&base, "My Thing").is_err());
         let _ = std::fs::remove_dir_all(&base);

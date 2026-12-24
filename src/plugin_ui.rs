@@ -32,6 +32,8 @@ pub struct PluginUi {
     /// Plugins to ask "trust this plugin?" about, in turn.
     ask: Vec<String>,
     asked_at_start: bool,
+    /// Plugins asked about since a copy from another source replaced them, with that source.
+    asked_moved: std::collections::HashSet<(String, Option<String>)>,
     form: Option<Form>,
     /// Plugin features the user chose to keep at the document's version, this session.
     kept: std::collections::HashSet<String>,
@@ -400,6 +402,14 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
         let ids: Vec<String> = app.plugins.list.iter().filter(|p| p.enabled && !p.trusted).map(|p| p.id().to_string()).collect();
         app.plugins.ask.extend(ids);
     }
+    // a trusted plugin was replaced by one from elsewhere (by an agent, say): ask again, once
+    let moved: Vec<(String, Option<String>)> = app.plugins.list.iter().filter(|p| p.enabled && p.trusted_from.is_some()).map(|p| (p.id().to_string(), p.source.clone())).collect();
+    for m in moved {
+        if !app.plugins.ask.contains(&m.0) && !app.plugins.asked_moved.contains(&m) {
+            app.plugins.ask.push(m.0.clone());
+        }
+        app.plugins.asked_moved.insert(m);
+    }
     if let Some((_, rx)) = &app.plugins.busy {
         ctx.request_repaint_after(Duration::from_millis(200));
         if let Ok(job) = rx.try_recv() {
@@ -467,7 +477,14 @@ fn trust_dialog(app: &mut App, ctx: &egui::Context) {
         let home = std::env::var("HOME").unwrap_or_default();
         let dir = p.dir.display().to_string();
         let dir = if !home.is_empty() && dir.starts_with(&home) { format!("~{}", &dir[home.len()..]) } else { dir };
-        ui.label(RichText::new(format!("From {dir}")).color(theme::muted()).size(11.0));
+        if let Some(was) = &p.trusted_from {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("You trusted {} from {was}. This copy comes from somewhere else.", i.id)).color(theme::error_soft()));
+        }
+        ui.label(RichText::new(match &p.source {
+            Some(s) => format!("From {s}, in {dir}"),
+            None => format!("In {dir}"),
+        }).color(theme::muted()).size(11.0));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button(RichText::new("Trust").strong()).clicked() {
@@ -483,7 +500,13 @@ fn trust_dialog(app: &mut App, ctx: &egui::Context) {
     });
     if let Some(d) = decided {
         app.plugins.ask.remove(0);
+        // (installed anew from somewhere else while the question was open: it was about another copy)
+        let same = store().get(&id).is_some_and(|now| now.source == p.source && now.manifest.plugin.permissions == i.permissions);
         let r = match d {
+            Some(true) if !same => {
+                app.plugins.ask.insert(0, id.clone());
+                Ok(())
+            }
             Some(true) => store().trust(&id),
             Some(false) => store().set_enabled(&id, false),
             None => Ok(()),
@@ -667,6 +690,9 @@ fn manager(app: &mut App, ctx: &egui::Context) {
                     meta.push(if i.permissions.is_empty() { "no permissions".into() } else { format!("permissions: {}", i.permissions.join(", ")) });
                     ui.label(RichText::new(meta.join(" · ")).color(theme::muted()).size(11.0));
                     ui.label(RichText::new(p.manifest.provides().join(" · ")).color(theme::muted()).size(11.0));
+                    if let Some(s) = &p.source {
+                        ui.label(RichText::new(format!("from {s}")).color(theme::muted()).size(11.0));
+                    }
                 });
             }
             for (d, e) in &app.plugins.broken {
@@ -775,6 +801,7 @@ fn manager(app: &mut App, ctx: &egui::Context) {
 // ---------------------------------------------------------------- process plugins' panels
 
 fn open_panel(app: &mut App, id: &str, panel: &str) {
+    app.plugins.refresh(true);
     let Some(p) = app.plugins.active().into_iter().find(|p| p.id() == id) else { return };
     let Some(x) = app.plugins.panels(&p).into_iter().find(|x| x.id == panel) else { return };
     if x.kind == "web" {
