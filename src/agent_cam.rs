@@ -1,6 +1,6 @@
 //! Agent tools for Manufacture (CAM) tabs: setups, tools, operations, simulation and G-code.
 
-use glam::{DVec2, DVec3};
+use glam::DVec3;
 use serde_json::{Map, Value, json};
 
 use super::{R, Session, round};
@@ -500,18 +500,6 @@ impl Session {
         crate::cam_sim_cache::run(&self.sim_dirs(), disk, &mut sim);
         self.sim_cache.insert(key, (c.clone(), part.clone(), paths.clone(), sim.clone()));
         Ok((c, part, paths, sim))
-    }
-
-    /// rcnc's Find stock on a setup that follows another: the stock's outline where the probe touches its sides
-    /// (its top less the probe's depth), from what the setups before left, when that differs from the box
-    /// (op 1 cut into the sides, or left only part of the bar's length at that height).
-    fn found_outline(c: &crate::cam::Cam, part: &Part, left: Option<&StockMap>) -> Option<(DVec2, DVec2)> {
-        let m = left?;
-        let p = c.ops.iter().filter(|o| !o.suppressed && o.kind == OpKind::Probe).filter_map(|o| o.probing.as_ref()).find(|p| !p.on_part && p.find_size.is_none())?;
-        let (lo, hi) = cam_paths::stock_box(c, part);
-        let at = (lo.truncate() + hi.truncate()) / 2.0;
-        let (a, b) = m.outline_at(hi.z - p.depth.max(0.5), at)?;
-        ((a - lo.truncate()).abs().max_element() > 0.05 || (b - hi.truncate()).abs().max_element() > 0.05).then_some((a, b))
     }
 
     /// `cam_machine`: list, import, edit the machine models; `cam` also sets that setup's machine.
@@ -1586,11 +1574,10 @@ impl Session {
                 }
                 let (part, paths, sim, left) = self.cam_sim_left(ci, res)?;
                 let c = &self.ws.cams[ci];
-                let found = Self::found_outline(c, &part, left.as_ref());
-                let program = crate::cam_export::Program::new(c, &part, &paths, &sim, found);
+                let program = crate::cam_export::Program::new(c, &part, &paths, &sim, left.as_ref());
                 let allow = a.get("allow_problems").and_then(|v| v.as_bool()).unwrap_or(false);
                 let (path, text) = program.file(&path, allow)?;
-                let crate::cam_export::Program { problems, hash, .. } = program;
+                let crate::cam_export::Program { problems, hash, found, .. } = program;
                 super::write_out(&path, &text)?;
                 let warnings: Vec<String> =
                     paths.iter().flat_map(|p| p.warnings.iter().map(move |w| format!("{}: {w}", c.op(p.op).map(|o| o.name.as_str()).unwrap_or("?")))).collect();
@@ -1868,7 +1855,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "import_cutlog", "description": "Calibrate the cutting model from what rcnc heard while running this setup's program (a <program>.cutlog.json): per operation the spindle's speed droop and chatter heard against the model's power and chatter margin; suggests the spindle efficiency (from droop, with the machine's spindle_rated_slip) and the chatter scale (the chattering cuts read 1). apply: true writes them into the setup's machine.", "inputSchema": obj(json!({"cam": {"type": "integer"}, "path": {"type": "string"}, "apply": {"type": "boolean"}}), &["cam", "path"])}),
         json!({"name": "export_cam_simulation", "description": "For a setup that leads a job (create_cam with), the whole job: every station in one run/program/page/sheet, results per station; stations [names] keeps only those (e.g. op 1 alone for the first cycle). Save the setup's simulation as a self-contained HTML page (path ending .html; three.js comes from a CDN) that plays the toolpaths back in a web browser: the stock being cut (coloured by operation, gouges red), the tool and holder, the toolpath, fixtures, the finished part and the machine model moving with the axes, with play/pause, speed, a time line with the operations and problems, and stepping move by move. It runs the simulation, so it takes a moment. resolution: cells along the longer stock side (default 500, as in the app). detail {box, cell, upto_operation, spacing, range} (as simulate_cam detail): instead, the high-detail simulation as a page: the surface the setup and those before it leave, shaded to read the finish, coloured by deviation from the design (range mm at full colour, default 0.05) or by operation, tap a spot for its deviation in µm and the operation that cut it, and the summary with the worst faces to go to; returns the same summary as simulate_cam detail.", "inputSchema": obj(json!({"cam": {"type": "integer"}, "stations": {"type": "array"}, "path": {"type": "string"}, "resolution": {"type": "integer"}, "detail": {"type": "object"}}), &["cam", "path"])}),
         json!({"name": "export_setup_sheet", "description": "For a setup that leads a job (create_cam with), the whole job: every station in one run/program/page/sheet, results per station; stations [names] keeps only those (e.g. op 1 alone for the first cycle). Save a setup sheet for the machine operator as a self-contained HTML page (path ending .html). It starts with the tools to load: each tool's number (its tool changer pocket), name, Ø, stick-out, holder and the order the job first uses it, per setup and for the whole job (with the setups it follows or runs with), flagging two tools that want one pocket, tools missing from or different in the machine file's tool table, and more tools than machine.tool_pockets; the result's load gives the same list. Then: stock size and position, work zero, part orientation, fixtures, pictures of the part on the machine (iso with the vise from the machine model, top and front with the stock sizes), the tools with to-scale drawings (number, size, holder, speeds and feeds), the operations in order (tool, Z range, stepdown/stepover, time, warnings) each with a picture of its toolpath on the simulated stock, and the simulation result with any problems found. It runs the simulation, so it takes a moment.", "inputSchema": obj(json!({"cam": {"type": "integer"}, "stations": {"type": "array"}, "path": {"type": "string"}}), &["cam", "path"])}),
-        json!({"name": "export_gcode", "description": "For a setup that leads a job (create_cam with), the whole job: every station in one run/program/page/sheet, results per station; stations [names] keeps only those (e.g. op 1 alone for the first cycle). Write the G-code of a Manufacture tab (post: grbl, linuxcnc, fanuc, mach3; default the tab's). It simulates the exact toolpaths it posts first and refuses (an error, nothing written) when the simulation finds any problem: a rapid into stock, a gouge, a shank, holder or fixture hit, an overload (a chamfer pass over max_chamfer_cut too). A clean program gets a \"(SIM OK: 0 problems ..., hash ...)\" line under its title. allow_problems: true writes it anyway, only to look at, as <name>.UNSAFE.<ext> with an UNSAFE header. Reports line count, cycle time, toolpath warnings and the simulation result.", "inputSchema": obj(json!({"cam": {"type": "integer"}, "stations": {"type": "array"}, "path": {"type": "string"}, "post": {"type": "string"}, "allow_problems": {"type": "boolean"}, "resolution": {"type": "integer"}}), &["cam", "path"])}),
+        json!({"name": "export_gcode", "description": "For a setup that leads a job (create_cam with), the whole job: every station in one run/program/page/sheet, results per station; stations [names] keeps only those (e.g. op 1 alone for the first cycle). Write the G-code of a Manufacture tab (post: grbl, linuxcnc, fanuc, mach3; default the tab's). It simulates the exact toolpaths it posts first and refuses (an error, nothing written) when the simulation finds any problem: a rapid into stock, a gouge, a shank, holder or fixture hit, an overload (a chamfer pass over max_chamfer_cut too). A clean program gets a \"(SIM OK: 0 problems ..., hash ...)\" line under its title. allow_problems: true writes it anyway, only to look at, as <name>.UNSAFE.<ext> with an UNSAFE header. GRBL keeps no tool lengths: its program stops at each tool change (M0) and asks the operator to zero Z again with the new tool. Reports line count, cycle time, toolpath warnings and the simulation result.", "inputSchema": obj(json!({"cam": {"type": "integer"}, "stations": {"type": "array"}, "path": {"type": "string"}, "post": {"type": "string"}, "allow_problems": {"type": "boolean"}, "resolution": {"type": "integer"}}), &["cam", "path"])}),
         json!({"name": "plan_part_job", "description": "The standard two-station part job for a vise with two stations (op 1 from the raw blank in one, op 2 flipped in the other, one rCAD job): from the part (studio, bodies: one part or a pair on one blank), the measured blank (stock {size [x, y, z], material}), the vise stations (op1/op2 {station, shim, shims, orient (op 1, default bottom), origin (op 2), z_reference, work_offset}) and the machine (machine: as create_cam; its model needs cam_machine vise stations), it makes both setups (rcnc post, bog guard, stay-down links, Find stock from the saved vise location) with the chamfer mill, the 1/4 end mill and the probe (tools {chamfer | flat | probe: cam_tool overrides}), and the standard operations, each with a key: op 1 probe_top, probe_centre, face (face, default 0.2), rough (adaptive in laps to just over the jaws, rough_levels (default levels of up to 6 mm), power target from the material's speeds, rough_cap default the spindle's caution at that speed), walls (one full-height climb finish pass with arc leads), carrier_bores (carrier {points [[x,y],[x,y]], diameter 7.5, probe_depth 1}), edge_break; op 2 probe_top, probe_centre, bore_a (with a stop to blow the bores out), bore_b (Find bores), face (to the part's top, face2_levels, default levels of up to 2 mm), band (a light rough of what is above op 1's walls: it separates the parts), seam_chamfer (seam_chamfer: its size; warns when the op 1 / op 2 seam would show), edge_break. speeds overrides the material's (aluminium: rough 9000 rpm at 650 W, face and finish 12000, chamfer 24000; brass: 18000, 300 W). ops {\"op2.face\": {cam_op arguments}} changes any of them (null removes an argument), skip [\"op1.edge_break\"] leaves some out, extra [{setup: op1 | op2, before | after: key (default before edge_break), key, op: {kind, …cam_op arguments}}] adds the part's own (pockets, channels, 3D finishing, engraving); with [setup names] adds more setups to the job. Operations go in with build: false and both setups build once at the end (build: false skips that). Returns the plan's numbers (the walls' reach, levels, power), warnings, the setups' times and warnings, and steps: the exact tool calls, to keep as a script.", "inputSchema": obj(json!({"name": {"type": "string"}, "studio": {"type": "integer"}, "bodies": {"type": "array"}, "stock": {"type": "object"}, "machine": {}, "op1": {"type": "object"}, "op2": {"type": "object"}, "face": {"type": "number"}, "carrier": {"type": "object"}, "seam_chamfer": {"type": "number"}, "rough_levels": {"type": "number"}, "rough_cap": {"type": "number"}, "face2_levels": {"type": "number"}, "speeds": {"type": "object"}, "tools": {"type": "object"}, "ops": {"type": "object"}, "skip": {"type": "array"}, "extra": {"type": "array"}, "with": {"type": "array"}, "require_guard": {"type": "boolean"}, "build": {"type": "boolean"}}), &["studio", "stock"])}),
         json!({"name": "compare_gcode", "description": "Compare two G-code programs (a and b, files) operation by operation: e.g. a re-post against the program that was cut. Operations are read from their (name - Kind) comments and paired by work offset (station) and name, then the rest by station, tool and kind (renamed: true). For each: verdict (identical, same path with moves or feeds differing, path differs, different tool, only in a / b), tool, rpm, moves, feed and rapid lengths, minutes at the programmed feeds, retracts, the feeds whose lengths differ, and how far each one's cutting path strays from the other's (a_from_b, b_from_a with where, capped at 20 x tolerance, and the share within tolerance). The control lines (tool changes, S/M words, dwells, stops, (MSG,...) and (RCNC ...) lines such as FIND_STOCK, FIND_BORES, Z_REFERENCE, REQUIRE_GUARD) are compared as sequences per station and listed where they differ, with the operation they sit in; header comments (tools with stick-outs, stations, setup notes) likewise. same is true when every operation is identical and no control line differs. tolerance (mm, default 0.01); all: true also lists the identical operations.", "inputSchema": obj(json!({"a": {"type": "string"}, "b": {"type": "string"}, "tolerance": {"type": "number"}, "all": {"type": "boolean"}}), &["a", "b"])}),
         json!({"name": "verify_gcode", "description": "For a setup that leads a job (create_cam with), the job's program: each station's stretch (by its G54…G59) read back with that station's setup and simulated together; stations [names] for a program posted with only some. Check a G-code file against a Manufacture tab: read its moves back (as posted or edited since: pauses, dwells, tool changes), simulate them on the setup's stock and list the problems, and each with the program line it is on, and check its SIM OK stamp (whether it was posted clean, and whether its toolpath hash matches what the setup makes now). ok is true only for a stamped clean program whose moves simulate without problems. programs [{cam, path, stations}] checks several programs in one call, their simulations side by side on the CPU's cores (each the same as on its own): results in programs, ok when every one is. detail (as simulate_cam detail) instead runs the high-detail simulation of the program as posted: the moves of the setups it runs (a job's program split by station; arcs cut into lines within 0.2 µm) swept exactly, after what the setups before leave, and compared with the design in µm (largest cut-in, most stock left, faces worst first; from_program lists the setups read from it); picture saves a PNG (view, width, height), page the high-detail web page; the stamp isn't checked there beyond stamp_clean.", "inputSchema": obj(json!({"cam": {"type": "integer"}, "stations": {"type": "array"}, "path": {"type": "string"}, "resolution": {"type": "integer"}, "programs": {"type": "array"}, "detail": {"type": "object"}, "picture": {"type": "string"}, "page": {"type": "string"}, "view": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &[])}),
@@ -2044,6 +2031,48 @@ mod window_tests {
         assert_eq!(path, dir.join("window.UNSAFE.nc").to_str().unwrap());
         assert!(t.lines().take(3).any(|l| l.starts_with("(UNSAFE:")), "{t}");
         assert_eq!(t, text(&dir.join("agent.UNSAFE.nc")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Op 2 starts from what op 1 left, narrower than the setup's box where the probe touches it: Find stock looks
+    /// for that outline whether the window or an agent posts it.
+    #[test]
+    fn find_stock_in_the_window_looks_for_what_op_1_left() {
+        let (mut s, dir) = session("find");
+        for (tool, args) in [
+            ("create_cam", json!({"name": "Op 1", "stock": {"side": 4, "top": 1, "bottom": 10, "material": "Aluminium"}, "post": "rcnc"})),
+            ("cam_tool", json!({"cam": 0, "preset": "Ø6 flat"})),
+            ("cam_op", json!({"cam": 0, "kind": "face", "tool": 1})),
+            ("cam_op", json!({"cam": 0, "kind": "adaptive", "tool": 1, "bottom": -6})),
+            ("create_cam", json!({"name": "Op 2", "follows": "Op 1", "orient": "bottom", "post": "rcnc"})),
+            ("cam_tool", json!({"cam": 1, "preset": "touch probe"})),
+            ("cam_op", json!({"cam": 1, "kind": "probe", "probing": {"cycle": "z"}})),
+            // deep enough to touch the sides op 1 cut
+            ("cam_op", json!({"cam": 1, "kind": "probe", "probing": {"cycle": "boss", "depth": 20}})),
+        ] {
+            s.call(tool, &args).unwrap();
+        }
+        for o in &mut s.ws.cams[1].ops {
+            o.probing.as_mut().unwrap().depth = 20.0;
+        }
+        let (agent, win) = (dir.join("agent.nc"), dir.join("window.nc"));
+        let (v, _) = s.call("export_gcode", &json!({"cam": 1, "path": agent})).unwrap();
+        assert!(v["find_stock"].is_string(), "op 1 leaves less than the box: {v}");
+        let a = window(&s, 1);
+        let p = crate::cam_save_ui::check(&a, &|_, _| true).unwrap().unwrap();
+        let (_, t) = p.file(win.to_str().unwrap(), false).unwrap();
+        assert_eq!(t, text(&agent));
+        // the outline is op 1's walls, not the box around the blank; what goes to rcnc says the same
+        let line = |t: &str| t.lines().find(|l| l.contains("RCNC FIND_STOCK")).unwrap().to_string();
+        let boxed = {
+            let ctx = cam_paths::Ctx::new(&a.cam, &a.part);
+            crate::cam_post::gcode_noted(&a.cam, &a.paths, ctx.origin, ctx.safe(), None, Some(ctx.stock))
+        };
+        let size = |t: &str| -> Vec<f64> { line(t).split("SIZE=").nth(1).unwrap().split(' ').next().unwrap().split(',').map(|v| v.parse().unwrap()).collect() };
+        let (found, whole) = (size(&t), size(&boxed));
+        assert!((found[0] - 60.0).abs() < 1.5 && (found[1] - 40.0).abs() < 1.5, "{found:?}");
+        assert!((whole[0] - 68.0).abs() < 0.01 && (whole[1] - 48.0).abs() < 0.01, "{whole:?}");
+        assert_eq!(line(&t), line(&crate::cam_export::gcode(&a.cam, &a.part, &a.paths, a.left.as_deref())));
         let _ = std::fs::remove_dir_all(dir);
     }
 

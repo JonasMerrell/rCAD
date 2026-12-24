@@ -63,7 +63,7 @@ pub struct SaveUi {
 /// Simulate the program and work out what is wrong with it.
 pub(crate) fn check(a: &Ask, go_on: &dyn Fn(usize, usize) -> bool) -> Result<Option<Program>, String> {
     let sim = cam_export::simulate(&a.cam, &a.part, &a.paths, a.left.as_deref(), cam_export::RESOLUTION, &a.dirs, go_on)?;
-    Ok(sim.map(|sim| Program::new(&a.cam, &a.part, &a.paths, &sim, None)))
+    Ok(sim.map(|sim| Program::new(&a.cam, &a.part, &a.paths, &sim, a.left.as_deref())))
 }
 
 /// Why this setup's toolpaths can't be checked and posted as they are.

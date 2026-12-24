@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use glam::{DVec2, DVec3};
 use serde_json::{Value, json};
 
-use crate::cam::Cam;
+use crate::cam::{Cam, OpKind};
 use crate::cam_paths::{self, Part, Toolpath};
 use crate::cam_sim::Sim;
 use crate::cam_stock::StockMap;
@@ -69,17 +69,19 @@ pub fn problem_text(p: &Value) -> String {
 pub struct Program {
     pub problems: Vec<Value>,
     pub hash: u64,
+    /// The outline rcnc's Find stock looks for, where it isn't the setup's box (`found_outline`).
+    pub found: Option<(DVec2, DVec2)>,
     /// The program without its stamp.
     text: String,
 }
 
 impl Program {
-    /// `sim`: the finished simulation of these toolpaths (`simulate`). `found`: the stock's outline rcnc's Find
-    /// stock looks for, where it isn't the setup's box.
-    pub fn new(c: &Cam, part: &Part, paths: &[Toolpath], sim: &Sim, found: Option<(DVec2, DVec2)>) -> Program {
+    /// `sim`: the finished simulation of these toolpaths (`simulate`). `left`: the stock the setups before this
+    /// one leave.
+    pub fn new(c: &Cam, part: &Part, paths: &[Toolpath], sim: &Sim, left: Option<&StockMap>) -> Program {
         let mut problems = sim_problems(c, part, sim);
         problems.extend(crate::cam_verify::tool_problems(&[(c, paths)]).into_iter().map(setup_problem));
-        Program { problems, hash: crate::cam_verify::toolpath_hash(paths), text: gcode(c, part, paths, found) }
+        Program { problems, hash: crate::cam_verify::toolpath_hash(paths), found: found_outline(c, part, left), text: gcode(c, part, paths, left) }
     }
 
     /// The file to write and what goes in it (`cam_verify::gate`): the program at `path` when nothing is wrong
@@ -91,9 +93,21 @@ impl Program {
     }
 }
 
-/// The setup's G-code, with rcnc's Find stock looking for `found` (the stock's outline at the height it touches
-/// the sides, from what the setups before left) in place of the setup's stock box.
-pub fn gcode(c: &Cam, part: &Part, paths: &[Toolpath], found: Option<(DVec2, DVec2)>) -> String {
+/// rcnc's Find stock on a setup that follows another: the stock's outline where the probe touches its sides
+/// (its top less the probe's depth), from what the setups before left, when that differs from the box
+/// (op 1 cut into the sides, or left only part of the bar's length at that height).
+pub fn found_outline(c: &Cam, part: &Part, left: Option<&StockMap>) -> Option<(DVec2, DVec2)> {
+    let m = left?;
+    let p = c.ops.iter().filter(|o| !o.suppressed && o.kind == OpKind::Probe).filter_map(|o| o.probing.as_ref()).find(|p| !p.on_part && p.find_size.is_none())?;
+    let (lo, hi) = cam_paths::stock_box(c, part);
+    let at = (lo.truncate() + hi.truncate()) / 2.0;
+    let (a, b) = m.outline_at(hi.z - p.depth.max(0.5), at)?;
+    ((a - lo.truncate()).abs().max_element() > 0.05 || (b - hi.truncate()).abs().max_element() > 0.05).then_some((a, b))
+}
+
+/// The setup's G-code. `left`: the stock the setups before this one leave, for rcnc's Find stock (`found_outline`).
+pub fn gcode(c: &Cam, part: &Part, paths: &[Toolpath], left: Option<&StockMap>) -> String {
+    let found = found_outline(c, part, left);
     let ctx = cam_paths::Ctx::new(c, part);
     // a tilted block's bounding box isn't the stock rcnc would find
     let stock = cam_paths::tilted_block(c, part).is_none().then_some(ctx.stock).map(|(lo, hi): (DVec3, DVec3)| match found {

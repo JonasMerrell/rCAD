@@ -2853,7 +2853,7 @@ pub(crate) fn send_to_rcnc(app: &mut App) {
         return;
     }
     let name: String = c.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_".contains(ch) { ch } else { '_' }).collect();
-    let text = crate::cam_export::gcode(&c, &part, &app.cam.paths, None);
+    let text = crate::cam_export::gcode(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
     let mut body = crate::rcnc::payload(&c, &app.cam.paths, &format!("{name}.nc"), text);
     // rcnc shows the setup sheet beside the program
     let sim = crate::cam_sheet::new_sim(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
