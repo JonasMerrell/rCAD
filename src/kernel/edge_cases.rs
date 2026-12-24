@@ -286,3 +286,30 @@ fn iges_faces_that_close_are_solids() {
     near(v[1], 8000.0 - 125.0);
     assert!(r.bodies.iter().all(|b| !b.surface));
 }
+
+/// A part of many flat faces (an imported mesh) has its moments of inertia too: they were all zero.
+#[test]
+fn faceted_parts_have_inertia() {
+    // a fine-sided prism of radius 10 and height 6, off the origin
+    let (n, r, h, at) = (900usize, 10.0f64, 6.0, DVec3::new(50.0, -20.0, 7.0));
+    let mut pts = vec![at.x, at.y, at.z, at.x, at.y, at.z + h];
+    for z in [0.0, h] {
+        for i in 0..n {
+            let a = i as f64 / n as f64 * std::f64::consts::TAU;
+            pts.extend([at.x + r * a.cos(), at.y + r * a.sin(), at.z + z]);
+        }
+    }
+    let (lo, hi) = (|i: usize| (2 + i % n) as u32, |i: usize| (2 + n + i % n) as u32);
+    let tris: Vec<u32> = (0..n).flat_map(|i| [0, lo(i + 1), lo(i), 1, hi(i), hi(i + 1), lo(i), lo(i + 1), hi(i + 1), lo(i), hi(i + 1), hi(i)]).collect();
+    let s = occ::mesh_solid(&pts, &tris, false).unwrap();
+    assert!(unique_faces(&s).len() >= 1500);
+    let b = mesh_body(&s).unwrap();
+    let v = std::f64::consts::PI * r * r * h;
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-3 * v * r * r, "{a} is not {b}");
+    let i = DMat3::from_cols_array(&b.inertia);
+    close(i.z_axis.z, v * r * r / 2.0);
+    close(i.x_axis.x, v * (3.0 * r * r + h * h) / 12.0);
+    close(i.y_axis.y, v * (3.0 * r * r + h * h) / 12.0);
+    close(i.x_axis.y, 0.0);
+    close(i.x_axis.z, 0.0);
+}

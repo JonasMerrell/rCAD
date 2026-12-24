@@ -3685,6 +3685,15 @@ fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>) -> R<B
         out.volume = vol;
         out.area = area;
         out.centroid = if vol.abs() > 1e-12 { (c / vol).into() } else { [0.0; 3] };
+        // the integral of x·xᵀ about the centre, tetrahedron by tetrahedron, and the inertia tensor from it
+        let at = DVec3::from(out.centroid);
+        let outer = |v: DVec3| DMat3::from_cols(v * v.x, v * v.y, v * v.z);
+        let mut m = DMat3::ZERO;
+        for t in out.indices.chunks(3) {
+            let (a, b, cc) = (p(t[0]) - at, p(t[1]) - at, p(t[2]) - at);
+            m += (outer(a + b + cc) + outer(a) + outer(b) + outer(cc)) * (a.dot(b.cross(cc)) / 120.0);
+        }
+        out.inertia = (DMat3::from_diagonal(DVec3::splat(m.x_axis.x + m.y_axis.y + m.z_axis.z)) - m).to_cols_array();
     }
     for e in shown {
         // straight edges need just their ends (fast for faceted shapes with many edges)
