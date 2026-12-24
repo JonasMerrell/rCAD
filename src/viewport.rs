@@ -176,6 +176,14 @@ pub fn paint_background(painter: &egui::Painter, rect: egui::Rect, realistic: bo
     painter.add(egui::Shape::mesh(m));
 }
 
+/// Whether the wheel at `p` is for the viewport in `layer`: what floats over it (dialogs, menus,
+/// lists, windows) keeps the wheel to itself, but for the small strips of buttons and labels,
+/// which have no use for it.
+fn wheel_reaches(ctx: &egui::Context, layer: egui::LayerId, p: Pos2) -> bool {
+    const STRIPS: [&str; 7] = ["view-cube", "view-tools", "section-offset", "isolation-banner", "command-bar", "pencil-bar", "toast"];
+    ctx.layer_id_at(p).is_none_or(|l| l == layer || l.order == egui::Order::Background || STRIPS.iter().any(|s| l.id == egui::Id::new(*s)))
+}
+
 /// Mouse and touch navigation. `free_drag`: a primary drag here would do nothing
 /// else, so on a phone one finger orbits (two fingers pan and pinch-zoom).
 pub fn navigate(app: &mut App, ui: &Ui, resp: &egui::Response, free_drag: bool) {
@@ -192,11 +200,8 @@ pub fn navigate(app: &mut App, ui: &Ui, resp: &egui::Response, free_drag: bool) 
         }
     }
     let (pos, scroll, pinch) = ui.input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta.y, i.zoom_delta()));
-    // the feature dialog and the sketch's dimension box float over the viewport; scrolling their
-    // lists or stepping their values with the wheel must not zoom
-    let over_dialog = |p: Pos2| ui.ctx().layer_id_at(p).map(|l| l.id).is_some_and(|id| id == egui::Id::new("feature-dialog") || id == egui::Id::new("dim-edit"));
     if let Some(p) = pos {
-        if rect.contains(p) && !over_dialog(p) {
+        if rect.contains(p) && wheel_reaches(ui.ctx(), resp.layer_id, p) {
             let local = Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
             if scroll.abs() > 0.0 {
                 app.camera.zoom_at(local, (scroll * 0.0035).exp());
@@ -1549,5 +1554,27 @@ pub fn measure_text(_app: &App, m: &Measure) -> String {
         0 => "Measure: click a face, edge, vertex or part · Esc to stop".into(),
         1 => "Measure: click another to measure between them · click empty space to start over".into(),
         _ => format!("Measure: {n} picked · click a pick again to drop it, empty space to start over, Esc to stop"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wheel_over_a_floating_window_is_not_the_viewports() {
+        let ctx = egui::Context::default();
+        let mut layer = egui::LayerId::background();
+        for _ in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                layer = ui.layer_id();
+                for (id, x) in [("some-list", 100.0), ("view-tools", 300.0)] {
+                    egui::Area::new(egui::Id::new(id)).fixed_pos(Pos2::new(x, 100.0)).show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(50.0, 50.0)));
+                }
+            });
+        }
+        assert!(wheel_reaches(&ctx, layer, Pos2::new(20.0, 20.0)));
+        assert!(!wheel_reaches(&ctx, layer, Pos2::new(120.0, 120.0)));
+        assert!(wheel_reaches(&ctx, layer, Pos2::new(320.0, 120.0)));
     }
 }
