@@ -49,6 +49,10 @@ pub fn common(a: &Shape, b: &Shape) -> R<Shape> {
 }
 
 pub fn prism(profile: &Shape, v: DVec3) -> R<Shape> {
+    // a block with no height is no solid, and booleans with it may never finish
+    if !(v.length() > 1e-7) {
+        return Err("the extrusion has no length".into());
+    }
     take(ex::ex_prism(&profile.inner, v.x, v.y, v.z), "extrude")
 }
 

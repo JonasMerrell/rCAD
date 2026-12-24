@@ -105,3 +105,26 @@ fn cuts_and_splits_keep_surface_bodies() {
     near(areas[0], 35.0 * 12.0);
     near(areas[1], 35.0 * 18.0);
 }
+
+/// Moving a face by nothing never finished; moving it through the whole part left an empty one, on which
+/// meshing crashed the kernel again and again.
+#[test]
+fn moving_a_face_nowhere_or_through_the_part() {
+    let moved = |d: &str| {
+        let mut doc = cube();
+        add(&mut doc, "moveFace", json!({"faces": [face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])], "distance": d}));
+        build(&doc)
+    };
+    for d in ["0", "0.0000001"] {
+        let r = moved(d);
+        assert_eq!(last_error(&r), None);
+        near(volumes(&r)[0], 8000.0);
+    }
+    near(volumes(&moved("-5"))[0], 6000.0);
+    for d in ["-20", "-30"] {
+        let r = moved(d);
+        assert!(last_error(&r).unwrap().contains("nothing of the part"), "{:?}", last_error(&r));
+        assert_eq!(volumes(&r).len(), 1);
+        near(volumes(&r)[0], 8000.0);
+    }
+}

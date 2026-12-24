@@ -684,6 +684,21 @@ impl<'a> Model<'a> {
 
     // ------------------------------------------------------------ features
 
+    /// `run`, and when the feature fails with a part gone, or leaves a part with nothing of it (which can't be
+    /// meshed), the parts are put back as they were. (A fillet that did some of its edges keeps those.)
+    fn run_or_keep(&mut self, fid: FeatId) -> R<()> {
+        let before: Vec<Body> = self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect();
+        let mut r = self.run(fid);
+        let changed = |b: &Body| !before.iter().any(|o| o.id == b.id && occ::is_same(&o.shape, &b.shape));
+        if r.is_ok() && self.bodies.iter().any(|b| changed(b) && occ::count(&b.shape, occ::FACE) == 0) {
+            r = Err("this would leave nothing of the part".into());
+            self.bodies = before;
+        } else if r.is_err() && before.iter().any(|b| !self.bodies.iter().any(|n| n.id == b.id)) {
+            self.bodies = before;
+        }
+        r
+    }
+
     pub fn run(&mut self, fid: FeatId) -> R<()> {
         let f = self.doc.feature(fid).ok_or("missing feature")?;
         let now = self.whole_profiles(&f.op)?;
@@ -1113,6 +1128,10 @@ impl<'a> Model<'a> {
                 }
                 if by_body.is_empty() {
                     return Err("select faces".into());
+                }
+                // nowhere to move (fusing a flat, empty block would take the kernel forever)
+                if d.abs() < 1e-6 {
+                    return Ok(());
                 }
                 for (bi, fs) in by_body {
                     let mut shape = dup(&self.bodies[bi].shape);
@@ -2337,7 +2356,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
             let e = {
                 let _p = prof::scope("other");
                 ffi::extra::ex_merge_harder(m.at_once);
-                let e = m.run(f.id).err();
+                let e = m.run_or_keep(f.id).err();
                 ffi::extra::ex_merge_harder(false);
                 e
             };
