@@ -961,7 +961,11 @@ impl Session {
                 p.retag_copper_since(&self.ws.pcbs[pi], &nl);
                 self.ws.pcbs[pi] = p;
                 let x = &self.ws.pcbs[pi].parts[i];
-                json!({"pcb": pi, "reference": x.reference, "symbol": x.symbol, "value": x.value, "footprint": x.footprint, "mpn": x.mpn, "manufacturer": x.manufacturer, "digikey": x.digikey, "datasheet": x.datasheet, "changed": changed, "pins": pins_json(&self.ws.pcbs[pi], i)})
+                let mut v = json!({"pcb": pi, "reference": x.reference, "symbol": x.symbol, "value": x.value, "footprint": x.footprint, "mpn": x.mpn, "manufacturer": x.manufacturer, "digikey": x.digikey, "datasheet": x.datasheet, "changed": changed, "pins": pins_json(&self.ws.pcbs[pi], i)});
+                if crate::digikey::footprint_for(&product, &x.symbol).is_none() {
+                    v["footprint_note"] = json!(format!("no footprint here for package {:?} with symbol {}: {} is only the footprint the part had. Pick a matching symbol and footprint (kicad_search)", x.package, x.symbol, x.footprint));
+                }
+                v
             }
             _ => return self.circuit_call(name, a),
         };

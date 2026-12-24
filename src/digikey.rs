@@ -586,6 +586,15 @@ pub fn footprint_for(p: &Product, symbol: &str) -> Option<String> {
     if let Some(n) = counted(&["DIP", "PDIP"]) {
         return ok(format!("DIP-{n}"));
     }
+    // the symbols number their pins as a SOT-23 transistor (1 B, 2 E, 3 C; 1 G, 2 S, 3 D) and as a
+    // two-lead diode (1 K, 2 A): in any other package with three leads those pins land on the
+    // wrong pads (a TO-220 MOSFET is G D S), so it needs a symbol of its own
+    let leads3 = has("SOT-223") || has("TO-261") || has("TO-92") || has("TO-226") || has("TO-220");
+    let sot23 = has("SOT-23") || has("TO-236");
+    let transistor = symbol.starts_with("Q_");
+    if (transistor && leads3) || (!transistor && !matches!(symbol, "U" | "J") && (leads3 || sot23)) {
+        return None;
+    }
     if has("SOT-23-5") || has("SOT-753") || has("SC-74A") || has("SOT-25") {
         return ok("SOT-23-5".into());
     }
@@ -886,6 +895,24 @@ mod tests {
         let cp = |d: &str| Product { description: "CAP ALUM 1000UF 20% 25V RADIAL".into(), package: "Radial, Can".into(), params: vec![("Size / Dimension".into(), d.into())], ..Default::default() };
         assert_eq!(footprint_for(&cp("0.394\" Dia (10.00mm)"), "CP"), None);
         assert_eq!(footprint_for(&cp("0.315\" Dia (8.00mm)"), "CP").as_deref(), Some("CP_D8"));
+    }
+
+    #[test]
+    fn transistor_and_diode_pins_land_on_their_pads() {
+        let mk = |desc: &str, pkg: &str| Product { description: desc.into(), mpn: "X1".into(), package: pkg.into(), ..Default::default() };
+        // the symbol's pins are 1 G, 2 S, 3 D; an IRLZ44N's leads are 1 G, 2 D, 3 S
+        let fet = mk("MOSFET N-CH 55V 47A TO220AB", "TO-220-3");
+        assert_eq!((symbol_for(&fet), footprint_for(&fet, "Q_NMOS")), ("Q_NMOS", None));
+        // 2N3904: 1 E, 2 B, 3 C
+        let bjt = mk("TRANS NPN 40V 0.2A TO92", "TO-226-3, TO-92-3 (TO-226AA)");
+        assert_eq!((symbol_for(&bjt), footprint_for(&bjt, "Q_NPN")), ("Q_NPN", None));
+        assert_eq!(footprint_for(&mk("TRANS NPN SOT223", "TO-261-4, TO-261AA"), "Q_NPN"), None);
+        // BAT54: 1 anode, 2 nothing, 3 cathode; the diode symbol is 1 K, 2 A
+        let d = mk("DIODE SCHOTTKY 30V 200MA SOT23-3", "TO-236-3, SC-59, SOT-23-3");
+        assert_eq!((symbol_for(&d), footprint_for(&d, "D")), ("D", None));
+        // an IC's symbol takes the package's own numbers
+        assert_eq!(footprint_for(&mk("IC REG LINEAR 5V 1A TO220-3", "TO-220-3"), "U").as_deref(), Some("TO-220"));
+        assert_eq!(footprint_for(&mk("MOSFET N-CH 60V SOT23", "TO-236-3, SC-59, SOT-23-3"), "Q_NMOS").as_deref(), Some("SOT-23"));
     }
 
     #[test]
