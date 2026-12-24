@@ -335,15 +335,7 @@ fn commands(app: &App) -> Vec<Cmd> {
             "fit",
             Some("F"),
             "zoom all",
-            Action::Run(|a| match a.tab {
-                #[cfg(feature = "cam")]
-                Tab::Cam(_) => crate::cam_ui::fit(a),
-                #[cfg(feature = "fea")]
-                Tab::Sim(_) => crate::fea_ui::fit(a),
-                #[cfg(feature = "pcb")]
-                Tab::Pcb(_) => crate::pcb_ui::fit(a),
-                _ => a.fit_view(),
-            }),
+            Action::Run(|a| a.fit_tab()),
         ));
     }
     if matches!(app.tab, Tab::Studio(_) | Tab::Assembly(_)) {

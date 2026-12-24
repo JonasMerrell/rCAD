@@ -1559,6 +1559,20 @@ impl App {
         crate::build_cache::key(&self.doc, || serde_json::to_string(&self.studio_docs()).unwrap_or_default())
     }
 
+    /// Zoom to fit what the current tab shows.
+    pub fn fit_tab(&mut self) {
+        match self.tab {
+            crate::workspace::Tab::Assembly(_) => crate::asm_ui::fit(self),
+            #[cfg(feature = "cam")]
+            crate::workspace::Tab::Cam(_) => crate::cam_ui::fit(self),
+            #[cfg(feature = "fea")]
+            crate::workspace::Tab::Sim(_) => crate::fea_ui::fit(self),
+            #[cfg(feature = "pcb")]
+            crate::workspace::Tab::Pcb(_) => crate::pcb_ui::fit(self),
+            _ => self.fit_view(),
+        }
+    }
+
     pub fn fit_view(&mut self) {
         let (lo, hi) = self.model_bounds();
         self.camera.fit(lo.as_vec3(), hi.as_vec3());
@@ -2116,7 +2130,7 @@ impl App {
             }
         }
         if ui.button("Zoom to fit (F)").clicked() {
-            self.fit_view();
+            self.fit_tab();
             ui.close();
         }
         if matches!(self.tab, crate::workspace::Tab::Studio(_)) {
