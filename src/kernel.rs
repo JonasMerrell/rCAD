@@ -18,6 +18,8 @@ use crate::regions::{Region, Seg, find_regions};
 use crate::sketch::Frame;
 
 pub mod job;
+#[cfg(test)]
+mod edge_cases;
 mod naming;
 pub mod prof;
 
@@ -619,7 +621,8 @@ impl<'a> Model<'a> {
                 let mut keep = vec![];
                 let mut first_id = None;
                 for b in self.bodies.drain(..) {
-                    if overlaps(&b.shape, &merged) {
+                    // (a surface body isn't part of the solid it touches)
+                    if !solids_of(&b.shape).is_empty() && overlaps(&b.shape, &merged) {
                         first_id.get_or_insert(b.id);
                         merged = occ::fuse(&merged, &b.shape)?;
                     } else {
@@ -637,12 +640,20 @@ impl<'a> Model<'a> {
                 if self.bodies.is_empty() {
                     return Err("there is no body to cut".into());
                 }
+                if self.bodies.iter().all(|b| solids_of(&b.shape).is_empty()) {
+                    return Err("there is no solid part to cut (surface bodies are not cut)".into());
+                }
                 let mut out: Vec<Body> = vec![];
                 let before: Vec<BodyId> = self.bodies.iter().map(|b| b.id).collect();
                 for b in std::mem::take(&mut self.bodies) {
                     // a cut that misses leaves the body as it was (checked by the cut itself:
                     // a separate overlap test costs as much as the cut on large parts)
                     if op == BoolOp::Remove && bbox_apart(&b.shape, &tool) {
+                        out.push(b);
+                        continue;
+                    }
+                    // surface bodies have no solid to keep a piece of: they stay as they are
+                    if solids_of(&b.shape).is_empty() {
                         out.push(b);
                         continue;
                     }
@@ -1535,11 +1546,14 @@ impl<'a> Model<'a> {
                 let fr = self.frame_of(plane.as_ref().ok_or("select a split plane")?)?;
                 let size = self.model_size() * 4.0;
                 let half = half_space(v3(fr.origin), fr.normal(), size)?;
+                let a = occ::cut(&self.bodies[t].shape, &half)?;
+                let c = occ::common(&self.bodies[t].shape, &half)?;
+                // a surface body splits into the surface on each side
+                let surface = solids_of(&self.bodies[t].shape).is_empty();
+                let pieces = |s: Shape| if !surface { solids_of(&s) } else if unique_faces(&s).is_empty() { vec![] } else { vec![s] };
                 let b = self.bodies.remove(t);
-                let a = occ::cut(&b.shape, &half)?;
-                let c = occ::common(&b.shape, &half)?;
                 let mut k = 0;
-                for s in solids_of(&a).into_iter().chain(solids_of(&c)) {
+                for s in pieces(a).into_iter().chain(pieces(c)) {
                     let id = if k == 0 { b.id } else { (fid, k) };
                     self.bodies.push(Body { id, shape: s });
                     k += 1;

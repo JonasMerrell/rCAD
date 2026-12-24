@@ -1,0 +1,107 @@
+//! Features at the edges of what they take: zero, negative and too large values, surfaces next to solids, and
+//! references after something before them changed.
+
+use super::*;
+use crate::doc::{Document, Op, OriginPlane, Ref};
+use crate::sketch::{Geom, Sketch};
+use serde_json::{json, Value};
+
+fn top() -> Value {
+    json!({"kind": "origin_plane", "plane": OriginPlane::Top})
+}
+
+/// A sketch of rectangles (corner, corner) and circles (centre, radius).
+fn sketch(doc: &mut Document, plane: Value, rects: &[[f64; 4]], circles: &[[f64; 3]]) -> FeatId {
+    let mut s = Sketch::default();
+    for r in rects {
+        let p: Vec<_> = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
+        for i in 0..4 {
+            s.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false);
+        }
+    }
+    for c in circles {
+        let p = s.add_point(DVec2::new(c[0], c[1]));
+        s.add_curve(Geom::Circle { c: p, r: c[2] }, false);
+    }
+    doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(plane).unwrap(), sketch: s, frame: Frame::TOP })
+}
+
+/// A sketch of an open chain of lines, and references to them.
+fn chain(doc: &mut Document, pts: &[[f64; 2]]) -> (FeatId, Vec<Value>) {
+    let mut s = Sketch::default();
+    let p: Vec<_> = pts.iter().map(|p| s.add_point(DVec2::from(*p))).collect();
+    let ids: Vec<_> = p.windows(2).map(|w| s.add_curve(Geom::Line { a: w[0], b: w[1] }, false)).collect();
+    let id = doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(top()).unwrap(), sketch: s, frame: Frame::TOP });
+    (id, ids.iter().map(|c| json!({"kind": "sketch_curve", "sketch": id, "curve": c})).collect())
+}
+
+fn add(doc: &mut Document, kind: &str, params: Value) -> FeatId {
+    let mut v = serde_json::to_value(Op::new_default(kind).unwrap()).unwrap();
+    for (k, x) in params.as_object().unwrap() {
+        assert!(v.get(k).is_some(), "{kind} has no {k}");
+        v[k] = x.clone();
+    }
+    doc.insert(kind.into(), serde_json::from_value(v).unwrap())
+}
+
+fn region(sketch: FeatId, x: f64, y: f64) -> Value {
+    json!({"kind": "region", "sketch": sketch, "point": [x, y]})
+}
+
+fn face(p: [f64; 3], n: [f64; 3]) -> Value {
+    json!({"kind": "face", "point": p, "normal": n})
+}
+
+/// A 20 mm cube standing on the top plane at the origin (features 1 and 2).
+fn cube() -> Document {
+    let mut doc = Document::default();
+    let s = sketch(&mut doc, top(), &[[0.0, 0.0, 20.0, 20.0]], &[]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "20", "op": "new"}));
+    doc
+}
+
+fn build(doc: &Document) -> RebuildResult {
+    rebuild(doc, &[], |_| {})
+}
+
+fn last_error(r: &RebuildResult) -> Option<String> {
+    r.features.last().unwrap().error.clone()
+}
+
+fn volumes(r: &RebuildResult) -> Vec<f64> {
+    r.bodies.iter().map(|b| b.volume).collect()
+}
+
+#[track_caller]
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-6 * b.abs().max(1.0), "{a} is not {b}");
+}
+
+/// A surface body beside (or in) what is cut stays: it used to vanish, with no error.
+#[test]
+fn cuts_and_splits_keep_surface_bodies() {
+    let mut doc = cube();
+    let (_, c) = chain(&mut doc, &[[-5.0, 10.0], [30.0, 10.0]]);
+    add(&mut doc, "surfaceExtrude", json!({"curves": c, "depth": "30"}));
+    let with_surface = doc.clone();
+    let s = sketch(&mut doc, top(), &[], &[[10.0, 10.0, 3.0]]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "10", "end": "through_all", "op": "remove"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    assert_eq!(r.bodies.len(), 2);
+    assert_eq!(r.bodies.iter().filter(|b| b.surface).count(), 1);
+    assert!(volumes(&r).iter().any(|v| (v - (8000.0 - std::f64::consts::PI * 180.0)).abs() < 0.1), "{:?}", volumes(&r));
+
+    // a surface split by a plane is a surface on each side
+    let mut doc = with_surface;
+    let id = build(&doc).bodies.iter().find(|b| b.surface).unwrap().id;
+    let p = add(&mut doc, "plane", json!({"base": top(), "offset": "12"}));
+    add(&mut doc, "split", json!({"target": {"kind": "body", "body": id}, "plane": {"kind": "feature_plane", "feature": p}}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    let mut areas: Vec<f64> = r.bodies.iter().filter(|b| b.surface).map(|b| b.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2);
+    near(areas[0], 35.0 * 12.0);
+    near(areas[1], 35.0 * 18.0);
+}
