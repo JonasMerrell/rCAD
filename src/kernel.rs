@@ -1955,7 +1955,19 @@ impl<'a> Model<'a> {
                     continue;
                 }
                 let lo = tris.iter().cloned().fold(f64::INFINITY, f64::min);
-                let hi = tris.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                // cutting, up to where the first run of material ends: the pieces ahead that overlap along
+                // the way are one run, those after a gap are not reached
+                let mut runs: Vec<(f64, f64)> = solids_of(&c)
+                    .iter()
+                    .map(|s| {
+                        let at = unique_faces(s).iter().flat_map(face_tris).flat_map(|t| t.map(|p| (p - o).dot(n))).collect::<Vec<f64>>();
+                        (at.iter().cloned().fold(f64::INFINITY, f64::min), at.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+                    })
+                    .filter(|r| r.1 > 1e-6)
+                    .collect();
+                runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let Some(first) = runs.first().copied() else { continue };
+                let hi = runs.iter().skip(1).fold(first.1, |end, r| if r.0 <= end + 1e-6 { end.max(r.1) } else { end });
                 let d = if matches!(op, BoolOp::Remove | BoolOp::Intersect) { hi } else { lo };
                 if d > 1e-6 && best.map(|x| d < x).unwrap_or(true) {
                     best = Some(d);
@@ -3199,10 +3211,14 @@ fn overlaps(a: &Shape, b: &Shape) -> bool {
 }
 
 fn shares_face(a: &Shape, b: &Shape) -> bool {
-    let fa: Vec<(DVec3, DVec3)> = unique_faces(a).iter().map(face_geom).filter(|g| g.planar).map(|g| (g.center, g.normal)).collect();
-    unique_faces(b).iter().map(face_geom).filter(|g| g.planar).any(|g| {
-        let (c, n) = (g.center, g.normal);
-        fa.iter().any(|(c2, n2)| n.dot(*n2) < -0.999 && (c - *c2).dot(n).abs() < 1e-6)
+    let planar = |s: &Shape| -> Vec<(Shape, DVec3, DVec3)> {
+        unique_faces(s).iter().map(|f| (f, face_geom(f))).filter(|(_, g)| g.planar).map(|(f, g)| (Shape::from(f), g.center, g.normal)).collect()
+    };
+    let fa = planar(a);
+    planar(b).iter().any(|(f, c, n)| {
+        // on one plane, facing each other, and with an area in common: two parts standing side by side on a
+        // third have faces on one plane too
+        fa.iter().any(|(f2, c2, n2)| n.dot(*n2) < -0.999 && (*c - *c2).dot(*n).abs() < 1e-6 && !bbox_apart(f, f2) && occ::common(f, f2).map_or(true, |c| surface_area(&c) > 1e-9))
     })
 }
 
@@ -3835,6 +3851,74 @@ mod feature_tests {
         assert!((r.bodies[0].volume - want).abs() < 1.0, "volume {} want {want}", r.bodies[0].volume);
         // the hole wall is one cylindrical face (no seam split)
         assert_eq!(r.bodies[0].faces.len(), 7);
+    }
+
+    fn block(doc: &mut Document, lo: [f64; 2], hi: [f64; 2], depth: &str, op: BoolOp) -> FeatId {
+        let mut s = Sketch::default();
+        let p: Vec<_> = [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
+        for i in 0..4 {
+            s.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false);
+        }
+        let sk = doc.insert("Sketch".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
+        extrude(doc, sk, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], depth, EndType::Blind, op)
+    }
+
+    /// A block added in the opening of a U without touching it, in line with the end of its short arm: both
+    /// stay parts of their own. (They counted as touching, and traded ids: the U's name, colour and place in
+    /// an assembly went to the little block.) One that does touch still joins.
+    #[test]
+    fn an_added_block_in_line_with_a_part_is_not_joined_to_it() {
+        let l = |lo: [f64; 2], hi: [f64; 2]| {
+            let mut doc = Document::default();
+            block(&mut doc, [0.0, 0.0], [40.0, 10.0], "10", BoolOp::New);
+            block(&mut doc, [0.0, 10.0], [10.0, 40.0], "10", BoolOp::Add);
+            block(&mut doc, lo, hi, "10", BoolOp::Add);
+            let r = rebuild(&doc, &[], |_| {});
+            ok(&r);
+            let mut parts: Vec<(BodyId, i64)> = r.bodies.iter().map(|b| (b.id, b.volume.round() as i64)).collect();
+            parts.sort();
+            parts
+        };
+        // the U's short arm ends at y = 40, where the block between its arms starts
+        let mut doc = Document::default();
+        block(&mut doc, [0.0, 0.0], [60.0, 10.0], "10", BoolOp::New);
+        block(&mut doc, [0.0, 10.0], [10.0, 40.0], "10", BoolOp::Add);
+        block(&mut doc, [50.0, 10.0], [60.0, 60.0], "10", BoolOp::Add);
+        block(&mut doc, [20.0, 40.0], [30.0, 50.0], "10", BoolOp::Add);
+        let r = rebuild(&doc, &[], |_| {});
+        ok(&r);
+        let mut parts: Vec<(BodyId, i64)> = r.bodies.iter().map(|b| (b.id, b.volume.round() as i64)).collect();
+        parts.sort();
+        assert_eq!(parts, [((2, 0), 14000), ((8, 0), 1000)]);
+        // against the arm it joins
+        assert_eq!(l([10.0, 20.0], [20.0, 30.0]), [((2, 0), 8000)]);
+        // meeting at a corner line only: no joint
+        assert_eq!(l([10.0, 40.0], [20.0, 50.0]), [((2, 0), 7000), ((6, 0), 1000)]);
+    }
+
+    /// A cut up to next goes through the first wall ahead of it, not all of them.
+    #[test]
+    fn a_cut_up_to_next_stops_after_the_first_wall() {
+        let mut doc = Document::default();
+        for y in [0.0, 30.0] {
+            block(&mut doc, [0.0, y], [40.0, y + 5.0], "30", BoolOp::New);
+        }
+        block(&mut doc, [35.0, 0.0], [40.0, 35.0], "30", BoolOp::Add);
+        let mut s = Sketch::default();
+        let c = s.add_point(DVec2::new(15.0, 15.0));
+        s.add_curve(Geom::Circle { c, r: 3.0 }, false);
+        let plane = Ref::OriginPlane { plane: OriginPlane::Front };
+        let sk = doc.insert("Sketch".into(), Op::Sketch { plane, sketch: s, frame: Frame::TOP });
+        let e = extrude(&mut doc, sk, [15.0, 15.0], "1", EndType::UpToNext, BoolOp::Remove);
+        // into the walls, which stand at y = 0 to 5 and 30 to 35
+        if let Some(Op::Extrude { opposite, .. }) = doc.features.iter_mut().find(|f| f.id == e).map(|f| &mut f.op) {
+            *opposite = OriginPlane::Front.frame().normal().y < 0.0;
+        }
+        let r = rebuild(&doc, &[], |_| {});
+        ok(&r);
+        let whole = 2.0 * 40.0 * 5.0 * 30.0 + 5.0 * 25.0 * 30.0;
+        let cut = whole - r.bodies.iter().map(|b| b.volume).sum::<f64>();
+        assert!((cut - std::f64::consts::PI * 9.0 * 5.0).abs() < 0.01, "took {cut}");
     }
 
     /// Forget what earlier rebuilds on this thread left to carry on from (a rebuild from scratch).
