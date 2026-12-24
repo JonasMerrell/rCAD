@@ -153,17 +153,16 @@ impl Session {
                         .ok_or_else(|| format!("{id} has no exporter {xn:?}; it has {}", p.manifest.exporters.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")))?
                         .clone();
                     let path = a.get("path").and_then(|s| s.as_str()).ok_or("give path for the exported file")?.to_string();
-                    let path = if path.contains('.') { path } else { format!("{path}.{}", x.extension) };
+                    let path = if std::path::Path::new(&path).extension().is_some() { path } else { format!("{path}.{}", x.extension) };
                     // the exporter sees a copy: what it does to the document is dropped
-                    let doc = self.doc.clone();
-                    let before = serde_json::to_string(&doc).unwrap_or_default();
+                    let before = self.snapshot();
+                    let was = self.ws.to_json();
                     let me = std::mem::replace(self, Session::placeholder());
-                    let (mut me, r) = plugin::run_exporter(&p, &x, me, &inputs);
-                    if serde_json::to_string(&me.doc).unwrap_or_default() != before {
-                        me.doc = doc;
-                        me.rebuild()?;
-                    }
+                    let (me, r) = plugin::run_exporter(&p, &x, me, &inputs);
                     *self = me;
+                    if self.workspace_json() != (was, before.cur) || self.path != before.path {
+                        self.put_back(before)?;
+                    }
                     let (text, log) = r?;
                     super::write_out(&path, text.clone())?;
                     json!({"saved": path, "bytes": text.len(), "printed": log})

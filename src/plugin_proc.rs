@@ -24,8 +24,8 @@
 //! needs the `process` permission, and rCAD never starts one before the user trusted it.
 
 use std::io::{BufRead, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,9 @@ impl Panel {
 /// A running plugin program.
 pub struct Conn {
     child: Child,
-    stdin: ChildStdin,
+    /// Lines for its stdin, written by a thread: a program that doesn't read them can't hold rCAD up.
+    /// None once it was told to stop.
+    tx: Option<Sender<String>>,
     rx: Receiver<String>,
     next: u64,
     /// `log` notifications so far.
@@ -130,7 +132,10 @@ impl Conn {
         if (argv[0].contains('/') || argv[0].contains('\\')) && local.exists() {
             argv[0] = local.display().to_string();
         }
-        let mut child = Command::new(&argv[0])
+        let mut cmd = Command::new(&argv[0]);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
             .args(&argv[1..])
             .current_dir(&p.dir)
             .env("RCAD_PLUGIN_PROTOCOL", PROTOCOL)
@@ -139,7 +144,7 @@ impl Conn {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("{}: can't start {}: {e}", p.id(), argv.join(" ")))?;
-        let stdin = child.stdin.take().ok_or("no pipe to the plugin")?;
+        let mut stdin = child.stdin.take().ok_or("no pipe to the plugin")?;
         let stdout = child.stdout.take().ok_or("no pipe from the plugin")?;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -150,7 +155,15 @@ impl Conn {
                 }
             }
         });
-        let mut c = Conn { child, stdin, rx, next: 1, log: vec![], info: Value::Null, caps: Caps::default() };
+        let (lines, to_write) = channel::<String>();
+        std::thread::spawn(move || {
+            for l in to_write {
+                if stdin.write_all(l.as_bytes()).and_then(|_| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = Conn { child, tx: Some(lines), rx, next: 1, log: vec![], info: Value::Null, caps: Caps::default() };
         let init = json!({"protocol": PROTOCOL, "rcad": {"version": env!("CARGO_PKG_VERSION")}, "capabilities": {"tools": true, "panels": ["form", "web"]}});
         let r = c.request("initialize", init, &mut |m, _| Err(format!("{m} before initialize")), Duration::from_secs(20)).map_err(|e| format!("{}: {e}", p.id()))?;
         let theirs = r.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
@@ -167,7 +180,7 @@ impl Conn {
     fn send(&mut self, v: &Value) -> Result<(), String> {
         let mut line = serde_json::to_string(v).unwrap_or_default();
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.flush()).map_err(|e| format!("the plugin stopped: {e}"))
+        self.tx.as_ref().and_then(|t| t.send(line).ok()).ok_or_else(|| "the plugin stopped".to_string())
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -179,9 +192,13 @@ impl Conn {
         let id = self.next;
         self.next += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let until = Instant::now() + limit;
+        // the time rCAD takes to answer the plugin's own requests doesn't count
+        let mut until = Instant::now() + limit;
         loop {
             let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("{method}: no answer within {} s", limit.as_secs()));
+            }
             let line = match self.rx.recv_timeout(left) {
                 Ok(l) => l,
                 Err(RecvTimeoutError::Timeout) => return Err(format!("{method}: no answer within {} s", limit.as_secs())),
@@ -197,7 +214,9 @@ impl Conn {
             };
             match (msg.get("method").and_then(|m| m.as_str()), msg.get("id")) {
                 (Some(m), Some(rid)) => {
+                    let asked = Instant::now();
                     let r = handle(m, msg.get("params").unwrap_or(&Value::Null));
+                    until += asked.elapsed();
                     let reply = match r {
                         Ok(v) => json!({"jsonrpc": "2.0", "id": rid, "result": v}),
                         Err(e) => json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": e}}),
@@ -224,13 +243,31 @@ impl Conn {
     /// Say goodbye and stop the program (killing it if it doesn't stop by itself).
     pub fn close(mut self) {
         self.notify("exit", json!({}));
-        drop(self.stdin);
+        self.tx = None;
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(3) {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+        // (dropping it kills it)
+    }
+}
+
+/// However a run ends (a failed handshake, a timeout), the program doesn't stay behind.
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return;
+        }
+        // what it started itself (a shell's command) goes with it: it leads its own process group
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(-(self.child.id() as i32), 9 /* SIGKILL */) };
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

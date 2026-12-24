@@ -858,6 +858,9 @@ impl Session {
                     source: a.get("source").and_then(|v| v.as_str()).ok_or("give source")?.to_string(),
                     plugin: None,
                 };
+                if def.name.trim().is_empty() {
+                    return Err("name is empty: give the feature type a name".into());
+                }
                 // a syntax error shows now, with its line, not when the feature is first built
                 rhai::Engine::new().compile(&def.source).map_err(|e| format!("{}: syntax error in the source: {e}", def.name))?;
                 match self.doc.custom_features.iter_mut().find(|d| d.name == def.name) {
