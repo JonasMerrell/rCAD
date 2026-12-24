@@ -102,6 +102,8 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   `new_errors`, MCP marks it `isError`, and `run` counts the step as failed.
   Pass `"rollback": true` to undo the whole call instead. A call that fails
   outright changes nothing.
+  A sketch whose constraints can't all be met counts as failing too (it keeps its
+  earlier shape).
 - Output paths are relative to the working directory, and missing folders are
   created. Input files (`import_file`, `open_document`, images) given as
   relative paths are looked for in the working directory and then, for `run`,

@@ -126,6 +126,21 @@ fn every_listed_face_ref_can_be_used() {
     }
 }
 
+#[test]
+fn a_sketch_that_cannot_be_solved_is_an_error() {
+    let mut m = Mcp::start("unsolved");
+    m.ok("set_variable", json!({"name": "w", "expr": "20"}));
+    m.block(json!({"width": "w", "height": 10}));
+    let e = m.err("set_variable", json!({"name": "w", "expr": "-3"}));
+    assert!(e.contains("constraints"), "{e}");
+    // put right, it isn't any more
+    m.ok("set_variable", json!({"name": "w", "expr": "25"}));
+    // two lengths for one line
+    let e = m.err("sketch_constrain", json!({"sketch_id": 1, "constraints": [{"type": "length", "l": 5, "value": 40}], "rollback": true}));
+    assert!(e.contains("constraints"), "{e}");
+    m.ok("describe", json!({}));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_save_that_fails_keeps_the_file() {

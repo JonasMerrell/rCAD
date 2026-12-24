@@ -73,6 +73,9 @@ pub struct Session {
     /// The sketches `rebuild` solved, by Part Studio and feature, with a hash of the sketch as solved and of
     /// the variables it was solved with.
     solved: HashMap<(usize, FeatId), u64>,
+    /// Sketches of the active Part Studio whose constraints could not be met at the last build, and why: what
+    /// is built from them still has an earlier shape.
+    unsolved: Vec<(FeatId, String)>,
     /// Set while a long computation (a simulation solve) should give up: the chat's Stop button.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// A tool panicked part way; the caller should not trust what it changed outside the active
@@ -153,6 +156,7 @@ impl Session {
             base_dir: None,
             rebuilds: 0,
             solved: HashMap::new(),
+            unsolved: vec![],
             cancel: None,
             crashed: false,
             #[cfg(feature = "cam")]
@@ -210,7 +214,9 @@ impl Session {
             h.finish()
         };
         let cur = self.cur;
-        for f in &mut self.doc.features {
+        let built = self.doc.rollback_index();
+        self.unsolved.clear();
+        for (i, f) in self.doc.features.iter_mut().enumerate() {
             if let Op::Sketch { sketch, .. } = &mut f.op {
                 if self.solved.get(&(cur, f.id)) == Some(&stamp(sketch)) {
                     continue;
@@ -220,6 +226,9 @@ impl Session {
                     self.solved.insert((cur, f.id), stamp(sketch));
                 } else {
                     self.solved.remove(&(cur, f.id));
+                    if i < built && !f.suppressed {
+                        self.unsolved.push((f.id, "the sketch's constraints can't all be met (they conflict, or a size is impossible); it keeps an earlier shape".into()));
+                    }
                 }
             }
         }
@@ -266,8 +275,20 @@ impl Session {
         }
     }
 
+    /// Features that fail as last built, and sketches that don't solve.
     fn errors_now(&self) -> Vec<(FeatId, String)> {
-        self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect()
+        let built = self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e)));
+        let failing = |id: FeatId| self.result.features.iter().any(|f| f.id == id && f.error.is_some());
+        self.unsolved.iter().filter(|u| !failing(u.0)).cloned().chain(built).collect()
+    }
+
+    /// The errors not in `old`, as results list them.
+    fn errors_since(&self, old: &[(FeatId, String)]) -> Vec<Value> {
+        self.errors_json(self.errors_now().into_iter().filter(|e| !old.contains(e)).collect())
+    }
+
+    fn errors_json(&self, errors: Vec<(FeatId, String)>) -> Vec<Value> {
+        errors.into_iter().map(|(id, e)| json!({"feature": id, "name": self.doc.feature(id).map(|x| x.name.clone()), "error": e})).collect()
     }
 
     /// Whether `name` can run on the document alone while rebuilds are deferred: it changes features,
@@ -336,12 +357,7 @@ impl Session {
         self.defer = defer;
         r?;
         let mut v = self.status();
-        let new: Vec<Value> = self
-            .result
-            .features
-            .iter()
-            .filter_map(|f| f.error.as_ref().filter(|e| !old.iter().any(|o| o.0 == f.id && &o.1 == *e)).map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
-            .collect();
+        let new = self.errors_since(&old);
         if !new.is_empty() {
             v["ok"] = json!(false);
             v["new_errors"] = json!(new);
@@ -353,12 +369,7 @@ impl Session {
         if self.dirty {
             return json!({"deferred": true});
         }
-        let errors: Vec<Value> = self
-            .result
-            .features
-            .iter()
-            .filter_map(|f| f.error.as_ref().map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
-            .collect();
+        let errors = self.errors_json(self.errors_now());
         if self.brief {
             return json!({"part_count": self.result.bodies.len(), "errors": errors, "warnings": self.result.issues.iter().map(|i| json!({"body": [i.body.0, i.body.1], "kind": i.kind, "message": i.describe(), "at": i.at.map(round)})).collect::<Vec<_>>()});
         }
@@ -409,7 +420,7 @@ impl Session {
             return self.call_guarded(name, a);
         }
         let (cur, doc, rebuilds) = (self.cur, self.doc.clone(), self.rebuilds);
-        let old: Vec<(FeatId, String)> = self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect();
+        let old = self.errors_now();
         let undo = |s: &mut Session| -> R<()> {
             s.doc = doc.clone();
             if s.rebuilds != rebuilds { s.rebuild() } else { Ok(()) }
@@ -423,12 +434,7 @@ impl Session {
                 return Err(e);
             }
         };
-        let new: Vec<Value> = self
-            .result
-            .features
-            .iter()
-            .filter_map(|f| f.error.as_ref().filter(|e| !old.iter().any(|o| o.0 == f.id && &o.1 == *e)).map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
-            .collect();
+        let new = self.errors_since(&old);
         if !new.is_empty() && self.cur == cur {
             if a.get("rollback").and_then(|r| r.as_bool()).unwrap_or(false) {
                 undo(self)?;
