@@ -152,6 +152,11 @@ fn sel_fields(op: &mut Op) -> Vec<(&'static str, Accept, Slot<'_>)> {
     }
 }
 
+/// The operation has a field whose picks come from the feature tree.
+fn picks_features(op: &mut Op) -> bool {
+    sel_fields(op).iter().any(|f| matches!(f.1, Accept::Features))
+}
+
 /// `r` is added to or taken out of the list by itself: if it is a region of a sketch used whole, the others are
 /// from here on the regions they are, not the sketch whatever becomes of it.
 fn one_by_one(list: &mut [Ref], r: &Ref) {
@@ -325,7 +330,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let custom_defs = app.doc.custom_features.clone();
 
     // docked: the dialog covers the side panel (the feature tree) instead of floating over the model
-    let dock = if !phone && crate::layout::get().docked_dialog { app.sidebar_rect } else { None };
+    // (unless features are to be picked there)
+    let dock = if !phone && crate::layout::get().docked_dialog && !picks_features(&mut op) { app.sidebar_rect } else { None };
     let area = egui::Area::new(egui::Id::new("feature-dialog")).order(egui::Order::Middle);
     let area = if let Some(d) = dock {
         area.fixed_pos(d.min)
@@ -936,6 +942,23 @@ mod tests {
 
     fn face(x: f64) -> Ref {
         Ref::Face { point: [x, 0.0, 10.0], normal: [0.0, 0.0, 1.0], name: Default::default() }
+    }
+
+    #[test]
+    fn a_feature_pattern_leaves_the_tree_in_sight() {
+        for (kind, n) in [("linearPattern", 3), ("circularPattern", 2), ("curvePattern", 2), ("pointPattern", 2), ("mirror", 2)] {
+            let mut op = Op::new_default(kind).unwrap();
+            assert_eq!(sel_fields(&mut op).len(), n);
+            // a sketch point pattern is of features to begin with
+            assert_eq!(picks_features(&mut op), kind == "pointPattern", "{kind} as it starts");
+            match &mut op {
+                Op::LinearPattern { kind, .. } | Op::CircularPattern { kind, .. } | Op::CurvePattern { kind, .. } | Op::PointPattern { kind, .. } | Op::Mirror { kind, .. } => {
+                    *kind = "feature".into()
+                }
+                _ => unreachable!(),
+            }
+            assert!(picks_features(&mut op), "{kind} of features");
+        }
     }
 
     #[test]
