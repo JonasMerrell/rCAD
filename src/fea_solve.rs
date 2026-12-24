@@ -987,7 +987,7 @@ fn modes_of(sys: &mut System, p: &Problem, count: usize, cancel: &dyn Fn() -> bo
 }
 
 /// Connected part of the mesh each node belongs to (through its elements); unused nodes get their own.
-fn components(mesh: &Mesh) -> Vec<u32> {
+pub fn components(mesh: &Mesh) -> Vec<u32> {
     let nn = mesh.nodes.len();
     let mut parent: Vec<u32> = (0..nn as u32).collect();
     fn find(parent: &mut [u32], mut a: u32) -> u32 {
@@ -1054,9 +1054,19 @@ pub fn is_rigid_motion(mesh: &Mesh, comps: &[u32], u: &[f64]) -> bool {
     resid < 1e-6 * total
 }
 
-/// Whether the supports stop every connected part of the mesh from moving as a whole. If not: a point in
-/// the middle of one they don't stop, and whether they hold it at all.
-pub fn loose_part(p: &Problem) -> Option<(DVec3, bool)> {
+/// A connected part of the mesh that the supports don't stop from moving as a whole.
+#[derive(Clone, Copy, Debug)]
+pub struct Loose {
+    /// The middle of its box.
+    pub mid: DVec3,
+    /// A point on it.
+    pub on: DVec3,
+    /// Whether the supports hold it at all.
+    pub held: bool,
+}
+
+/// The connected parts of the mesh that the supports don't stop from moving as a whole.
+pub fn loose_parts(p: &Problem) -> Vec<Loose> {
     let mesh = p.mesh;
     let comps = components(mesh);
     let mut used = vec![false; mesh.nodes.len()];
@@ -1087,10 +1097,14 @@ pub fn loose_part(p: &Problem) -> Option<(DVec3, bool)> {
             Fix::Roller(nodes) => nodes.iter().for_each(|(n, d)| hold(*n, d.normalize_or_zero())),
         }
     }
-    groups.iter().find_map(|(c, (lo, hi))| {
-        let g = gram.get(c);
-        (!g.is_some_and(|g| full_rank(*g))).then(|| ((*lo + *hi) / 2.0, g.is_some()))
-    })
+    groups
+        .iter()
+        .filter_map(|(c, (lo, hi))| {
+            let g = gram.get(c);
+            // (a component is numbered after one of its nodes)
+            (!g.is_some_and(|g| full_rank(*g))).then(|| Loose { mid: (*lo + *hi) / 2.0, on: mesh.nodes[*c as usize], held: g.is_some() })
+        })
+        .collect()
 }
 
 /// Whether a symmetric positive semidefinite 6 × 6 matrix has no (nearly) zero direction, by elimination
@@ -1705,7 +1719,7 @@ mod tests {
         f.extend(f2);
         b.extend(b2);
         let whole = mesh(&beam(), 2.5, &Default::default(), &|| false).unwrap();
-        let parts = crate::fea_mesh::mesh_parts(&Surface::new(t, f, b), 2.5, &Default::default(), &|| false).unwrap();
+        let parts = crate::fea_mesh::mesh_parts(&Surface::new(t, f, b), 2.5, &Default::default(), &|_, _| true, &|| false).unwrap();
         // no faces left between the parts: they share their nodes there
         assert!(!parts.faces.iter().any(|(fc, _)| fc[..3].iter().all(|v| (parts.nodes[*v as usize].x - 50.0).abs() < 0.3)));
         // so the bonded beam bends like the one-piece beam, and has no stress peak at the joint

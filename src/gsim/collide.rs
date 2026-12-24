@@ -280,6 +280,48 @@ impl Bvh {
     pub fn is_empty(&self) -> bool {
         self.tris.is_empty()
     }
+
+    /// The least of `dist` over this tree's triangles and `o`'s (given by their `body` numbers), if it is
+    /// under `most`; one that is `enough` or less ends the search. `dist` may be up to `slack` less than
+    /// the triangles' own distance.
+    #[cfg(feature = "fea")]
+    pub fn nearest(&self, o: &Bvh, most: f64, slack: f64, enough: f64, dist: &dyn Fn(u32, u32) -> f64) -> Option<f64> {
+        if self.nodes.is_empty() || o.nodes.is_empty() {
+            return None;
+        }
+        let gap = |a: u32, b: u32| {
+            let (x, y) = (&self.nodes[a as usize].bb, &o.nodes[b as usize].bb);
+            (y.lo - x.hi).max(x.lo - y.hi).max(DVec3::ZERO).length() - slack
+        };
+        let mut best: Option<f64> = None;
+        let mut stack = vec![(0u32, 0u32, gap(0, 0))];
+        while let Some((na, nb, g)) = stack.pop() {
+            if g >= best.unwrap_or(most) {
+                continue;
+            }
+            let (x, y) = (&self.nodes[na as usize], &o.nodes[nb as usize]);
+            if x.count > 0 && y.count > 0 {
+                for i in x.start..x.start + x.count {
+                    for j in y.start..y.start + y.count {
+                        let d = dist(self.body[i as usize], o.body[j as usize]);
+                        if d < best.unwrap_or(most) {
+                            best = Some(d);
+                            if d <= enough {
+                                return best;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // open the bigger box (or the one that isn't a leaf), and look into its nearer half first
+            let (l, r) = if x.count == 0 && (y.count > 0 || x.bb.volume() >= y.bb.volume()) { ((na + 1, nb), (x.right, nb)) } else { ((na, nb + 1), (na, y.right)) };
+            let (gl, gr) = (gap(l.0, l.1), gap(r.0, r.1));
+            let (l, r) = ((l.0, l.1, gl), (r.0, r.1, gr));
+            stack.extend(if gl <= gr { [r, l] } else { [l, r] });
+        }
+        best
+    }
 }
 
 /// The closest a moving triangle came to a still one during a move.
