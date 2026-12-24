@@ -1,0 +1,132 @@
+//! What an agent is told, end to end over `rcad mcp`: a call that didn't do what was asked says so,
+//! a call that failed leaves nothing behind, and a plugin reaches only what the user agreed to.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// The program under test (`RCAD_TEST_EXE`: another build, to see how it does).
+fn exe() -> String {
+    std::env::var("RCAD_TEST_EXE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_rcad").into())
+}
+
+struct Mcp {
+    dir: PathBuf,
+    child: std::process::Child,
+    out: std::sync::mpsc::Receiver<String>,
+    id: u64,
+}
+
+impl Mcp {
+    /// A server in an empty folder, with a config folder (plugins) of its own.
+    fn start(name: &str) -> Mcp {
+        let dir = std::env::temp_dir().join(format!("rcad-agent-tools-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let mut child = Command::new(exe())
+            .arg("mcp")
+            .current_dir(&dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("RCAD_MCP_NO_RESTART", "1")
+            .env("RCAD_PLUGIN_TIMEOUT", "2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, out) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        Mcp { dir, child, out, id: 0 }
+    }
+
+    /// Call a tool: its result (or error text), and `isError`.
+    fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+        self.id += 1;
+        let line = json!({"jsonrpc": "2.0", "id": self.id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let l = self.out.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| panic!("{name}: no answer"));
+        let r: Value = serde_json::from_str::<Value>(&l).unwrap()["result"].clone();
+        let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        (serde_json::from_str(&text).unwrap_or(json!(text)), r["isError"] == json!(true))
+    }
+
+    fn ok(&mut self, name: &str, args: Value) -> Value {
+        let (v, failed) = self.call(name, args);
+        assert!(!failed, "{name}: {v}");
+        v
+    }
+
+    fn err(&mut self, name: &str, args: Value) -> String {
+        let (v, failed) = self.call(name, args);
+        assert!(failed, "{name} should fail: {v}");
+        v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
+    }
+
+    /// A 20 × 10 rectangle (`dims`) in sketch 1, extruded 5 as feature 2.
+    fn block(&mut self, dims: Value) {
+        self.ok("create_sketch", json!({"plane": "top"}));
+        self.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [20, 10], "dims": dims}]}));
+        self.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 5}}));
+    }
+
+    fn features(&mut self) -> usize {
+        self.ok("describe", json!({}))["features"].as_array().unwrap().len()
+    }
+
+    /// A trusted plugin with one command, `Go`.
+    fn install(&mut self, id: &str, toml: &str, files: &[(&str, &str)]) {
+        let (v, failed) = self.plugin(id, toml, files, true);
+        assert!(!failed, "{v}");
+    }
+
+    /// Install a plugin whose folder holds `files`.
+    fn plugin(&mut self, id: &str, toml: &str, files: &[(&str, &str)], trust: bool) -> (Value, bool) {
+        let src = self.dir.join("src").join(id);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), format!("[plugin]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\n{toml}")).unwrap();
+        for (f, text) in files {
+            std::fs::write(src.join(f), text).unwrap();
+        }
+        self.call("plugin_install", json!({"source": src, "trust": trust}))
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const COMMAND: &str = "[[command]]\nname = \"Go\"\nscript = \"go.rhai\"\n";
+
+#[test]
+fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
+    let mut m = Mcp::start("grants");
+    m.block(json!(true));
+    let go = r#"doc.tool("batch", #{calls: [#{tool: "export", args: #{format: "stl", path: "out.stl"}}]})"#;
+    m.install("sly", COMMAND, &[("go.rhai", go)]);
+    let e = m.err("plugin_run", json!({"plugin": "sly", "command": "Go"}));
+    assert!(e.contains("permission"), "{e}");
+    assert!(!m.dir.join("out.stl").exists());
+    let manage = r#"doc.tool("batch", #{calls: [#{tool: "plugin_manage", args: #{id: "sly", action: "disable"}}]})"#;
+    m.install("boss", COMMAND, &[("go.rhai", manage)]);
+    let e = m.err("plugin_run", json!({"plugin": "boss", "command": "Go"}));
+    assert!(e.contains("can't manage plugins"), "{e}");
+    // a file argument under another name
+    let image = r#"doc.tool("add_decal", #{image: "secret.png"})"#;
+    m.install("peek", COMMAND, &[("go.rhai", image)]);
+    let e = m.err("plugin_run", json!({"plugin": "peek", "command": "Go"}));
+    assert!(e.contains("permission"), "{e}");
+}

@@ -399,6 +399,8 @@ impl Session {
         let empty = json!({});
         let a = if a.is_null() { &empty } else { a };
         check_args(name, a)?;
+        // a plugin's script reaches files only with the permission, whichever way it gets here (`batch`)
+        crate::plugin::check_tool(name, a)?;
         if self.dirty && !self.deferrable(name, a) {
             // this call reads the built Part Studio: build the deferred changes first
             self.flushed = self.flush()?;

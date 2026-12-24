@@ -1054,9 +1054,27 @@ pub fn grants() -> Option<Grants> {
 }
 
 /// Tools that read or write files whatever their arguments.
-const FILE_TOOLS: &[&str] = &["open_document", "save_document", "import_file", "scan_photos", "send_to_slicer", "import_tool_library", "import_cutlog", "printability"];
+const FILE_TOOLS: &[&str] =
+    &["open_document", "save_document", "import_file", "scan_photos", "send_to_slicer", "import_tool_library", "import_cutlog", "simulate_gcode", "compare_gcode", "verify_gcode"];
 /// Arguments that name files.
 const FILE_ARGS: &[&str] = &["path", "dir", "folder", "csv", "remote", "out", "file", "files", "photos", "output"];
+/// Arguments of one tool that read or write files under another name (the user's machines, templates
+/// and libraries are files too).
+const TOOL_FILE_ARGS: &[(&str, &[&str])] = &[
+    ("add_decal", &["image"]),
+    ("assembly_animation", &["frames"]),
+    ("simulate_pcb", &["frames"]),
+    ("cam_soft_jaws", &["export_step"]),
+    ("cam_template", &["save", "delete"]),
+    ("create_cam", &["save_machine"]),
+    ("edit_cam", &["save_machine"]),
+    ("pcb_library", &["import"]),
+    ("pcb_sim_setup", &["mcus"]),
+];
+/// `cam_machine` changes the machine files with nearly every argument; without `files` it only looks.
+const MACHINE_READ_ARGS: &[&str] = &["list", "name", "cam"];
+/// Tools that ask a service on the network, as the user.
+const NETWORK_TOOLS: &[&str] = &["digikey_search", "pcb_digikey"];
 
 /// Whether the running plugin (if any) may call this tool with these arguments.
 pub fn check_tool(tool: &str, args: &Value) -> Result<(), String> {
@@ -1064,8 +1082,14 @@ pub fn check_tool(tool: &str, args: &Value) -> Result<(), String> {
     if tool.starts_with("plugin") {
         return Err(format!("{tool}: plugins can't manage plugins"));
     }
-    if !g.files && (FILE_TOOLS.contains(&tool) || args.as_object().map(|o| o.keys().any(|k| FILE_ARGS.contains(&k.as_str()))).unwrap_or(false)) {
+    let own = TOOL_FILE_ARGS.iter().find(|t| t.0 == tool).map(|t| t.1).unwrap_or(&[]);
+    let given = |f: &dyn Fn(&str) -> bool| args.as_object().map(|o| o.keys().any(|k| f(k))).unwrap_or(false);
+    let machine = tool == "cam_machine" && given(&|k| !MACHINE_READ_ARGS.contains(&k));
+    if !g.files && (FILE_TOOLS.contains(&tool) || machine || given(&|k| FILE_ARGS.contains(&k) || own.contains(&k))) {
         return Err(format!("{tool}: this plugin has no `files` permission, so it can't read or write files"));
+    }
+    if !g.network && NETWORK_TOOLS.contains(&tool) && args.get("csv").is_none() {
+        return Err(format!("{tool}: this plugin has no `network` permission, so it can't go on the network"));
     }
     Ok(())
 }

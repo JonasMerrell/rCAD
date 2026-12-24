@@ -35,8 +35,8 @@ about again.
 |---|---|---|
 | shapes, booleans, queries, numbers | yes | yes |
 | the open document (`doc`, MCP tools) | — | yes |
-| files (`read_text`, `export_step`, tools with a `path`, …) | never | with `files` |
-| network (`http_get`, `http_post`) | never | with `network` |
+| files (`read_text`, `export_step`, tools that read or write files, changes to the user's machines, templates and libraries) | never | with `files` |
+| network (`http_get`, `http_post`, the Digi-Key tools) | never | with `network` |
 
 Feature scripts run on every rebuild, wherever the document goes, so they never get files or the
 network, whatever the plugin asks for. Commands and exporters run in a child process
