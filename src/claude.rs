@@ -916,11 +916,20 @@ impl Chat {
             send(FromWorker::ToolDone { ok: false, summary: "invalid input".into(), image: None });
             return ("The tool input was not valid JSON; send the call again.".into(), None, true);
         }
-        if HIDDEN_TOOLS.contains(&name) {
+        // the calls inside a batch are held to the same rules
+        let mut calls = vec![(name, input)];
+        let mut i = 0;
+        while let Some(&(n, a)) = calls.get(i) {
+            if n == "batch" {
+                calls.extend(a["calls"].as_array().into_iter().flatten().map(|c| (c["tool"].as_str().unwrap_or(""), &c["args"])));
+            }
+            i += 1;
+        }
+        if let Some((name, _)) = calls.iter().find(|c| HIDDEN_TOOLS.contains(&c.0)) {
             send(FromWorker::ToolDone { ok: false, summary: "not available here".into(), image: None });
             return (format!("{name} is not available in the editor; the user opens and saves documents themselves."), None, true);
         }
-        if let Err(e) = check_outputs(name, input) {
+        if let Err(e) = calls.iter().try_for_each(|(n, a)| check_outputs(n, a)) {
             send(FromWorker::ToolDone { ok: false, summary: short(&e, 200), image: None });
             return (e, None, true);
         }
@@ -1765,6 +1774,25 @@ mod tests {
         // a call followed by more text was complete
         let content = vec![t("a"), json!({"type": "text", "text": "and"})];
         assert!(bad_inputs(&content, "max_tokens", vec![]).is_empty());
+    }
+
+    /// What the chat may not do, it may not do inside a batch either.
+    #[test]
+    fn a_batch_is_held_to_the_same_rules() {
+        let doc = std::env::temp_dir().join(format!("rcad-claude-batch-{}.json", std::process::id()));
+        std::fs::write(&doc, "mine").unwrap();
+        let mut chat = Chat::new(Arc::new(AtomicBool::new(false)));
+        chat.session = Some(crate::agent::Session::new());
+        for call in [
+            json!({"tool": "save_document", "args": {"path": doc}}),
+            json!({"tool": "open_document", "args": {"path": doc}}),
+            json!({"tool": "export", "args": {"format": "stl", "path": doc}}),
+        ] {
+            let (text, _, failed) = chat.run_tool("batch", &json!({"calls": [{"tool": "describe"}, call]}), &|_| {});
+            assert!(failed && (text.contains("not available in the editor") || text.contains("already exists")), "{text}");
+        }
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "mine");
+        let _ = std::fs::remove_file(&doc);
     }
 
     #[test]
