@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::pcb::Pcb;
+use crate::pcb::{self, Pcb};
 use crate::pcb_lib::{self, Footprint, LibPin, LibSymbol, Pad, PadShape, Solid, G, P};
 
 // ---------------------------------------------------------------- s-expressions
@@ -249,6 +249,7 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
     let mut slots = 0;
     let mut offsets = 0;
     let mut bottom_only = 0;
+    let mut no_paste = 0;
     for x in root.items() {
         let Some(h) = x.head() else { continue };
         if h.starts_with("fp_") {
@@ -269,7 +270,13 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
         let kind = x.str(2).unwrap_or("smd");
         let shape = x.str(3).unwrap_or("rect");
         let at = x.get("at").ok_or_else(|| format!("{name}: pad {num} has no position"))?;
-        let pos = [at.num(1).unwrap_or(0.0), -at.num(2).unwrap_or(0.0)];
+        let mut pos = [at.num(1).unwrap_or(0.0), -at.num(2).unwrap_or(0.0)];
+        if kind != "thru_hole" {
+            // (drill (offset x y)) moves a surface pad's copper off its position, turned with it
+            if let Some(o) = x.get("drill").and_then(|d| d.get("offset")) {
+                pos = pcb::add(pos, pcb::rot_deg([o.num(1).unwrap_or(0.0), -o.num(2).unwrap_or(0.0)], at.num(3).unwrap_or(0.0)));
+            }
+        }
         let rot = at.num(3).unwrap_or(0.0).rem_euclid(180.0);
         let sz = x.get("size").ok_or_else(|| format!("{name}: pad {num} has no size"))?;
         let mut size = [sz.num(1).unwrap_or(1.0), sz.num(2).unwrap_or(1.0)];
@@ -300,6 +307,7 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
             bottom_only += layers.iter().any(|l| *l == "B.Cu") as usize;
             continue;
         }
+        no_paste += (kind != "thru_hole" && !layers.iter().any(|l| *l == "F.Paste" || *l == "*.Paste")) as usize;
         let shape = match shape {
             "circle" => PadShape::Round,
             "oval" => PadShape::Oval,
@@ -332,6 +340,9 @@ pub fn footprint(root: &Sx, notes: &mut Vec<String>) -> Result<Footprint, String
     }
     if bottom_only > 0 {
         notes.push(format!("{name}: {bottom_only} pad(s) on the bottom copper only left out"));
+    }
+    if no_paste > 0 {
+        notes.push(format!("{name}: {no_paste} pad(s) with no solder paste, or paste in windows, get paste all over: have the stencil's opening reduced there"));
     }
     let mut pads_bb = None;
     for p in &f.pads {
@@ -829,6 +840,22 @@ pub(crate) mod tests {
         assert_eq!(f.court, ([-3.7, -2.7], [3.7, 2.7]));
         assert_eq!(f.silk.len(), 3);
         assert!(notes.iter().any(|n| n.contains("non-plated")), "{notes:?}");
+    }
+
+    #[test]
+    fn surface_pads_with_an_offset_or_no_paste() {
+        // the copper of pad 1 sits 1 mm along its own x, which points up (KiCad's y is down)
+        let fp = r#"(footprint "EP" (layer "F.Cu")
+  (pad "1" smd rect (at 2 0 90) (size 3 1) (drill (offset 1 0)) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "2" smd rect (at 9 0) (size 3 3) (layers "F.Cu" "F.Mask"))
+  (pad "" smd rect (at 9 0) (size 1 1) (layers "F.Paste"))
+)"#;
+        let mut notes = vec![];
+        let f = footprint(&parse(fp).unwrap(), &mut notes).unwrap();
+        assert_eq!(f.pads.len(), 2);
+        assert!((f.pads[0].at[0] - 2.0).abs() < 1e-9 && (f.pads[0].at[1] - 1.0).abs() < 1e-9, "{:?}", f.pads[0].at);
+        assert_eq!(f.pads[0].size, [1.0, 3.0]);
+        assert!(notes.iter().any(|n| n.contains("1 pad(s) with no solder paste")), "{notes:?}");
     }
 
     #[test]

@@ -330,6 +330,7 @@ impl Session {
                 let list = a.get("parts").and_then(|v| v.as_array()).ok_or("give parts: [{symbol, value, footprint, …}]")?.clone();
                 let mut p = self.ws.pcbs[pi].clone();
                 let mut added = vec![];
+                let mut notes = vec![];
                 for (k, x) in list.iter().enumerate() {
                     let sym = x.get("symbol").and_then(|v| v.as_str()).ok_or_else(|| format!("parts[{k}]: give symbol ({})", pcb_lib::SYMBOLS.iter().map(|s| s.key).collect::<Vec<_>>().join(", ")))?;
                     let sheet = sheet_arg(&p, x).map_err(|e| format!("parts[{k}]: {e}"))?;
@@ -344,7 +345,7 @@ impl Session {
                     if sym.contains(':') && pcb_lib::symbol_kind(sym).is_none() && !p.symbols.iter().any(|s| s.key == sym) {
                         crate::kicad_libs::ensure().map_err(|e| format!("parts[{k}]: {e}"))?;
                         let kfp = fp_arg.clone().filter(|f| f.contains(':')).unwrap_or_default();
-                        crate::kicad_libs::add_symbol(&mut p, sym, &kfp).map_err(|e| format!("parts[{k}]: {e}"))?;
+                        notes.extend(crate::kicad_libs::add_symbol(&mut p, sym, &kfp).map_err(|e| format!("parts[{k}]: {e}"))?);
                         if !kfp.is_empty() {
                             fp_arg = None;
                         }
@@ -363,7 +364,7 @@ impl Session {
                         // the position is on the sheet (already placed)
                         o.remove("sch");
                     }
-                    edit_part(&mut p, i, &x).map_err(|e| format!("parts[{k}]: {e}"))?;
+                    notes.extend(edit_part(&mut p, i, &x).map_err(|e| format!("parts[{k}]: {e}"))?);
                     if x.get("sch").is_none() && a["parts"][k].get("sch").is_none() {
                         clear_sch_spot(&mut p, i);
                     }
@@ -375,14 +376,23 @@ impl Session {
                 let nl = p.netlist();
                 p.retag_copper_since(&self.ws.pcbs[pi], &nl);
                 self.ws.pcbs[pi] = p;
-                json!({"pcb": pi, "added": added})
+                let mut v = json!({"pcb": pi, "added": added});
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
+                v
             }
             "pcb_connect" => {
                 let pi = self.pcb_idx(a)?;
                 let nets = a.get("nets").and_then(|v| v.as_object()).ok_or("give nets: {\"GND\": [\"U1.4\", \"C1.2\"], …}")?;
                 let mut p = self.ws.pcbs[pi].clone();
+                let on_symbol = p.sch_pins();
                 for (net, pins) in nets {
                     let pins: Vec<(usize, String)> = pins.as_array().ok_or_else(|| format!("{net}: a list of pins like \"R1.2\""))?.iter().map(|x| x.as_str().ok_or_else(|| format!("{net}: pins are strings like \"R1.2\"")).and_then(|s| pin_ref(&p, s))).collect::<R<_>>()?;
+                    if let Some((i, n)) = pins.iter().find(|(i, n)| !on_symbol.iter().any(|x| x.part == *i && &x.num == n)) {
+                        let x = &p.parts[*i];
+                        return Err(format!("{net}: pin {n} of {} is a pad of its footprint {} that its symbol {} has no pin for, so the schematic can't connect it; use a symbol or footprint that matches", x.reference, x.footprint, x.symbol));
+                    }
                     connect(&mut p, net, &pins);
                     carry_up(&mut p, net, &pins);
                 }
@@ -411,6 +421,7 @@ impl Session {
                         p.add_sheet(name);
                     }
                 }
+                let mut notes = vec![];
                 for (k, x) in a.get("parts").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
                     let r = x.get("reference").and_then(|v| v.as_str()).ok_or_else(|| format!("parts[{k}]: give reference"))?;
                     let i = p.part_index(r).ok_or_else(|| format!("parts[{k}]: no part {r}"))?;
@@ -428,7 +439,7 @@ impl Session {
                             p.rename_ref(&old, nr);
                         }
                     }
-                    edit_part(&mut p, i, x).map_err(|e| format!("parts[{k}]: {e}"))?;
+                    notes.extend(edit_part(&mut p, i, x).map_err(|e| format!("parts[{k}]: {e}"))?);
                     if let Some(sh) = sheet_arg(&p, x).map_err(|e| format!("parts[{k}]: {e}"))? {
                         // onto another sheet, at the same spot on it (sch, if given, is on that sheet)
                         let cur = crate::pcb_sheet::sheet_at(p.parts[i].sch);
@@ -609,6 +620,9 @@ impl Session {
                 p.retag_copper_since(&self.ws.pcbs[pi], &nl);
                 self.ws.pcbs[pi] = p;
                 let mut v = self.pcb_summary(pi);
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
                 if let Some(n) = placed {
                     v["placed"] = json!(n.placed);
                     let off: Vec<String> = {
@@ -961,7 +975,11 @@ impl Session {
                 p.retag_copper_since(&self.ws.pcbs[pi], &nl);
                 self.ws.pcbs[pi] = p;
                 let x = &self.ws.pcbs[pi].parts[i];
-                json!({"pcb": pi, "reference": x.reference, "symbol": x.symbol, "value": x.value, "footprint": x.footprint, "mpn": x.mpn, "manufacturer": x.manufacturer, "digikey": x.digikey, "datasheet": x.datasheet, "changed": changed, "pins": pins_json(&self.ws.pcbs[pi], i)})
+                let mut v = json!({"pcb": pi, "reference": x.reference, "symbol": x.symbol, "value": x.value, "footprint": x.footprint, "mpn": x.mpn, "manufacturer": x.manufacturer, "digikey": x.digikey, "datasheet": x.datasheet, "changed": changed, "pins": pins_json(&self.ws.pcbs[pi], i)});
+                if crate::digikey::footprint_for(&product, &x.symbol).is_none() {
+                    v["footprint_note"] = json!(format!("no footprint here for package {:?} with symbol {}: {} is only the footprint the part had. Pick a matching symbol and footprint (kicad_search)", x.package, x.symbol, x.footprint));
+                }
+                v
             }
             _ => return self.circuit_call(name, a),
         };
@@ -990,7 +1008,9 @@ fn pins_json(p: &Pcb, i: usize) -> Value {
     }).collect::<Vec<_>>())
 }
 
-fn edit_part(p: &mut Pcb, i: usize, x: &Value) -> R<()> {
+/// Change a part's fields. Returns notes on a KiCad footprint it took.
+fn edit_part(p: &mut Pcb, i: usize, x: &Value) -> R<Vec<String>> {
+    let mut notes = vec![];
     let part = &mut p.parts[i];
     if let Some(v) = x.get("value").and_then(|v| v.as_str()) {
         part.value = v.to_string();
@@ -999,7 +1019,7 @@ fn edit_part(p: &mut Pcb, i: usize, x: &Value) -> R<()> {
         if pcb_lib::footprint(f).is_none() && f.contains(':') {
             // a KiCad library footprint
             crate::kicad_libs::ensure()?;
-            crate::kicad_libs::set_footprint(p, i, f)?;
+            notes = crate::kicad_libs::set_footprint(p, i, f)?.1;
         } else if pcb_lib::footprint(f).is_none() {
             return Err(format!("no footprint {f}; e.g. {} (or a KiCad library footprint \"Lib:Name\", see kicad_search)", pcb_lib::footprint_names().join(", ")));
         } else {
@@ -1086,7 +1106,7 @@ fn edit_part(p: &mut Pcb, i: usize, x: &Value) -> R<()> {
     if let Some(r) = x.get("sch_rot").and_then(|v| v.as_u64()) {
         part.sch_rot = (r % 4) as u8;
     }
-    Ok(())
+    Ok(notes)
 }
 
 /// A tab name on one line, without control characters.
@@ -1316,6 +1336,21 @@ mod tests {
         assert!(apply_board(&mut p, &json!({"thickness": 1.0})).is_ok());
         assert_eq!(p.board.thickness, 1.0);
         assert_eq!(clean_name(" a\nb "), "a b");
+    }
+
+    #[test]
+    fn a_pin_without_a_pad_or_a_symbol_pin_is_an_error() {
+        let mut s = Session::new();
+        s.call("create_pcb", &json!({"name": "L", "width": 30, "height": 20})).unwrap();
+        // a transistor symbol (3 pins) on a 5 pad footprint
+        s.call("pcb_add_parts", &json!({"pcb": 0, "parts": [{"symbol": "Q_NPN", "footprint": "SOT-23-5"}, {"symbol": "R"}, {"symbol": "Q_NPN"}]})).unwrap();
+        let e = s.call("pcb_connect", &json!({"pcb": 0, "nets": {"A": ["Q1.5", "R1.1"]}})).unwrap_err();
+        assert!(e.contains("pin 5 of Q1"), "{e}");
+        // connected, then given a footprint without pin 3's pad: the net is open on the board
+        s.call("pcb_connect", &json!({"pcb": 0, "nets": {"A": ["Q2.3", "R1.1"]}})).unwrap();
+        s.call("pcb_edit", &json!({"pcb": 0, "parts": [{"reference": "Q2", "footprint": "R_0805"}]})).unwrap();
+        let (v, _) = s.call("check_pcb", &json!({"pcb": 0})).unwrap();
+        assert!(v["erc"].as_array().unwrap().iter().any(|i| i["error"] == true && i["message"].as_str().unwrap().contains("Q2 pin 3 (A) has no pad")), "{v}");
     }
 
     #[test]

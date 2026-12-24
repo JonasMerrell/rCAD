@@ -198,6 +198,11 @@ static FOOTPRINTS: LazyLock<RwLock<BTreeMap<String, Footprint>>> = LazyLock::new
 static LIB_SYMBOLS: LazyLock<RwLock<BTreeMap<String, LibSymbol>>> = LazyLock::new(Default::default);
 
 pub fn register_footprints(fps: &[Footprint]) {
+    // (every netlist and pad list asks: write only what differs)
+    let same = |m: &BTreeMap<String, Footprint>| fps.iter().all(|f| m.get(&f.name) == Some(f));
+    if FOOTPRINTS.read().is_ok_and(|m| same(&m)) {
+        return;
+    }
     if let Ok(mut m) = FOOTPRINTS.write() {
         for f in fps {
             m.insert(f.name.clone(), f.clone());
@@ -206,6 +211,10 @@ pub fn register_footprints(fps: &[Footprint]) {
 }
 
 pub fn register_symbols(syms: &[LibSymbol]) {
+    let same = |m: &BTreeMap<String, LibSymbol>| syms.iter().all(|s| m.get(&s.key) == Some(s));
+    if LIB_SYMBOLS.read().is_ok_and(|m| same(&m)) {
+        return;
+    }
     if let Ok(mut m) = LIB_SYMBOLS.write() {
         for s in syms {
             m.insert(s.key.clone(), s.clone());

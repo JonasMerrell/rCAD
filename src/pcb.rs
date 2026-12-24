@@ -480,7 +480,7 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("erc_names", "Nets that carry two different label names"),
     ("erc_sheets", "Sheet ports with no symbol above, sheet entries wired to nothing"),
     ("erc_refs", "Duplicate references"),
-    ("erc_footprint", "Unknown footprints"),
+    ("erc_footprint", "Unknown footprints, and connected pins with no pad on theirs"),
 ];
 
 impl Rules {
@@ -715,7 +715,7 @@ fn rot_q(p: P, q: u8) -> P {
     }
 }
 
-fn rot_deg(p: P, deg: f64) -> P {
+pub(crate) fn rot_deg(p: P, deg: f64) -> P {
     let (s, c) = deg.to_radians().sin_cos();
     [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
 }
@@ -1127,8 +1127,36 @@ impl Pcb {
         bbox(&[p.xf(a), p.xf(b), p.xf([a[0], b[1]]), p.xf([b[0], a[1]])])
     }
 
+    /// Put this PCB's own footprints and symbols back in the library parts look names up in: another
+    /// PCB or document may have registered different ones under the same names since.
+    pub fn use_library(&self) {
+        pcb_lib::register_footprints(&self.footprints);
+        pcb_lib::register_symbols(&self.symbols);
+    }
+
+    /// Keep a copy of every library footprint and symbol the parts use (one another PCB imported,
+    /// say), so the PCB still has them when it is opened without that PCB.
+    fn keep_library(&mut self) {
+        for p in &self.parts {
+            if !pcb_lib::is_builtin_footprint(&p.footprint) && !self.footprints.iter().any(|f| f.name == p.footprint) {
+                self.footprints.extend(pcb_lib::footprint(&p.footprint));
+            }
+            if !self.symbols.iter().any(|s| s.key == p.symbol) {
+                self.symbols.extend(pcb_lib::lib_symbol(&p.symbol));
+            }
+        }
+    }
+
+    /// Err when a part's footprint isn't in the library: it would be made as another one.
+    pub fn check_footprints(&self) -> Result<(), String> {
+        self.use_library();
+        let v: Vec<String> = self.parts.iter().filter(|p| pcb_lib::footprint(&p.footprint).is_none()).map(|p| format!("{} ({})", p.reference, p.footprint)).collect();
+        if v.is_empty() { Ok(()) } else { Err(format!("no such footprint in the library, import it or pick another: {}", v.join(", "))) }
+    }
+
     /// Every pin's connection point on the schematic.
     pub fn sch_pins(&self) -> Vec<SchPin> {
+        self.use_library();
         let mut v = vec![];
         for (i, p) in self.parts.iter().enumerate() {
             for sp in p.symbol().pins {
@@ -1467,6 +1495,7 @@ impl Pcb {
 
     /// Every pad on the board with its net.
     pub fn pads(&self, nl: &Netlist) -> Vec<WPad> {
+        self.use_library();
         let mut v = vec![];
         for (i, p) in self.parts.iter().enumerate() {
             let fp = p.footprint();
@@ -1508,6 +1537,7 @@ impl Pcb {
 
     /// `retag_copper`, first following the nets' pins from `prev` (names before the edit).
     pub fn retag_copper_from(&mut self, nl: &Netlist, prev: Option<&NetPins>) -> bool {
+        self.keep_library();
         let known = |n: &str| n.is_empty() || nl.by_name(n).is_some();
         let b = &self.board;
         let mut stale: Vec<String> = b.tracks.iter().map(|t| &t.net).chain(b.vias.iter().map(|v| &v.net)).chain(b.zones.iter().map(|z| &z.net)).filter(|n| !known(n)).cloned().collect();
@@ -1873,8 +1903,10 @@ pub fn fill_zones(pcb: &Pcb, nl: &Netlist, pads: &[WPad]) -> Vec<Fill> {
         for &k in &order[..oi] {
             let other = &b.zones[k];
             if other.layer == z.layer && other.net != z.net {
+                // the larger of the two pours' clearances, as between any two nets
+                let c = zc.max(if other.clearance > 0.0 { other.clearance } else { clear(&other.net) });
                 for piece in &fills[k] {
-                    let grown = crate::cam_paths::offset(&vec![piece.clone()], zc);
+                    let grown = crate::cam_paths::offset(&vec![piece.clone()], c);
                     obstacles.extend(grown.into_iter().flatten());
                 }
             }
@@ -2732,6 +2764,78 @@ pub(crate) mod tests {
         let pads = p.pads(&nl);
         let issues = drc(&p, &nl, &pads, &[]);
         assert!(!issues.iter().any(|i| i.rule == "clearance" || i.rule == "short"), "{issues:?}");
+    }
+
+    #[test]
+    fn pours_keep_the_larger_class_clearance_between_them() {
+        // a pour of a mains net inside a ground pour: 3 mm apart whichever is filled first
+        let mut p = led_board();
+        p.board.rules.classes.push(NetClass { name: "HV".into(), nets: vec!["VCC".into()], clearance: 3.0, ..Default::default() });
+        let hv = vec![[20.0, 4.0], [32.0, 4.0], [32.0, 14.0], [20.0, 14.0]];
+        // a via of each net for the pours to join
+        p.board.vias.push(Via::new([26.0, 9.0], 0.6, 0.3, "VCC"));
+        p.board.vias.push(Via::new([40.0, 28.0], 0.6, 0.3, "GND"));
+        p.board.zones.push(Zone { net: "GND".into(), layer: Layer::Bottom, outline: p.board.outline.clone(), ..Default::default() });
+        p.board.zones.push(Zone { net: "VCC".into(), layer: Layer::Bottom, outline: hv, ..Default::default() });
+        let nl = p.netlist();
+        let pads = p.pads(&nl);
+        let fills = fill_zones(&p, &nl, &pads);
+        assert!(!fills[0].is_empty() && !fills[1].is_empty(), "{fills:?}");
+        let gap = |a: &Fill, b: &Fill| {
+            let mut m = f64::INFINITY;
+            for q in a.iter().flatten().flatten() {
+                for c in b.iter().flatten() {
+                    m = m.min(outline_dist(c, *q));
+                }
+            }
+            m
+        };
+        let g = gap(&fills[0], &fills[1]).min(gap(&fills[1], &fills[0]));
+        assert!(g > 2.95, "{g}");
+    }
+
+    /// A footprint of two pads `pitch` apart, called CONN_X.
+    fn conn(pitch: f64) -> pcb_lib::Footprint {
+        let mut f = pcb_lib::footprint("PinHeader_1x02").unwrap();
+        f.name = "CONN_X".into();
+        f.pads[0].at = [0.0, 0.0];
+        f.pads[1].at = [pitch, 0.0];
+        f
+    }
+
+    #[test]
+    fn two_boards_keep_their_own_footprint_of_one_name() {
+        let board = |pitch: f64| {
+            let mut p = Pcb::new("t");
+            p.footprints = vec![conn(pitch)];
+            p.use_library();
+            p.add_part("J", Some("CONN_X"), None, [0.0, 0.0]).unwrap();
+            p
+        };
+        let pitch = |p: &Pcb| {
+            let v = p.pads(&p.netlist());
+            dist(v[0].at, v[1].at)
+        };
+        let (a, b) = (board(2.5), board(5.0));
+        assert_eq!((pitch(&a), pitch(&b), pitch(&a)), (2.5, 5.0, 2.5));
+    }
+
+    #[test]
+    fn a_borrowed_footprint_is_kept_and_a_missing_one_stops_the_export() {
+        let mut f = conn(2.0);
+        f.name = "BORROWED_X".into();
+        pcb_lib::register_footprints(&[f]);
+        let mut p = Pcb::new("t");
+        p.add_part("J", Some("BORROWED_X"), None, [0.0, 0.0]).unwrap();
+        let nl = p.netlist();
+        p.retag_copper(&nl);
+        assert!(p.footprints.iter().any(|f| f.name == "BORROWED_X"), "saved without the footprint");
+        p.parts[0].footprint = "GONE_X".into();
+        let dir = std::env::temp_dir().join(format!("rcad-gone-{}", std::process::id()));
+        let e = crate::pcb_export::export(&p, &dir).unwrap_err();
+        assert!(e.contains("J1 (GONE_X)"), "{e}");
+        assert!(crate::pcb_fab::run(&p, &p.outputs, &dir).is_err());
+        assert!(!dir.exists());
     }
 
     #[test]
