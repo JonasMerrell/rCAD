@@ -668,7 +668,14 @@ fn reg_model(part: &Part, pins: &[String]) -> Option<Result<Model, String>> {
     } else {
         None
     };
-    let (vset, vdo, iq, adj, def, name) = spec?;
+    let (vset, vdo, iq, adj, mut def, name) = spec?;
+    // the small packages of some have the leads in another order than the usual one
+    match part.footprint.as_str() {
+        "TO-92" if u.contains("78L") => def = ["3", "2", "1"],
+        "SOIC-8" if u.contains("78L") => def = ["8", "2", "1"],
+        "TO-92" if u.contains("MCP1700") => def = ["2", "1", "3"],
+        _ => {}
+    }
     let ref_names: &[&str] = if adj { &["ADJ", "ADJUST", "GND/ADJ", "ADJ/GND"] } else { &["GND", "VSS", "GND/ADJ", "ADJ/GND", "0V"] };
     let r = roles(part, pins, &[&["IN", "VIN", "INPUT", "VI"], ref_names, &["OUT", "VOUT", "OUTPUT", "VO"]], &def);
     let Some(r) = r else {
@@ -2117,6 +2124,24 @@ mod tests {
             Model::Q(b, _, _, _) => assert_eq!(b.bf, 123.0),
             m => panic!("{m:?}"),
         }
+    }
+
+    #[test]
+    fn small_regulators_have_their_own_pin_order() {
+        // a 78L05 in TO-92 is 1 OUT, 2 GND, 3 IN: fed on pin 1, as a TO-220 7805 is, it gives no 5 V
+        let op = |input: &str, output: &str| {
+            let mut p = Pcb::new("t");
+            p.add_part("U", Some("TO-92"), Some("78L05"), [0.0, 0.0]).unwrap();
+            p.add_part("R", None, Some("1k"), [30.0, 0.0]).unwrap();
+            crate::agent::pcb_connect(&mut p, "VIN", &[(0, input.into())]);
+            crate::agent::pcb_connect(&mut p, "OUT", &[(0, output.into()), (1, "1".into())]);
+            crate::agent::pcb_connect(&mut p, "GND", &[(0, "2".into()), (1, "2".into())]);
+            p.sim.sources = vec![Source { name: "V1".into(), plus: "VIN".into(), wave: "9".into(), ..Default::default() }];
+            run(&p, &Analysis { kind: Kind::Op, ..Default::default() }).unwrap().nets.iter().find(|n| n.0 == "OUT").unwrap().1
+        };
+        assert!((op("3", "1") - 5.0).abs() < 0.05);
+        // (wired backwards it still solves)
+        assert!((op("1", "3") - 5.0).abs() > 0.5);
     }
 
     #[test]
