@@ -176,6 +176,14 @@ pub fn paint_background(painter: &egui::Painter, rect: egui::Rect, realistic: bo
     painter.add(egui::Shape::mesh(m));
 }
 
+/// Whether the wheel at `p` is for the viewport in `layer`: what floats over it (dialogs, menus,
+/// lists, windows) keeps the wheel to itself, but for the small strips of buttons and labels,
+/// which have no use for it.
+fn wheel_reaches(ctx: &egui::Context, layer: egui::LayerId, p: Pos2) -> bool {
+    const STRIPS: [&str; 6] = ["view-cube", "section-offset", "isolation-banner", "command-bar", "pencil-bar", "toast"];
+    ctx.layer_id_at(p).is_none_or(|l| l == layer || l.order == egui::Order::Background || STRIPS.iter().any(|s| l.id == egui::Id::new(*s)))
+}
+
 /// Mouse and touch navigation. `free_drag`: a primary drag here would do nothing
 /// else, so on a phone one finger orbits (two fingers pan and pinch-zoom).
 pub fn navigate(app: &mut App, ui: &Ui, resp: &egui::Response, free_drag: bool) {
@@ -192,11 +200,8 @@ pub fn navigate(app: &mut App, ui: &Ui, resp: &egui::Response, free_drag: bool) 
         }
     }
     let (pos, scroll, pinch) = ui.input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta.y, i.zoom_delta()));
-    // the feature dialog and the sketch's dimension box float over the viewport; scrolling their
-    // lists or stepping their values with the wheel must not zoom
-    let over_dialog = |p: Pos2| ui.ctx().layer_id_at(p).map(|l| l.id).is_some_and(|id| id == egui::Id::new("feature-dialog") || id == egui::Id::new("dim-edit"));
     if let Some(p) = pos {
-        if rect.contains(p) && !over_dialog(p) {
+        if rect.contains(p) && wheel_reaches(ui.ctx(), resp.layer_id, p) {
             let local = Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
             if scroll.abs() > 0.0 {
                 app.camera.zoom_at(local, (scroll * 0.0035).exp());
@@ -502,6 +507,7 @@ fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
 }
 
 fn click(app: &mut App, hit: Option<Ref>, add: bool) {
+    let hit = hit.map(|r| known_pick(&app.result.bodies, app.measure.as_ref().map_or(&app.picks, |m| &m.picks), r));
     if let Some(m) = &mut app.measure {
         // clicks add to the measure (or take a pick back out); empty space starts over
         match hit {
@@ -1126,8 +1132,10 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
     let pal = crate::theme::pal();
     // below the view cube when there is room, else beside it, so it never covers the cube
     let below = rect.top() + 8.0 + 162.0 + 6.0;
-    let pos = if rect.height() >= below - rect.top() + 300.0 {
-        egui::pos2(rect.right() - 46.0, (rect.center().y - 120.0).max(below))
+    // fourteen buttons and the frame
+    let tall = 14.0 * 30.0 + 8.0;
+    let pos = if rect.bottom() >= below + tall + 8.0 {
+        egui::pos2(rect.right() - 46.0, (rect.center().y - 120.0).max(below).min(rect.bottom() - tall - 8.0))
     } else {
         egui::pos2(rect.right() - 150.0 - 8.0 - 50.0, rect.top() + 8.0)
     };
@@ -1147,6 +1155,8 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
         });
     }
     egui::Area::new(egui::Id::new("view-tools")).order(egui::Order::Middle).fixed_pos(pos).show(ui.ctx(), |ui| {
+        // an area is otherwise no higher than 400 at first, and then than it was in the last frame
+        ui.set_max_height(rect.height() - 16.0);
         egui::Frame::new()
             .fill(pal.panel)
             .stroke(Stroke::new(1.0, pal.border))
@@ -1155,7 +1165,8 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
             .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.vertical(|ui| {
+                // the strip scrolls where even the whole height of the viewport is too low for it
+                egui::ScrollArea::vertical().max_height((rect.height() - 26.0).max(64.0)).show(ui, |ui| {
                     let btn = |ui: &mut Ui, icon: &str, tip: &str, on: bool| {
                         let fg = if on { pal.active_text } else { pal.text };
                         let mut b = egui::Button::image(crate::icons::image(icon, 18.0).tint(fg)).min_size(egui::vec2(28.0, 28.0));
@@ -1404,8 +1415,12 @@ fn context_menu(app: &mut App, ui: &mut Ui) {
 
 /// The body and face index a picked face point lies on.
 fn face_at_point(app: &App, p: DVec3) -> Option<(&crate::kernel::BodyMesh, usize)> {
+    face_among(&app.result.bodies, p)
+}
+
+fn face_among(bodies: &[crate::kernel::BodyMesh], p: DVec3) -> Option<(&crate::kernel::BodyMesh, usize)> {
     let mut best: (f64, Option<(&crate::kernel::BodyMesh, usize)>) = (f64::INFINITY, None);
-    for b in app.result.bodies.iter() {
+    for b in bodies {
         let (lo, hi) = (DVec3::from(b.bbox[0]), DVec3::from(b.bbox[1]));
         let pad = 1e-3 * (1.0 + p.length());
         if p.cmplt(lo - pad).any() || p.cmpgt(hi + pad).any() {
@@ -1420,6 +1435,18 @@ fn face_at_point(app: &App, p: DVec3) -> Option<(&crate::kernel::BodyMesh, usize
         }
     }
     if best.0 < 1e-3 * (1.0 + p.length()) { best.1 } else { None }
+}
+
+/// `r` as it is among `picks` already: a face clicked at another spot is still the same face, so
+/// clicking it again takes it out instead of adding it twice.
+pub fn known_pick(bodies: &[crate::kernel::BodyMesh], picks: &[Ref], r: Ref) -> Ref {
+    let Ref::Face { point, .. } = &r else { return r };
+    let face = |p: &[f64; 3]| face_among(bodies, DVec3::from(*p)).map(|(b, f)| (b.id, f));
+    if picks.contains(&r) || !picks.iter().any(|x| matches!(x, Ref::Face { .. })) {
+        return r;
+    }
+    let Some(this) = face(point) else { return r };
+    picks.iter().find(|x| matches!(x, Ref::Face { point, .. } if face(point) == Some(this))).cloned().unwrap_or(r)
 }
 
 /// The measure picks as geometry in world coordinates.
@@ -1549,5 +1576,44 @@ pub fn measure_text(_app: &App, m: &Measure) -> String {
         0 => "Measure: click a face, edge, vertex or part · Esc to stop".into(),
         1 => "Measure: click another to measure between them · click empty space to start over".into(),
         _ => format!("Measure: {n} picked · click a pick again to drop it, empty space to start over, Esc to stop"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_face_is_one_pick_wherever_it_is_clicked() {
+        // two faces side by side, two triangles each
+        let mut b = crate::kernel::BodyMesh { bbox: [[0.0; 3], [20.0, 10.0, 0.0]], ..Default::default() };
+        for f in 0..2u32 {
+            let (x, n) = (10.0 * f as f32, 4 * f);
+            b.positions.extend([x, 0.0, 0.0, x + 10.0, 0.0, 0.0, x + 10.0, 10.0, 0.0, x, 10.0, 0.0]);
+            b.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+            b.tri_face.extend([f, f]);
+        }
+        let face = |x: f64, y: f64| Ref::Face { point: [x, y, 0.0], normal: [0.0, 0.0, 1.0], name: Default::default() };
+        let picks = [face(2.0, 3.0)];
+        assert_eq!(known_pick(&[b.clone()], &picks, face(8.0, 1.0)), picks[0]);
+        assert_eq!(known_pick(&[b.clone()], &picks, face(12.0, 1.0)), face(12.0, 1.0));
+        assert_eq!(known_pick(&[b], &[], face(8.0, 1.0)), face(8.0, 1.0));
+    }
+
+    #[test]
+    fn the_wheel_over_a_floating_window_is_not_the_viewports() {
+        let ctx = egui::Context::default();
+        let mut layer = egui::LayerId::background();
+        for _ in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                layer = ui.layer_id();
+                for (id, x) in [("some-list", 100.0), ("view-cube", 300.0)] {
+                    egui::Area::new(egui::Id::new(id)).fixed_pos(Pos2::new(x, 100.0)).show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(50.0, 50.0)));
+                }
+            });
+        }
+        assert!(wheel_reaches(&ctx, layer, Pos2::new(20.0, 20.0)));
+        assert!(!wheel_reaches(&ctx, layer, Pos2::new(120.0, 120.0)));
+        assert!(wheel_reaches(&ctx, layer, Pos2::new(320.0, 120.0)));
     }
 }

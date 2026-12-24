@@ -153,7 +153,7 @@ fn pref_path() -> Option<std::path::PathBuf> {
 
 /// The ribbon's tabs and their feature kinds.
 pub const RIBBON: &[(&str, &[&str])] = &[
-    ("Create", &["sketch", "plane", "extrude", "revolve", "sweep", "loft", "thicken", "rib", "helix"]),
+    ("Create", &["sketch", "plane", "extrude", "revolve", "sweep", "loft", "thicken", "rib", "helix", "wire"]),
     ("Modify", &["fillet", "chamfer", "shell", "hole", "draft", "moveFace", "deleteFace", "split", "boolean", "transform"]),
     ("Pattern", &["linearPattern", "circularPattern", "curvePattern", "pointPattern", "mirror"]),
     ("Surface", &["surfaceExtrude", "surfaceRevolve", "surfaceLoft", "fill", "offsetSurface", "knit"]),
@@ -387,4 +387,16 @@ pub fn command_bar(ui: &mut Ui, rect: egui::Rect, picks: &[Ref], ready: bool, re
         },
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ribbon_has_every_tool() {
+        for kind in crate::app::FEATURE_GROUPS.iter().flat_map(|g| g.iter()) {
+            assert_eq!(RIBBON.iter().filter(|(_, k)| k.contains(kind)).count(), 1, "{kind}");
+        }
+    }
 }
