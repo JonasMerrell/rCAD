@@ -3730,7 +3730,8 @@ impl App {
         if msg.is_empty() || crate::notes::capturing(self) {
             return;
         }
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("hint")));
+        // (on the canvas, under the dialogs: in a short window they reach down to it)
+        let painter = ctx.layer_painter(egui::LayerId::background());
         let font = egui::FontId::proportional(12.0);
         let g = painter.layout(msg, font, theme::muted(), area.width() - 260.0);
         let at = egui::pos2(area.left() + 16.0, area.bottom() - 14.0 - g.size().y);
@@ -4520,7 +4521,9 @@ impl eframe::App for App {
         }
         // frame an Assembly tab the first time it is shown, once its parts are built
         if let crate::workspace::Tab::Assembly(i) = self.tab {
-            let built = (0..self.ws.studios.len()).all(|k| k == self.cur_studio || self.studio_results.contains_key(&k));
+            // (the live Part Studio of a document just opened is still to come)
+            let live = !self.result.features.is_empty() || self.doc.rollback_index() == 0;
+            let built = live && (0..self.ws.studios.len()).all(|k| k == self.cur_studio || self.studio_results.contains_key(&k));
             if built && !self.session.fitted_asm.contains(&i) {
                 self.session.fitted_asm.insert(i);
                 crate::asm_ui::fit(self);
