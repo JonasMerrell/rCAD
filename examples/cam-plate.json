@@ -25,7 +25,7 @@
   {"tool": "cam_op", "args": {"cam": 0, "kind": "drill", "tool": 4}},
   {"tool": "cam_op", "args": {"cam": 0, "kind": "drill", "tool": 5}},
   {"tool": "cam_op", "args": {"cam": 0, "kind": "thread", "tool": 6}},
-  {"tool": "cam_op", "args": {"cam": 0, "kind": "contour", "tool": 1, "tabs": 4}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "contour", "tool": 1, "tabs": 4, "stepdown": 1.5}},
   {"tool": "cam_op", "args": {"cam": 0, "kind": "chamfer", "tool": 3, "chamfer": 0.5}},
   {"tool": "cam_info", "args": {"cam": 0}},
   {"tool": "simulate_cam", "args": {"cam": 0, "path": "plate-sim.png"}},
