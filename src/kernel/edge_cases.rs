@@ -160,3 +160,21 @@ fn circular_patterns_of_whole_turns() {
         }
     }
 }
+
+/// A symmetric revolve of more than a turn is a ring, not the wedge the angle wraps round to.
+#[test]
+fn a_revolve_of_more_than_a_turn_is_a_full_one() {
+    for angle in ["360", "400", "450"] {
+        let mut doc = Document::default();
+        let s = sketch(&mut doc, top(), &[[10.0, 0.0, 12.0, 4.0]], &[]);
+        add(&mut doc, "revolve", json!({"profiles": [region(s, 11.0, 2.0)], "axis": {"kind": "axis", "axis": 1}, "mode": "symmetric", "angle": angle, "op": "new"}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        near(volumes(&r)[0], std::f64::consts::PI * 44.0 * 4.0);
+    }
+}
+
+fn plate(doc: &mut Document, x: f64, t: &str) -> FeatId {
+    let s = sketch(doc, top(), &[[x, 0.0, x + 40.0, 20.0]], &[]);
+    add(doc, "sheetMetal", json!({"profile": [region(s, x + 20.0, 10.0)], "thickness": t, "op": "new"}))
+}

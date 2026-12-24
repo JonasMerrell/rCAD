@@ -838,7 +838,8 @@ impl<'a> Model<'a> {
                 let faces = self.profile_faces(profiles)?;
                 let axis = axis.as_ref().ok_or("select an axis")?;
                 let (o, dir) = self.axis_of(axis)?;
-                let a = if mode == "full" { 360.0 } else { self.ang(angle)? };
+                // more than a turn is a full turn
+                let a = if mode == "full" { 360.0 } else { self.ang(angle)?.clamp(-360.0, 360.0) };
                 let start = if mode == "symmetric" { -(a / 2.0).to_radians() } else { 0.0 };
                 let mut tools = vec![];
                 for ((face, _), r) in faces.iter().zip(profiles) {
