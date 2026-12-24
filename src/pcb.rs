@@ -715,7 +715,7 @@ fn rot_q(p: P, q: u8) -> P {
     }
 }
 
-fn rot_deg(p: P, deg: f64) -> P {
+pub(crate) fn rot_deg(p: P, deg: f64) -> P {
     let (s, c) = deg.to_radians().sin_cos();
     [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
 }
