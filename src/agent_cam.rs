@@ -1194,12 +1194,16 @@ impl Session {
                             "at_feed_ceiling_pct": r.at_ceiling_pct.round(), "held_by_other_limits_pct": r.limited_pct.round(), "at_feed_floor_pct": r.at_floor_pct.round(), "moves": [r.moves_before, r.moves_after], "rounds": r.rounds})
                     })
                     .collect();
-                let events: Vec<Value> = sim
+                let mut events: Vec<Value> = sim
                     .events
                     .iter()
                     .map(|e| json!({"kind": e.kind.key(), "what": if e.what.is_empty() { e.kind.label() } else { e.what.as_str() }, "operation": names(e.op), "op_id": e.op, "at": [round(e.at[0] - o.x), round(e.at[1] - o.y), round(e.at[2] - o.z)], "depth": round(e.depth)}))
                     .collect();
-                let mut v = json!({"moves": sim.total(), "removed_mm3": sim.removed.round(), "problems": events, "ok": sim.events.is_empty(), "cell_mm": round(sim.cell)});
+                // a job: what its program does between the stations
+                if let Some(j) = &job {
+                    events.extend(j.travel_problems(&j.gcode()).into_iter().map(|(l, w)| setup_problem(format!("line {l} of the program: {w}"))));
+                }
+                let mut v = json!({"moves": sim.total(), "removed_mm3": sim.removed.round(), "ok": events.is_empty(), "problems": events, "cell_mm": round(sim.cell)});
                 // each operation's heaviest cut: width and depth against what the tool takes at that width
                 let (lim, _) = c.machine.cut_limits();
                 let (lim_ne, lim_ca) = (lim.never_exceed, lim.caution);
@@ -1564,12 +1568,15 @@ impl Session {
                         .map(|e| json!({"kind": e.kind.key(), "what": if e.what.is_empty() { e.kind.label() } else { e.what.as_str() }, "operation": names(e.op), "op_id": e.op, "at": [round(e.at[0] - o.x), round(e.at[1] - o.y), round(e.at[2] - o.z)], "depth": round(e.depth)}))
                         .collect();
                     problems.extend(j.problems().into_iter().map(setup_problem));
+                    // the program itself between the stations (the simulation has moves of its own there)
+                    let text = j.gcode();
+                    problems.extend(j.travel_problems(&text).into_iter().map(|(l, w)| setup_problem(format!("line {l} of the program: {w}"))));
                     let all: Vec<Toolpath> = j.stations.iter().flat_map(|s| s.paths.iter().cloned()).collect();
                     let hash = crate::cam_verify::toolpath_hash(&all);
                     let allow = a.get("allow_problems").and_then(|v| v.as_bool()).unwrap_or(false);
                     let first: Vec<String> = problems.iter().take(5).map(problem_text).collect();
                     let (path, line) = crate::cam_verify::gate(problems.len(), &first, allow, &path, hash)?;
-                    let text = crate::cam_verify::stamped(&j.gcode(), &line);
+                    let text = crate::cam_verify::stamped(&text, &line);
                     super::write_out(&path, &text)?;
                     let cams: Vec<&cam::Cam> = j.stations.iter().map(|s| &s.cam).collect();
                     let mut warnings = crate::cam_job::check(&cams);
@@ -1718,30 +1725,35 @@ impl Session {
                     wrong.push(format!("{}: the program never switches to it (its station comment and G{})", s.cam.name, 53 + s.cam.wcs() as u32));
                 }
             }
+            // the machine's top is over every station, and each stretch starts where the one before it ended
+            let top = j.stations.iter().map(|s| program_top(&s.cam, &s.part) + s.offset.z).fold(f64::NEG_INFINITY, f64::max);
+            let mut at: Option<DVec3> = None;
             for (si, chunk) in stretches {
                 let s = &j.stations[si];
                 let o = cam_paths::work_origin(&s.cam, &s.part);
                 // the lines are the stretch's own, not the program's: only the station is said
-                let r = crate::cam_verify::parse_lines(&chunk, &s.cam, o, program_top(&s.cam, &s.part)).map_err(|e| format!("{}: {e} of its stretch of the program", s.cam.name))?;
+                let r = crate::cam_verify::parse_from(&chunk, &s.cam, o, top - s.offset.z, at.map(|p| p - s.offset)).map_err(|e| format!("{}: {e} of its stretch of the program", s.cam.name))?;
+                at = Some(r.end + s.offset);
                 wrong.extend(r.problems.into_iter().map(|p| format!("{}: {}", s.cam.name, p.1)));
                 items.extend(r.paths.into_iter().map(|tp| (si, tp)));
             }
             wrong.dedup();
             let mut wrong: Vec<(Option<usize>, String)> = wrong.into_iter().map(|w| (None, w)).collect();
             let moves: usize = items.iter().map(|(_, p)| p.moves.len()).sum();
-            let placed = j.place(items);
+            let placed = j.place_read(items);
             let (jc, jpart, _, sim) = j.sim_with(placed, res)?;
             let all: Vec<Toolpath> = j.stations.iter().flat_map(|s| s.paths.iter().cloned()).collect();
             let now = crate::cam_verify::toolpath_hash(&all);
             wrong.extend(whole_program(&text, &jc, &all, moves));
             wrong.extend(j.problems().into_iter().map(|w| (None, w)));
+            wrong.extend(j.travel_problems(&text).into_iter().map(|(l, w)| (Some(l), w)));
             return Ok(VerifyRun { ci, path, text, moves, now, sim, part: jpart, job: Some((jc, j.stations.len())), lines: vec![], wrong });
         }
         let (part, paths, left) = self.cam_build_from(ci)?;
         let c = self.ws.cams[ci].clone();
         let o = cam_paths::work_origin(&c, &part);
         let stock = cam_paths::stock_box(&c, &part);
-        let crate::cam_verify::Read { paths: read, lines, problems } = crate::cam_verify::parse_lines(&text, &c, o, program_top(&c, &part))?;
+        let crate::cam_verify::Read { paths: read, lines, problems, .. } = crate::cam_verify::parse_lines(&text, &c, o, program_top(&c, &part))?;
         let mut wrong: Vec<(Option<usize>, String)> = problems.into_iter().map(|(l, w)| (Some(l), w)).collect();
         let mut sim = Sim::new(&c, &part, stock, &read, res);
         if let Some(m) = &left {

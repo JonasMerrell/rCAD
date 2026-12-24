@@ -242,7 +242,8 @@ pub fn gcode_noted(cam: &Cam, paths: &[Toolpath], origin: DVec3, safe: f64, work
     gcode_job(&[Station { cam, paths, origin, safe, work_zero, stock }], None)
 }
 
-/// One station of a job: a setup with its toolpaths, work zero and safe height (setup coordinates).
+/// One station of a job: a setup with its toolpaths, work zero and safe height (setup coordinates; the same height
+/// over the table for every station, clear of all of them: `Job::clear_height`).
 pub struct Station<'a> {
     pub cam: &'a Cam,
     pub paths: &'a [Toolpath],
@@ -459,7 +460,8 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
         let op = cam.op(tp.op);
         // carries on at depth from where the toolpath before it ended: not after a stop, which goes up to the top
         // (and the operator may have moved the machine)
-        let mut linked = tp.linked;
+        // (nor after another station)
+        let mut linked = tp.linked && !travel;
         // an operator stop before the operation (its first toolpath)
         if let Some(msg) = op.map(|o| o.pause.trim()).filter(|m| !m.is_empty()) {
             if !paused.contains(&(si, tp.op)) {
@@ -1000,8 +1002,14 @@ fn probe_cycle(o: &mut Out, d: Dialect, cam: &Cam, plan: &crate::cam_probe::Plan
         })
     };
     o.z_up(safe_w);
-    for step in &plan.steps {
+    for (n, step) in plan.steps.iter().enumerate() {
         match step {
+            // over to the first touch at the height it lifted to, then down: never both at once
+            Step::Move { to, feed: None, centre_x: None } if n == 0 => {
+                let p = DVec3::from(*to) - origin;
+                o.mv(0, DVec3::new(p.x, p.y, safe_w), None);
+                o.mv(0, p, None);
+            }
             Step::Move { to, feed, centre_x } => {
                 let p = DVec3::from(*to) - origin;
                 let gm = if feed.is_some() { 1 } else { 0 };
