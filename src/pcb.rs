@@ -480,7 +480,7 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("erc_names", "Nets that carry two different label names"),
     ("erc_sheets", "Sheet ports with no symbol above, sheet entries wired to nothing"),
     ("erc_refs", "Duplicate references"),
-    ("erc_footprint", "Unknown footprints"),
+    ("erc_footprint", "Unknown footprints, and connected pins with no pad on theirs"),
 ];
 
 impl Rules {

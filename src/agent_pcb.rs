@@ -381,8 +381,13 @@ impl Session {
                 let pi = self.pcb_idx(a)?;
                 let nets = a.get("nets").and_then(|v| v.as_object()).ok_or("give nets: {\"GND\": [\"U1.4\", \"C1.2\"], …}")?;
                 let mut p = self.ws.pcbs[pi].clone();
+                let on_symbol = p.sch_pins();
                 for (net, pins) in nets {
                     let pins: Vec<(usize, String)> = pins.as_array().ok_or_else(|| format!("{net}: a list of pins like \"R1.2\""))?.iter().map(|x| x.as_str().ok_or_else(|| format!("{net}: pins are strings like \"R1.2\"")).and_then(|s| pin_ref(&p, s))).collect::<R<_>>()?;
+                    if let Some((i, n)) = pins.iter().find(|(i, n)| !on_symbol.iter().any(|x| x.part == *i && &x.num == n)) {
+                        let x = &p.parts[*i];
+                        return Err(format!("{net}: pin {n} of {} is a pad of its footprint {} that its symbol {} has no pin for, so the schematic can't connect it; use a symbol or footprint that matches", x.reference, x.footprint, x.symbol));
+                    }
                     connect(&mut p, net, &pins);
                     carry_up(&mut p, net, &pins);
                 }
@@ -1320,6 +1325,21 @@ mod tests {
         assert!(apply_board(&mut p, &json!({"thickness": 1.0})).is_ok());
         assert_eq!(p.board.thickness, 1.0);
         assert_eq!(clean_name(" a\nb "), "a b");
+    }
+
+    #[test]
+    fn a_pin_without_a_pad_or_a_symbol_pin_is_an_error() {
+        let mut s = Session::new();
+        s.call("create_pcb", &json!({"name": "L", "width": 30, "height": 20})).unwrap();
+        // a transistor symbol (3 pins) on a 5 pad footprint
+        s.call("pcb_add_parts", &json!({"pcb": 0, "parts": [{"symbol": "Q_NPN", "footprint": "SOT-23-5"}, {"symbol": "R"}, {"symbol": "Q_NPN"}]})).unwrap();
+        let e = s.call("pcb_connect", &json!({"pcb": 0, "nets": {"A": ["Q1.5", "R1.1"]}})).unwrap_err();
+        assert!(e.contains("pin 5 of Q1"), "{e}");
+        // connected, then given a footprint without pin 3's pad: the net is open on the board
+        s.call("pcb_connect", &json!({"pcb": 0, "nets": {"A": ["Q2.3", "R1.1"]}})).unwrap();
+        s.call("pcb_edit", &json!({"pcb": 0, "parts": [{"reference": "Q2", "footprint": "R_0805"}]})).unwrap();
+        let (v, _) = s.call("check_pcb", &json!({"pcb": 0})).unwrap();
+        assert!(v["erc"].as_array().unwrap().iter().any(|i| i["error"] == true && i["message"].as_str().unwrap().contains("Q2 pin 3 (A) has no pad")), "{v}");
     }
 
     #[test]
