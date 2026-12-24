@@ -8,6 +8,7 @@ import gzip
 import http.client
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -41,6 +42,7 @@ STUB = textwrap.dedent('''\
             elif t == "new_document":
                 doc = {"format": "cad-rust-app/workspace-1", "studios": [{"name": "Part Studio 1", "doc": {}}], "assemblies": []}
             elif t == "save_document":
+                time.sleep(float(os.environ.get("STUB_SLOW_EDIT") or 0))
                 json.dump(doc, open(args["path"], "w"), indent=2)
             elif t == "export_web":
                 if os.path.exists(os.path.join(here, "slow")):  # until the test lets it go on
@@ -594,6 +596,14 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/machines"), (200, {"machines": [{"id": "DMC2", "etag": "ab"}]}))
         self.assertEqual(self.req("GET", "/api/machines/DMC2%202", raw=True), (200, "PK machine"))
         self.assertEqual(seen[-1], ("GET", "/api/machines/DMC2%202"))
+        # an upload cut short never reaches rcad serve
+        n = len(seen)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall(b"PUT /api/machines/DMC2 HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 90\r\n\r\nPK ne")
+        s.shutdown(socket.SHUT_WR)
+        self.assertIn(b"short body 5/90", s.makefile("rb").read())
+        s.close()
+        self.assertEqual(len(seen), n)
         st, res = put("/api/machines/DMC2", b"PK new", {"If-Match": '"ab"'})
         self.assertEqual((st, res), (200, {"id": "DMC2", "etag": "cd"}))
         self.assertEqual(seen[-1], ("PUT", "/api/machines/DMC2", '"ab"', None, b"PK new"))
@@ -767,6 +777,53 @@ class ProjectsTest(unittest.TestCase):
             self.assertEqual(self.req("POST", f"/api/doc/{did}/feature", bad)[0], 400, bad)
         self.assertEqual(self.req("POST", f"/api/doc/{did}/feature", {"id": 42, "params": {"radius": "2"}})[0], 400)
 
+    def test_an_edit_never_undoes_what_was_saved_meanwhile(self):
+        os.environ["STUB_DIR"] = self.tmp
+        os.environ["STUB_SLOW_EDIT"] = "1.5"  # the rebuild
+        self.addCleanup(os.environ.pop, "STUB_DIR", None)
+        self.addCleanup(os.environ.pop, "STUB_SLOW_EDIT", None)
+        did = self.doc()[0]["id"]
+        path = os.path.join(self.projects_dir, "Bracket", "bracket.json")
+        for route, body in (("feature", {"id": 4, "params": {"radius": "5"}}), ("rollback", {"at": 1}),
+                            ("note", {"at": [1, 2, 3], "text": "Chamfer"})):
+            got = []
+            t = threading.Thread(target=lambda: got.append(self.req("POST", f"/api/doc/{did}/{route}", body)))
+            t.start()
+            time.sleep(0.6)
+            # a computer saves while rcad is still rebuilding for the phone
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            ws = json.load(open(path))
+            ws["studios"][0]["name"] = "From the PC, " + route
+            mine = json.dumps(ws)
+            c.request("PUT", f"/api/doc/{did}/content", mine, {"Authorization": "Bearer tok", "If-Match": "*"})
+            self.assertEqual(c.getresponse().status, 200)
+            c.close()
+            t.join()
+            self.assertEqual(open(path).read(), mine, route)
+            self.assertEqual(got[0][0], 409, got)
+            self.assertIn("nothing was changed", got[0][1]["error"])
+        # nor does it land in a document Claude has started on
+        got = []
+        t = threading.Thread(target=lambda: got.append(self.req("POST", f"/api/doc/{did}/feature", {"id": 4, "params": {"radius": "6"}})))
+        t.start()
+        time.sleep(0.6)
+        st, res = self.req("POST", f"/api/doc/{did}/chat", {"text": "slow"})
+        t.join()
+        self.assertEqual((got[0][0], open(path).read()), (409, mine))
+        self.req("POST", f"/api/jobs/{res['job']}/stop", {})
+        self.wait_job(res["job"])
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith(".rcad-upload")], [])
+
+    def test_a_damaged_chat_file_doesnt_hide_the_documents(self):
+        d = os.path.join(self.projects_dir, "Bracket", ".rcad-chats")
+        os.makedirs(d)
+        for name, text in (("a", "[1]"), ("b", "null"), ("c", '{"document": "bracket.json", "id": "c", "lines": [null, {"kind": "user"}]}')):
+            with open(os.path.join(d, name + ".json"), "w") as f:
+                f.write(text)
+        doc = self.doc()[0]
+        self.assertEqual(doc["chats"], 1)
+        self.assertEqual(self.req("GET", f"/api/doc/{doc['id']}/chats/a")[0], 404)
+
     def test_rollback_bar(self):
         did = self.doc()[0]["id"]
         st, res = self.req("POST", f"/api/doc/{did}/rollback", {"studio": 0, "at": 2})
@@ -815,6 +872,9 @@ class ProjectsTest(unittest.TestCase):
         self.assertIn(res["id"], [d["id"] for d in self.doc()])
         self.assertEqual(self.req("POST", "/api/projects", {"name": "Hex tray"})[0], 400)
         self.assertEqual(self.req("POST", "/api/projects", {"name": "../"})[0], 400)
+        # folders of this name are left out of the list, so the project would never be seen
+        self.assertEqual(self.req("POST", "/api/projects", {"name": "target"})[0], 400)
+        self.assertFalse(os.path.exists(os.path.join(self.projects_dir, "target")))
 
     # ---- desktop rCAD on another computer: read and save documents and their files
 

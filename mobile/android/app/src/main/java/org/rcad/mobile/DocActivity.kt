@@ -388,6 +388,7 @@ class DocActivity : Activity() {
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitStage() }
 
         setContentView(Ui.screen(this, root))
+        savedInstanceState?.let { restoreDraft(it) }
         showPane(pane, expand = false)
         buildTree()
         // a copy on the phone shows while netdash is still being reached; the page checks itself against it
@@ -398,6 +399,37 @@ class DocActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("pane", pane)
+        saveDraft(outState)
+    }
+
+    /** The request being written, for when Android drops the app meanwhile (behind the camera, say). */
+    private fun saveDraft(out: Bundle) {
+        out.putString("draft", input.text.toString())
+        out.putString("camera", cameraFile?.path)
+        // pictures are too big for the bundle
+        val dir = java.io.File(cacheDir, "photos").apply { mkdirs() }
+        val kept = attachments.mapNotNull { a ->
+            try {
+                val f = a.file ?: java.io.File.createTempFile("draft-", ".jpg", dir).also { it.writeBytes(a.jpeg); a.file = it }
+                JSONObject().put("file", f.path).put("drawing", a.drawing).put("parts", JSONArray(a.parts))
+            } catch (e: IOException) {
+                null
+            }
+        }
+        out.putString("pictures", JSONArray(kept).toString())
+    }
+
+    private fun restoreDraft(from: Bundle) {
+        input.setText(from.getString("draft").orEmpty())
+        cameraFile = from.getString("camera")?.let { java.io.File(it) }
+        for (o in objs(JSONArray(from.getString("pictures") ?: "[]"))) {
+            val f = java.io.File(o.getString("file"))
+            val jpeg = try { f.readBytes() } catch (e: IOException) { continue }
+            val thumb = Photos.thumb(jpeg, Ui.dp(this, 120)) ?: continue
+            val parts = o.optJSONArray("parts")
+            attachments += Attachment(jpeg, thumb, o.optBoolean("drawing"), (0 until (parts?.length() ?: 0)).map { parts!!.getString(it) }).also { it.file = f }
+        }
+        showAttachments()
     }
 
     override fun onDestroy() {
@@ -1264,7 +1296,8 @@ class DocActivity : Activity() {
     // ---------------------------------------------------------------- a request
 
     private fun sendPrompt() {
-        var text = input.text.toString().trim()
+        val typed = input.text.toString().trim()
+        var text = typed
         if (text.isEmpty()) {
             if (attachments.isNotEmpty()) toast("Say what Claude should do with the pictures")
             return
@@ -1297,6 +1330,13 @@ class DocActivity : Activity() {
                 runOnUiThread {
                     notice(e.message ?: "Couldn't send", true)
                     setBusy(false, null)
+                    // it wasn't sent: back in the box, unless something new is there by now
+                    if (input.text.isBlank() && attachments.isEmpty()) {
+                        input.setText(typed)
+                        input.setSelection(typed.length)
+                        attachments += sent
+                        showAttachments()
+                    }
                 }
             }
         }.start()

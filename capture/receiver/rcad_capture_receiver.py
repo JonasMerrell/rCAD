@@ -29,6 +29,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -220,10 +221,18 @@ def clean_reference(ref):
     return out
 
 
+def same_token(a, b):
+    # as bytes: compare_digest raises on text that isn't ASCII
+    return secrets.compare_digest(a.encode(errors="replace"), b.encode())
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "rcad-capture/" + VERSION
     protocol_version = "HTTP/1.1"
     app: App = None  # set by serve()
+    # seconds without a byte: a phone that left the network never closes its connection, and each one
+    # would keep a thread for ever. Longer than the apps keep an idle connection (5 minutes).
+    timeout = 330
 
     def log_message(self, fmt, *args):
         # the viewer passes the token in the query (?t=…): keep it out of the journal
@@ -246,6 +255,16 @@ class Handler(BaseHTTPRequestHandler):
             # the phone dropped a connection (an idle keep-alive one, or it gave up on a page): nothing to report
             self.close_connection = True
             return
+        except Exception:
+            # a bug, or a file that isn't what it should be: say so instead of hanging up
+            traceback.print_exc()
+            self.close_connection = True
+            if self._logged:
+                return  # part of an answer is out already
+            try:
+                self.send_json(500, {"error": "netdash couldn't do that: the receiver's log says why"})
+            except OSError:
+                return
         if self._logged:
             code, size = self._logged
             code = getattr(code, "value", code)
@@ -262,11 +281,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def authed(self):
         auth = self.headers.get("Authorization", "")
-        ok = auth.startswith("Bearer ") and secrets.compare_digest(auth[7:].strip(), self.app.token)
+        ok = auth.startswith("Bearer ") and same_token(auth[7:].strip(), self.app.token)
         if not ok and self.command == "GET":
             # the phone app's web view loads viewer pages by URL, with the token in the query
             t = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("t") or [""])[0]
-            ok = bool(t) and secrets.compare_digest(t, self.app.token)
+            ok = bool(t) and same_token(t, self.app.token)
         if not ok:
             self.drain()
             self.send_json(401, {"error": "bad or missing token"})
@@ -289,6 +308,11 @@ class Handler(BaseHTTPRequestHandler):
     def body_json(self, limit=1 << 20):
         n = self.length()
         if n < 0 or n > limit:
+            # what is left unread would be taken for the next request on this connection
+            if 0 < n <= MAX_PHOTO_BYTES:
+                self.drain()
+            else:
+                self.close_connection = True
             raise ValueError("bad length")
         raw = self.rfile.read(n) if n else b"{}"
         obj = json.loads(raw or b"{}")
@@ -332,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
         """/pair?t=<token>: a QR code of this URL pairs the phone (any QR scanner opens http links)."""
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         tok = (q.get("t") or [""])[0]
-        if not secrets.compare_digest(tok, self.app.token):
+        if not same_token(tok, self.app.token):
             return self.send_html(401, "<h1>Wrong pairing link</h1>")
         host = self.headers.get("Host") or f"{primary_ip()}:{self.server.server_address[1]}"
         urls = [f"http://{host}"] + [u for u in self.app.extra_urls if u != f"http://{host}"]
