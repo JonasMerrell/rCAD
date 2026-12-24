@@ -3040,7 +3040,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         }
                         DSel::Dim(id) => {
                             if let Some(x) = dd.dims.iter_mut().find(|x| x.id == id) {
-                                x.offset = orig[0] + dlt[1] + dlt[0] * 0.0;
+                                // the dimension line is offset up from a horizontal dimension, left from a vertical one
+                                // and across an aligned one
+                                let n = match x.kind {
+                                    0 => (DVec2::from(x.b) - DVec2::from(x.a)).normalize_or(DVec2::X).perp(),
+                                    2 => DVec2::Y.perp(),
+                                    _ => DVec2::Y,
+                                };
+                                x.offset = orig[0] + n.dot(dlt.into());
                             }
                         }
                     }
