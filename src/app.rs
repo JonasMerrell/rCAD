@@ -237,6 +237,8 @@ pub struct App {
     pub was_narrow: Option<bool>,
     /// A text box other than a dialog's had the keyboard at the end of the last frame.
     typing: bool,
+    /// The last undo step made by a drag: of what, when the button went down, the steps there were.
+    drag_step: Option<(egui::Id, f64, usize)>,
     /// The window title last sent.
     title: String,
     /// Model-check problem being pointed at in the viewport.
@@ -361,6 +363,7 @@ impl App {
             awaiting_sketch_plane: false,
             was_narrow: None,
             typing: false,
+            drag_step: None,
             title: String::new(),
             issue_focus: None,
             isolation: None,
@@ -461,6 +464,16 @@ impl App {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// `checkpoint` for something dragged with the pointer, which changes every frame: one step from
+    /// press to release.
+    fn drag_checkpoint(&mut self, ctx: &egui::Context, what: egui::Id) {
+        let press = ctx.input(|i| i.pointer.press_start_time());
+        if !same_drag(self.drag_step, what, press, self.undo.len()) {
+            self.checkpoint();
+        }
+        self.drag_step = press.map(|t| (what, t, self.undo.len()));
     }
 
     pub fn changed(&mut self) {
@@ -3050,6 +3063,11 @@ impl App {
 
     fn set_part(&mut self, id: doc::BodyId, f: impl FnOnce(&mut doc::PartProps)) {
         self.checkpoint();
+        self.set_part_props(id, f);
+    }
+
+    /// `set_part` without an undo step.
+    fn set_part_props(&mut self, id: doc::BodyId, f: impl FnOnce(&mut doc::PartProps)) {
         let key = doc::body_key(id);
         let mut p = self.doc.parts.get(&key).cloned().unwrap_or_default();
         let was_hidden = p.hidden;
@@ -3149,8 +3167,10 @@ impl App {
                 }
                 ui.menu_button("Appearance", |ui| {
                     let mut c = self.part_color(id);
-                    if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
-                        self.set_part(id, |p| p.color = Some([c.r(), c.g(), c.b()]));
+                    let was = c;
+                    if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) && c != was {
+                        self.drag_checkpoint(ui.ctx(), egui::Id::new(("part-color", id)));
+                        self.set_part_props(id, |p| p.color = Some([c.r(), c.g(), c.b()]));
                     }
                     ui.horizontal_wrapped(|ui| {
                         let cur = self.part_props(id).finish;
@@ -3241,7 +3261,7 @@ impl App {
             });
         }
         if !edits.is_empty() || del.is_some() {
-            self.checkpoint();
+            self.drag_checkpoint(ui.ctx(), egui::Id::new(("decal", edits.first().map(|e| e.0), del)));
             for (i, w, a) in edits {
                 self.doc.decals[i].width = w;
                 self.doc.decals[i].angle = a;
@@ -4613,6 +4633,12 @@ fn keys_taken(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some()
 }
 
+/// Whether a change belongs to the undo step `last` made: the same thing, the button held down since
+/// then, and no other step made or undone in between.
+fn same_drag(last: Option<(egui::Id, f64, usize)>, what: egui::Id, press: Option<f64>, steps: usize) -> bool {
+    press.is_some_and(|t| last == Some((what, t, steps)))
+}
+
 /// Give the window its title when it changed since the last one sent. The window can't be asked: on
 /// X11 it always says "", and each title sent draws another frame, so it would never come to rest.
 fn set_title(ctx: &egui::Context, last: &mut String, title: String) {
@@ -4957,6 +4983,19 @@ mod key_tests {
         // an open dropdown
         egui::Popup::open_id(&ctx, egui::Id::new("combo"));
         assert!(keys_taken(&ctx));
+    }
+
+    #[test]
+    fn a_drag_is_one_undo_step() {
+        let (a, b) = (egui::Id::new("a"), egui::Id::new("b"));
+        let last = Some((a, 2.5, 4));
+        assert!(same_drag(last, a, Some(2.5), 4));
+        // the first change, another press, a click or typed value, something else, an undo in between
+        assert!(!same_drag(None, a, Some(2.5), 4));
+        assert!(!same_drag(last, a, Some(3.0), 4));
+        assert!(!same_drag(last, a, None, 4));
+        assert!(!same_drag(last, b, Some(2.5), 4));
+        assert!(!same_drag(last, a, Some(2.5), 3));
     }
 
     #[test]
