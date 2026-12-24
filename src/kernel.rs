@@ -5280,6 +5280,8 @@ fn filleted_path(pts: &[DVec2], radii: &[f64]) -> R<(Vec<Seg>, Vec<f64>)> {
     let mut segs = vec![];
     let mut cur = pts[0];
     let mut angles = vec![];
+    // how much of the segment coming up the last bend has taken
+    let mut taken = 0.0;
     for i in 1..n - 1 {
         let (p, a, b) = (pts[i], pts[i - 1], pts[i + 1]);
         let u = (p - a).normalize();
@@ -5290,6 +5292,11 @@ fn filleted_path(pts: &[DVec2], radii: &[f64]) -> R<(Vec<Seg>, Vec<f64>)> {
         if d > (p - a).length() * 0.999 || d > (b - p).length() * 0.999 {
             return Err("a segment is too short for its bend".into());
         }
+        // (two bends may meet with nothing straight between them)
+        if taken + d > (p - a).length() + 1e-7 {
+            return Err(format!("a segment ({:.2} mm) is too short for the bends at both its ends, which take {:.2} mm of it", (p - a).length(), taken + d));
+        }
+        taken = d;
         let t1 = p - u * d;
         let t2 = p + v * d;
         segs.push(Seg::Line { a: cur, b: t1 });

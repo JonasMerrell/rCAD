@@ -194,3 +194,21 @@ fn a_tab_takes_the_thickness_of_its_own_part() {
         near(volumes(&r).iter().sum(), 800.0 + 3200.0 + 400.0);
     }
 }
+
+/// A segment has to hold the bends at both its ends; the part came out invalid with no volume.
+#[test]
+fn a_sheet_metal_segment_too_short_for_two_bends() {
+    let u = |w: f64| {
+        let mut doc = Document::default();
+        let (_, c) = chain(&mut doc, &[[0.0, 20.0], [0.0, 0.0], [w, 0.0], [w, 20.0]]);
+        add(&mut doc, "sheetMetal", json!({"profile": c, "thickness": "1", "radius": "3", "depth": "10", "op": "new"}));
+        build(&doc)
+    };
+    assert_eq!(last_error(&u(12.0)), None);
+    // just long enough: one half turn, inside radius 3, and 16 mm straight on each side
+    let r = u(8.0);
+    assert_eq!(last_error(&r), None);
+    near(volumes(&r)[0], (2.0 * 16.0 + std::f64::consts::PI * 3.5) * 10.0);
+    let r = u(6.0);
+    assert!(last_error(&r).unwrap().contains("too short for the bends at both its ends"), "{:?}", last_error(&r));
+}
