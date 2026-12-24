@@ -4150,7 +4150,6 @@ impl App {
                     _ => self.cur_studio,
                 };
                 self.ws.sims.push(crate::fea::Study { name: format!("Simulation {n}"), studio, ..Default::default() });
-                self.fea = Default::default();
                 self.switch_tab(Tab::Sim(n - 1));
             }
             #[cfg(feature = "pcb")]

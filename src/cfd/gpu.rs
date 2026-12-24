@@ -192,18 +192,15 @@ impl Gpu {
         let nb = t.bcells.len() as u32;
         let init_force: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, -1.0]; nb.max(1) as usize];
         let force = storage(&c, "cfd force", bytemuck::cast_slice(&init_force), wgpu::BufferUsages::COPY_SRC);
+        // more than the GPU has free (others may be using it) is an error here, not a panic
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let make_f = |label: &str| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: fbytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
-            for k in 0..Q {
-                let v = vec![feq(k, 1.0, u0) - W[k]; n as usize];
-                c.queue.write_buffer(&b, k as u64 * n * 4, bytemuck::cast_slice(&v));
-            }
-            b
+            })
         };
         let fa = make_f("cfd f A");
         let fb = make_f("cfd f B");
@@ -213,6 +210,15 @@ impl Gpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        if pollster::block_on(scope.pop()).is_some() {
+            return Err(format!("{} cells need {} MB, more than the GPU has free", n, (2 * fbytes + n * 16) >> 20));
+        }
+        for b in [&fa, &fb] {
+            for k in 0..Q {
+                let v = vec![feq(k, 1.0, u0) - W[k]; n as usize];
+                c.queue.write_buffer(b, k as u64 * n * 4, bytemuck::cast_slice(&v));
+            }
+        }
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lbm"), source: wgpu::ShaderSource::Wgsl(unrolled(STEP).into()) });
         let mmodule = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lbm moments"), source: wgpu::ShaderSource::Wgsl(MOMENTS.into()) });
