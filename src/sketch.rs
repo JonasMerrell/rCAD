@@ -657,6 +657,39 @@ impl Sketch {
         }
     }
 
+    /// Corners on line `l` that a sketch fillet cut off and kept for the length dimensions of its sides.
+    pub fn corners_on(&self, l: Id) -> Vec<Id> {
+        self.constraints
+            .iter()
+            .filter_map(|k| match *k {
+                Constraint::PointOnLine { p, l: on } if on == l && self.is_cut_corner(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `p` is the corner two lines had before an arc rounded it: a point of no curve, on two lines
+    /// that the same arc touches.
+    pub fn is_cut_corner(&self, p: Id) -> bool {
+        self.rounding_of(p).is_some()
+    }
+
+    /// The arc that rounds the cut-off corner `p`, if it is one.
+    fn rounding_of(&self, p: Id) -> Option<Id> {
+        let lines: Vec<Id> = self.constraints.iter().filter_map(|k| if let Constraint::PointOnLine { p: q, l } = *k { (q == p).then_some(l) } else { None }).collect();
+        let touching = |l: Id| {
+            self.constraints.iter().filter_map(move |k| match *k {
+                Constraint::Tangent { a, b, .. } if a == l => Some(b),
+                Constraint::Tangent { a, b, .. } if b == l => Some(a),
+                _ => None,
+            })
+        };
+        if lines.len() != 2 || self.curves.iter().any(|c| Self::curve_points(&c.geom).contains(&p)) {
+            return None;
+        }
+        touching(lines[0]).find(|a| touching(lines[1]).any(|b| b == *a) && matches!(self.curve(*a).map(|c| &c.geom), Some(Geom::Arc { .. })))
+    }
+
     /// Delete the given points/curves/constraints (by id / index) and anything depending on them.
     pub fn delete(&mut self, ids: &HashSet<Id>, constraint_idx: &HashSet<usize>) {
         let mut dead: HashSet<Id> = ids.clone();
@@ -673,6 +706,7 @@ impl Sketch {
             }
         }
         // endpoints/centres of deleted curves go too, unless another curve still uses them
+        let corners: Vec<Id> = self.points.iter().map(|p| p.id).filter(|p| self.is_cut_corner(*p)).collect();
         let freed: HashSet<Id> = self.curves.iter().filter(|c| dead.contains(&c.id)).flat_map(|c| Self::curve_points(&c.geom)).collect();
         self.curves.retain(|c| !dead.contains(&c.id));
         let used: HashSet<Id> = self.curves.iter().flat_map(|c| Self::curve_points(&c.geom)).collect();
@@ -684,6 +718,17 @@ impl Sketch {
             i += 1;
             keep
         });
+        // a rounded corner that lost both its sides goes too, and one that lost a side and gives no size
+        let stray: HashSet<Id> = corners
+            .into_iter()
+            .filter(|p| {
+                let on: Vec<&Constraint> = self.constraints.iter().filter(|k| k.refs().contains(p)).collect();
+                let sides = on.iter().filter(|k| matches!(k, Constraint::PointOnLine { .. })).count();
+                sides == 0 || (sides == 1 && on.len() == 1)
+            })
+            .collect();
+        self.points.retain(|p| !stray.contains(&p.id));
+        self.constraints.retain(|k| !k.refs().iter().any(|r| stray.contains(r)));
         let points: HashSet<Id> = self.points.iter().map(|p| p.id).collect();
         self.texts.retain(|t| points.contains(&t.anchor));
     }
@@ -692,7 +737,49 @@ impl Sketch {
 
     /// Solve all constraints, keeping the points in `hold` (e.g. the dragged one) as still as possible.
     pub fn solve(&mut self, env: &Env, hold: &[Id]) -> SolveStatus {
+        self.solve_keeping_rounds(env, hold);
         self.solve_without(env, hold, &[])
+    }
+
+    /// Where a side is dimensioned to its cut-off corner, a new length would move the corner and leave the
+    /// rounding's free ends behind: the nearest solution, but with a far bigger radius. So first try with
+    /// the radius of each rounding as it is, unless something else sets it or it is being dragged. (Those
+    /// at the sketch's other corners too: the sides they join move as well.) Does nothing in a sketch with
+    /// no such corner, or when it can't be done.
+    fn solve_keeping_rounds(&mut self, env: &Env, hold: &[Id]) {
+        if !self.constraints.iter().any(|k| matches!(*k, Constraint::PointOnLine { p, .. } if self.is_cut_corner(p))) {
+            return;
+        }
+        // arcs that touch two lines which aren't parallel (as a slot's are)
+        let mut touched: HashMap<Id, Vec<DVec2>> = HashMap::new();
+        for k in &self.constraints {
+            let Constraint::Tangent { a, b, .. } = *k else { continue };
+            for (l, arc) in [(a, b), (b, a)] {
+                if let (Some(Geom::Line { a: p, b: q }), Some(Geom::Arc { .. })) = (self.curve(l).map(|c| &c.geom), self.curve(arc).map(|c| &c.geom)) {
+                    touched.entry(arc).or_default().push((self.pv(*q) - self.pv(*p)).normalize_or_zero());
+                }
+            }
+        }
+        let mut arcs: Vec<Id> = touched.into_iter().filter(|(_, d)| d.len() == 2 && d[0].perp_dot(d[1]).abs() > 1e-3).map(|x| x.0).collect();
+        arcs.sort_unstable();
+        arcs.retain(|a| {
+            let set = self.constraints.iter().any(|k| !matches!(k, Constraint::Tangent { .. }) && k.refs().contains(a) && !k.dim().is_some_and(|d| d.driven));
+            let ends = self.curve(*a).map(|c| Self::curve_points(&c.geom)).unwrap_or_default();
+            !set && !ends.iter().any(|p| hold.contains(p))
+        });
+        if arcs.is_empty() {
+            return;
+        }
+        let mut with = self.clone();
+        for c in arcs {
+            let as_is = Constraint::Radius { c, dim: Dim::new("", [0.0; 2]) };
+            let Some(r) = self.measure(&as_is).filter(|r| *r > 0.0) else { continue };
+            with.constraints.push(Constraint::Radius { c, dim: Dim::new(format!("{r} mm"), [0.0; 2]) });
+        }
+        if with.solve_without(env, hold, &[]).ok {
+            self.points = with.points;
+            self.curves = with.curves;
+        }
     }
 
     /// Solve with the constraints at the indices in `skip` left out.
