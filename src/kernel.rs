@@ -323,6 +323,22 @@ thread_local! {
 /// too long (rather than crashing), with the time limit in seconds (set by the worker).
 pub static SLOW: std::sync::Mutex<(Vec<FeatId>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Features that crashed the kernel or never finished, with the `worker::fingerprint` they did so with (set
+/// by the worker). Exports, queries, drawings and interference checks build the parts too, and skip them as
+/// the rebuild does.
+pub static KNOWN_BAD: std::sync::Mutex<Vec<(FeatId, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn known_bad(doc: &Document) -> Vec<FeatId> {
+    let list = KNOWN_BAD.lock().map(|l| l.clone()).unwrap_or_default();
+    let mut skip: Vec<FeatId> = vec![];
+    for (f, h) in list {
+        if !skip.contains(&f) && crate::worker::fingerprint(doc, f) == Some(h) {
+            skip.push(f);
+        }
+    }
+    skip
+}
+
 thread_local! {
     static DERIVE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -2151,7 +2167,7 @@ fn derived_from(doc: &Document) -> Vec<usize> {
 /// `doc` with the frames and references its build `out` found stored back in it, as the editor and the
 /// agent interface do after every rebuild: the same geometry, so what was built is kept under this
 /// document's hashes too (the next step, export or check is asked for with it).
-fn stored_back(doc: &Document, out: &RebuildResult) -> Document {
+pub(crate) fn stored_back(doc: &Document, out: &RebuildResult) -> Document {
     let mut d = doc.clone();
     for f in &mut d.features {
         if let (Op::Sketch { frame, .. }, Some(fr)) = (&mut f.op, out.frames.get(&f.id)) {
@@ -2397,6 +2413,10 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     // bodies that are the same shapes as in the last rebuild (a resumed rebuild keeps them) keep their meshes
     // the features are done: what follows (meshing, checking) is not any one feature's
     progress(0);
+    // tests of a crash there
+    if std::env::var_os("RCAD_TEST_CRASH_MESHING").is_some() && !m.bodies.is_empty() {
+        std::process::abort();
+    }
     let mut last = if resume { take_meshes(&hashes) } else { Meshes::default() };
     // the faces named the same in both rebuilds: those of the features they have in common
     let common = last.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count().min(last.named_after.len()).min(named_after.len());
@@ -2515,12 +2535,13 @@ fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId
     // a studio derived from another that itself derives from others can come out differently by how deep
     // that goes (see Op::Derived), so what is built for it there isn't kept
     let nested = DERIVE_DEPTH.with(|d| d.get()) > 0 && crate::build_cache::derives(doc);
+    let skip = known_bad(doc);
     if !resume_enabled() || nested {
-        let (m, _) = run_features(doc, &[], None, &mut out, &mut |_| ());
+        let (m, _) = run_features(doc, &skip, None, &mut out, &mut |_| ());
         return (m.bodies, out.features, m.frames);
     }
-    let hashes = feature_hashes(doc, &[]);
-    let (m, steps) = run_features(doc, &[], Some(&hashes), &mut out, &mut |_| ());
+    let hashes = feature_hashes(doc, &skip);
+    let (m, steps) = run_features(doc, &skip, Some(&hashes), &mut out, &mut |_| ());
     keep_steps(steps);
     let own = |s: &Shape| {
         // (faceted imports are shared between builds as it is, with their exact triangles)

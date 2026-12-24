@@ -622,6 +622,40 @@ fn a_feature_that_never_finishes_is_stopped() {
     assert_eq!(lines[6]["result"]["parts"].as_array().unwrap().len(), 1);
 }
 
+/// What builds the parts after that (an export, a query, a drawing) skips the feature too: each ran into it
+/// again and waited for the kernel's own time limit.
+#[test]
+fn exports_and_queries_skip_a_feature_that_never_finishes() {
+    let dir = scratch("stall-export");
+    stall_script(&dir);
+    let mut steps: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("stall.json")).unwrap()).unwrap();
+    steps.push(json!({"tool": "mass_properties", "args": {}}));
+    steps.push(json!({"tool": "export", "args": {"format": "step", "path": "s.step"}}));
+    steps.push(json!({"tool": "export_drawing", "args": {"path": "d.pdf"}}));
+    std::fs::write(dir.join("stall.json"), Value::Array(steps).to_string()).unwrap();
+    let env = [("RCAD_TEST_STALL_FEATURE", "Stuck"), ("RCAD_FEATURE_TIMEOUT", "2"), ("RCAD_KERNEL_TIMEOUT", "15")];
+    let (_, lines) = run_within(&dir, &["stall.json"], &env, 120);
+    assert_eq!(lines.len(), 10);
+    for l in &lines[7..] {
+        assert!(l.get("error").is_none(), "{l}");
+    }
+}
+
+/// A crash while the finished parts are meshed is tried once more, then reported: the kernel was started
+/// again and again until it was given up for good.
+#[cfg(unix)]
+#[test]
+fn a_crash_while_meshing_is_reported() {
+    let dir = scratch("mesh-crash");
+    stall_script(&dir);
+    let (code, lines) = run_within(&dir, &["stall.json"], &[("RCAD_TEST_CRASH_MESHING", "1")], 120);
+    assert_eq!(code, Some(1));
+    let e = lines[3]["error"].as_str().unwrap();
+    assert!(e.contains("crashed while meshing the parts"), "{e}");
+    // still going after it
+    assert_eq!(lines.len(), 7);
+}
+
 /// The kernel worker ends with the program that started it, also when that is killed outright in the
 /// middle of a feature (it used to go on at full speed with nobody waiting).
 #[cfg(target_os = "linux")]
