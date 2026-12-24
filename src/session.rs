@@ -175,13 +175,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     // through a symlink to the file it points at
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // a short name of its own: the file's name may be as long as a name can be
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = path.with_file_name(format!(".rcad-{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        // the file keeps who may read and write it
+        if let Ok(m) = std::fs::metadata(&path) {
+            let _ = std::fs::set_permissions(&tmp, m.permissions());
+        }
         std::fs::rename(&tmp, &path)
     })();
     if res.is_err() {
@@ -1262,6 +1267,16 @@ mod tests {
         // a failed write leaves the original alone
         assert!(write_atomic(&dir.join("missing").join("x.json"), b"x").is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        // a name as long as names can be (80 CJK letters and .json) saves too
+        write_atomic(&dir.join(format!("{}.json", "部".repeat(80))), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // a private file stays private
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            write_atomic(&p, b"newer").unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
