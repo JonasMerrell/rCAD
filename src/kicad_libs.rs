@@ -768,14 +768,18 @@ pub fn load_symbol(root: &Root, ix: &Index, s: &SymEntry) -> Result<LibSymbol, S
 
 /// The footprint `lib:name` from the library.
 pub fn load_footprint(root: &Root, f: &FpEntry) -> Result<Footprint, String> {
+    load_footprint_notes(root, f, &mut vec![])
+}
+
+/// `load_footprint`, with what of it could not be taken over (locating holes, slots) in `notes`.
+fn load_footprint_notes(root: &Root, f: &FpEntry, notes: &mut Vec<String>) -> Result<Footprint, String> {
     let dir = match (f.lib == DK_FOOTPRINTS).then(digikey_dir).flatten() {
         Some(d) => d,
         None => root.footprints.clone(),
     };
     let path = dir.join(format!("{}.pretty", f.lib)).join(format!("{}.kicad_mod", f.name));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut notes = vec![];
-    let mut fp = pcb_kicad::footprint(&pcb_kicad::parse(&text)?, &mut notes)?;
+    let mut fp = pcb_kicad::footprint(&pcb_kicad::parse(&text)?, notes)?;
     fp.source = if f.lib == DK_FOOTPRINTS { DK_CREDIT.into() } else { CREDIT.into() };
     Ok(fp)
 }
@@ -800,7 +804,7 @@ pub fn add_symbol(pcb: &mut crate::pcb::Pcb, key: &str, fp: &str) -> Result<Vec<
     let mut im = pcb_kicad::Imported::default();
     if !want.is_empty() {
         match find_footprint(&ix, &want) {
-            Some(f) => im.footprints.push(load_footprint(&root, f)?),
+            Some(f) => im.footprints.push(load_footprint_notes(&root, f, &mut im.notes)?),
             None => im.notes.push(format!("footprint {want} is not in the KiCad libraries")),
         }
     }
@@ -812,12 +816,14 @@ pub fn add_symbol(pcb: &mut crate::pcb::Pcb, key: &str, fp: &str) -> Result<Vec<
     Ok(pcb_kicad::add_to(pcb, im))
 }
 
-/// Give part `i` footprint `fp` ("Lib:Name") from the KiCad libraries.
-pub fn set_footprint(pcb: &mut crate::pcb::Pcb, i: usize, fp: &str) -> Result<String, String> {
+/// Give part `i` footprint `fp` ("Lib:Name") from the KiCad libraries. Returns its name here and
+/// notes on what of it could not be taken over.
+pub fn set_footprint(pcb: &mut crate::pcb::Pcb, i: usize, fp: &str) -> Result<(String, Vec<String>), String> {
     let root = root().ok_or("the KiCad libraries aren't downloaded yet")?;
     let ix = index().ok_or("the KiCad libraries aren't indexed yet")?;
     let f = find_footprint(&ix, fp).ok_or_else(|| format!("no footprint {fp} in the KiCad libraries"))?;
-    let mut footprint = load_footprint(&root, f)?;
+    let mut notes = vec![];
+    let mut footprint = load_footprint_notes(&root, f, &mut notes)?;
     if pcb_lib::is_builtin_footprint(&footprint.name) {
         footprint.name = format!("{}_KiCad", footprint.name);
     }
@@ -827,7 +833,7 @@ pub fn set_footprint(pcb: &mut crate::pcb::Pcb, i: usize, fp: &str) -> Result<St
     pcb.footprints.push(footprint);
     let part = pcb.parts.get_mut(i).ok_or("no such part")?;
     part.footprint = name.clone();
-    Ok(name)
+    Ok((name, notes))
 }
 
 // ---------------------------------------------------------------- 3D models
@@ -907,6 +913,23 @@ mod tests {
         let f = search_footprints(&ix, "0603", &["Resistor_SMD:R_*".into()], Some(2), 10);
         assert_eq!(f.len(), 1);
         assert!(search_footprints(&ix, "", &["R_*".into()], Some(3), 10).is_empty());
+    }
+
+    #[test]
+    fn a_library_footprint_says_what_was_left_out() {
+        let dir = std::env::temp_dir().join(format!("rcad-kicad-notes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Jack.pretty")).unwrap();
+        let text = r#"(footprint "Jack" (layer "F.Cu")
+  (pad "1" thru_hole oval (at 0 0) (size 2 3.5) (drill oval 1 2.5) (layers "*.Cu" "*.Mask"))
+  (pad "" np_thru_hole circle (at 5 0) (size 2 2) (drill 2) (layers "*.Cu" "*.Mask")))"#;
+        std::fs::write(dir.join("Jack.pretty/Jack.kicad_mod"), text).unwrap();
+        let root = Root { label: String::new(), symbols: dir.clone(), footprints: dir.clone(), models: None };
+        let f = FpEntry { lib: "Jack".into(), name: "Jack".into(), ..Default::default() };
+        let mut notes = vec![];
+        let fp = load_footprint_notes(&root, &f, &mut notes);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fp.unwrap().pads.len(), 1);
+        assert!(notes.iter().any(|n| n.contains("non-plated")) && notes.iter().any(|n| n.contains("slotted")), "{notes:?}");
     }
 
     #[test]

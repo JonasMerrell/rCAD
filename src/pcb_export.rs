@@ -1027,6 +1027,7 @@ pub fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
 /// Write the fabrication outputs. A `.zip` path gets the Gerbers and drill files in one archive
 /// (with the BOM and pick-and-place CSVs beside it); any other path is a folder for every file.
 pub fn export(p: &Pcb, path: &std::path::Path) -> Result<Vec<String>, String> {
+    p.check_footprints()?;
     let files: Vec<(String, Vec<u8>)> = gerbers(p).into_iter().map(|(n, s)| (n, s.into_bytes())).collect();
     let bom = bom_csv(p).into_bytes();
     let cpl = cpl_csv(p).into_bytes();

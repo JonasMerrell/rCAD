@@ -802,9 +802,12 @@ fn eval(dev: &Dev, v: &[f64], mem: &mut Mem, on: bool, limit: bool) -> Lin {
             let pos = (f + r) / 2.0;
             let dpos = (1.0 + f / r) / 2.0;
             // quiescent current from in to ref, fading out without input
-            let q = ((vin - vref) / 0.3).tanh();
+            // (straight on below zero: flat on both sides, Newton would jump from one to the other
+            // for good when the input is fed through more than a few hundred ohms)
+            let u = (vin - vref) / 0.3;
+            let (q, dq) = if u < 0.0 && m.iq > 0.0 { (u, 1.0) } else { (u.tanh(), 1.0 - u.tanh() * u.tanh()) };
             let iq = m.iq * q;
-            let diq = m.iq * (1.0 - q * q) / 0.3;
+            let diq = m.iq * dq / 0.3;
             let mut l = Lin::new(v.to_vec());
             l.i[2] = f;
             l.i[1] = -pos - iq;

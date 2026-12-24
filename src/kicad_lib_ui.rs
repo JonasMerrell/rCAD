@@ -537,9 +537,10 @@ fn act(app: &mut App, a: Action) {
                 }
             });
             match res {
-                Ok(name) => {
+                Ok((name, notes)) => {
                     app.pcb.kicad.open = false;
-                    app.flash_info(format!("Footprint {name}"), Some(Duration::from_secs(3)));
+                    let secs = if notes.is_empty() { 3 } else { 8 };
+                    app.flash_info([vec![format!("Footprint {name}")], notes].concat().join(" · "), Some(Duration::from_secs(secs)));
                 }
                 Err(e) => app.flash(format!("Could not use {fp}: {e}"), ToastKind::Error),
             }

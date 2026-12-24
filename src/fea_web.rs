@@ -203,3 +203,18 @@ pub fn page(study: &Study, o: &Outcome) -> Result<String, String> {
     let data = format!("window.SIM = {}; window.BLOB64 = \"{b64}\";", serde_json::to_string(&sim).map_err(|e| e.to_string())?.replace("</", "<\\/"));
     Ok(TEMPLATE.replacen("__TITLE__", &html_escape(&title), 1).replacen("/*__DATA__*/", &data, 1))
 }
+
+#[cfg(test)]
+mod tests {
+    /// The page's numbers keep the zeros of whole values (250 MPa read "25"). Needs node; skipped without it.
+    #[test]
+    fn numbers_on_the_page_keep_their_zeros() {
+        let line = super::TEMPLATE.lines().find(|l| l.starts_with("const sig = ")).expect("the page's number format");
+        let js = format!("{line} console.log([100, 250, 12.5, 0.1, 205.4, 1234, -120, 0].map(sig).join(' '))");
+        let Ok(o) = std::process::Command::new("node").args(["-e", &js]).output() else {
+            eprintln!("no node: skipped");
+            return;
+        };
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "100 250 12.5 0.1 205 1234 -120 0");
+    }
+}

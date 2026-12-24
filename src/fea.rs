@@ -605,6 +605,29 @@ impl Input {
         best.map(|b| b.1)
     }
 
+    /// How far the surface is from `p` along the unit direction `d`, if within `most`: the nearest place
+    /// that way where a part is entered (`enter`) or left. A face `p` lies on, looked out of (or into the
+    /// part from), doesn't count.
+    fn next_surface(&self, p: DVec3, d: DVec3, most: f64, enter: bool) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for t in &self.tris {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]);
+            let along = n.dot(d);
+            if along.abs() < 1e-9 * n.length() || (along < 0.0) != enter {
+                continue;
+            }
+            let x = (t[0] - p).dot(n) / along;
+            if x > most || x < -1e-3 || best.is_some_and(|b| x >= b) {
+                continue;
+            }
+            let q = p + d * x;
+            if (0..3).all(|i| (t[(i + 1) % 3] - t[i]).cross(q - t[i]).dot(n) >= -1e-9 * n.length_squared()) {
+                best = Some(x.max(0.0));
+            }
+        }
+        best
+    }
+
     /// The element size the mesher uses for `size`: no smaller than 1/400 of the parts' largest side.
     pub fn used_size(&self, size: f64) -> f64 {
         let (lo, hi) = self.bounds();
@@ -638,6 +661,8 @@ impl Input {
         // ~1200 lattice cells inside the parts (some 15 000 elements), but at least 3 across the thinnest box side
         let h = (vol.max(1e-9) / 1200.0).cbrt();
         let h = h.min(ext.min_element().max(1e-6) / 3.0);
+        // a hollow part's walls are thinner than its box: elements larger than them leave holes, or nothing
+        let h = h.min((self.thickness() * vol.cbrt()).max(1e-6));
         // holes and fillets want a few elements around them
         let h = match self.min_radius.filter(|_| !refine) {
             Some(r) => h.min(r / 2.0).max(ext.max_element() / 60.0).min(h),
@@ -688,6 +713,9 @@ pub struct Outcome {
     /// Static runs with printed parts: the factor of safety of the walls (the infill's when nothing is
     /// wall) and of the infill.
     pub safety: Option<(f64, f64)>,
+    /// Static runs with bonded parts of several materials: how close each node comes to failing one of the
+    /// materials there (1 = at its strength). Empty: worked out from the stresses.
+    pub failure: Vec<f64>,
     pub solution: Solution,
     pub warnings: Vec<String>,
     pub mass: f64,
@@ -827,11 +855,136 @@ pub fn estimate_cost(study: &Study, thickness: f64, nodes: f64, meshed: bool) ->
     Cost { dof: n, bytes, secs }
 }
 
+/// Memory free on this computer in bytes, swap included (Linux; None where it isn't known).
+pub fn free_memory() -> Option<f64> {
+    let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().next()?.parse::<f64>().ok());
+    Some((kb("MemAvailable:")? + kb("SwapFree:").unwrap_or(0.0)) * 1024.0)
+}
+
+/// Refuse a solve that can't fit in the `free` memory, before it takes the whole computer down with it.
+/// `slack`: how many times too high the estimate may be.
+fn check_memory(cost: &Cost, slack: f64, free: Option<f64>, size: f64) -> Result<(), String> {
+    match free {
+        Some(f) if cost.bytes / slack > f => {
+            // the unknowns go with 1 / size³ and the memory with their 1.47th power
+            let fits = size * (cost.bytes / f).powf(1.0 / (3.0 * 1.47)) * 1.1;
+            Err(format!(
+                "Not enough memory: about {:.1} million unknowns need some {:.0} GB and {:.1} GB is free. Use an element size of about {} mm, or refine less",
+                cost.dof / 1e6,
+                cost.bytes / 1e9,
+                f / 1e9,
+                crate::expr::trim(nice(fits), 3)
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Where the mesh misses faces of the parts because something there is thinner than its elements: a gap or
+/// slit it closes up (joining its sides) or a wall it leaves holes in.
+fn missed_warning(input: &Input, mesh: &Mesh) -> Option<String> {
+    let h = mesh.size;
+    if !(h > 0.0) {
+        return None;
+    }
+    let mut meshed: std::collections::HashMap<u32, f64> = Default::default();
+    for (f, cad) in &mesh.faces {
+        let p = |i: usize| mesh.nodes[f[i] as usize];
+        *meshed.entry(*cad).or_default() += (p(1) - p(0)).cross(p(2) - p(0)).length() / 2.0;
+    }
+    let mut cad: std::collections::BTreeMap<u32, (f64, Vec<usize>)> = Default::default();
+    for (i, (t, f)) in input.tris.iter().zip(&input.face).enumerate() {
+        let c = cad.entry(*f).or_default();
+        c.0 += (t[1] - t[0]).cross(t[2] - t[0]).length() / 2.0;
+        c.1.push(i);
+    }
+    let (mut gap, mut wall): (Option<(f64, DVec3)>, Option<(f64, DVec3)>) = (None, None);
+    for (f, (area, tris)) in &cad {
+        if *area < 4.0 * h * h || meshed.get(f).copied().unwrap_or(0.0) > 0.5 * area {
+            continue;
+        }
+        // look both ways from points spread over the face
+        let (mut n, mut gaps, mut walls) = (0, vec![], vec![]);
+        for ti in tris.iter().step_by(tris.len().div_ceil(16)) {
+            let t = &input.tris[*ti];
+            let d = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+            for l in [[0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]] {
+                let p = t[0] * l[0] + t[1] * l[1] + t[2] * l[2];
+                n += 1;
+                match input.next_surface(p, d, h, true) {
+                    // parts touching here are bonded: nothing is missed
+                    Some(x) if x < 1e-2 => {
+                        n -= 1;
+                        continue;
+                    }
+                    Some(x) => gaps.push((x, p)),
+                    None => {}
+                }
+                walls.extend(input.next_surface(p, -d, h, false).map(|x| (x, p)));
+            }
+        }
+        let mid = |v: &mut Vec<(f64, DVec3)>| {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (2 * v.len() > n).then(|| v[v.len() / 2])
+        };
+        let narrower = |a: Option<(f64, DVec3)>, b: Option<(f64, DVec3)>| [a, b].into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0));
+        gap = narrower(gap, mid(&mut gaps));
+        wall = narrower(wall, mid(&mut walls));
+    }
+    let at = |p: DVec3| format!("({:.1}, {:.1}, {:.1})", p.x, p.y, p.z);
+    let size = crate::expr::trim(h, 3);
+    // parts so small or thin that nothing of them was meshed
+    let mut parts: std::collections::BTreeMap<u32, (bool, DVec3, DVec3)> = Default::default();
+    for ((t, f), b) in input.tris.iter().zip(&input.face).zip(&input.body) {
+        let e = parts.entry(*b).or_insert((false, t[0], t[0]));
+        e.0 |= meshed.contains_key(f);
+        t.iter().for_each(|p| (e.1, e.2) = (e.1.min(*p), e.2.max(*p)));
+    }
+    let gone: Vec<String> = parts.values().filter(|p| !p.0).map(|p| at((p.1 + p.2) / 2.0)).collect();
+    if !gone.is_empty() {
+        return Some(format!("Too small or thin for the element size ({size} mm), so left out of the mesh: the part at {}. Use a smaller element size", gone.join(" and at ")));
+    }
+    let gap = gap.map(|(d, p)| {
+        format!(
+            "The gap at {} is about {} mm wide, narrower than the elements ({size} mm): the mesh closes it, so its sides are joined and the result is too stiff there. Use an element size (or a mesh control on its faces) of {} mm or less",
+            at(p),
+            crate::expr::trim(d, 2),
+            crate::expr::trim(nice(d * 0.8), 3)
+        )
+    });
+    let wall = wall.map(|(d, p)| {
+        format!(
+            "The wall at {} is about {} mm thick, thinner than the elements ({size} mm): the mesh has holes in it. Use an element size of {} mm or less",
+            at(p),
+            crate::expr::trim(d, 2),
+            crate::expr::trim(nice(d * 0.8), 3)
+        )
+    });
+    match (gap, wall) {
+        (Some(a), Some(b)) => Some(format!("{a}. {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Mesh the study's parts: as one when they share a material, part by part (bonded) when they don't.
 pub fn mesh_input(study: &Study, input: &Input, size: f64, cancel: &dyn Fn() -> bool) -> Result<Mesh, String> {
     let surf = Surface::new(input.tris.clone(), input.face.clone(), input.body.clone());
     let sz = sizing(study, input, size);
-    if mixed(study, input) { crate::fea_mesh::mesh_parts(&surf, size, &sz, cancel) } else { crate::fea_mesh::mesh(&surf, size, &sz, cancel) }
+    let m = if mixed(study, input) { crate::fea_mesh::mesh_parts(&surf, size, &sz, cancel) } else { crate::fea_mesh::mesh(&surf, size, &sz, cancel) };
+    m.map_err(|e| {
+        if !e.starts_with("The mesh is empty") {
+            return e;
+        }
+        let vol: f64 = input.tris.iter().map(|t| t[0].dot(t[1].cross(t[2])) / 6.0).sum::<f64>().abs();
+        let wall = input.thickness() * vol.cbrt();
+        format!(
+            "The mesh is empty: the walls are about {} mm thick on average, thinner than the elements ({} mm). Use an element size of {} mm or less",
+            crate::expr::trim(wall, 2),
+            crate::expr::trim(size, 3),
+            crate::expr::trim(nice(wall.min(size * 0.8)), 3)
+        )
+    })
 }
 
 /// Mesh the parts (or reuse `mesh`) and solve the study.
@@ -843,9 +996,14 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
         return Err("No parts to analyse".into());
     }
     let size = study.element_size(input);
+    let simple = study.mode == SimMode::Simple;
     let mesh = match mesh {
         Some(m) => m,
         None => {
+            if simple {
+                // before meshing the node count is a rough guess: only stop what is far too much
+                check_memory(&estimate_cost(study, input.thickness(), estimate_nodes(study, input, size), false), 3.0, free_memory(), size)?;
+            }
             progress("Meshing", 0.0);
             Arc::new(mesh_input(study, input, size, cancel)?)
         }
@@ -854,6 +1012,11 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
     if mesh.size > size * 1.001 {
         warnings.push(format!("Element size {} mm is too small for parts this big: used {} mm", crate::expr::trim(size, 4), crate::expr::trim(mesh.size, 4)));
     }
+    if simple {
+        check_memory(&estimate_cost(study, input.thickness(), mesh.nodes.len() as f64, true), 1.4, free_memory(), size)?;
+    }
+    let missed = missed_warning(input, &mesh);
+    warnings.extend(missed.clone());
     if study.mode == SimMode::Advanced {
         if let Some(w) = hole_warning(input, &mesh) {
             warnings.push(w);
@@ -1054,6 +1217,15 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
     let solution = match study.analysis {
         Analysis::Flow => unreachable!("flow studies return before meshing"),
         Analysis::Static => {
+            if let Some((p, held)) = crate::fea_solve::loose_part(&problem) {
+                let at = format!("({:.1}, {:.1}, {:.1})", p.x, p.y, p.z);
+                let why = if held {
+                    format!("The supports don't hold the model fully: the part around {at} can still slide or turn as a whole. Add supports")
+                } else {
+                    format!("Nothing holds the part around {at}: it has no support and doesn't touch a part that is held (only parts that touch are bonded). Add a support, make the parts touch, or leave it out of the study")
+                };
+                return Err(missed.map_or(why.clone(), |m| format!("{why}. {m}")));
+            }
             progress("Solving", 0.3);
             let r = crate::fea_solve::static_solve(&problem, cancel)?;
             progress("Stresses", 0.9);
@@ -1073,7 +1245,7 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
             if printed {
                 let (w, c, _) = shell_core_failure(&mesh, &mat, &body_mats, &shell, &r.u);
                 warnings.extend(printed_warning((w, None), (c, None)));
-            } else if let Some(w) = yield_warning(&mesh, &mat, &body_mats, &stress, None) {
+            } else if let Some(w) = yield_warning(&mesh, &mat, &body_mats, &r.u, &stress, None) {
                 warnings.push(w);
             }
             Solution::Static { u: r.u, stress, reactions }
@@ -1108,7 +1280,7 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
     // the largest stress over a time history, and when
     let peak_stress = match &solution {
         Solution::Transient(t) => {
-            let mut best: Option<(f64, f64, Vec<[f32; 6]>)> = None;
+            let mut best: Option<(f64, f64, Vec<[f32; 6]>, &Vec<f64>)> = None;
             // printed parts: the walls' and the infill's worst moments, which need not be the moment of
             // the largest von Mises stress (tension across the layers fails them first)
             let (mut walls, mut core) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64));
@@ -1119,7 +1291,7 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
                 let s = crate::fea_solve::nodal_stress(&mesh, &mat, &body_mats, u);
                 let vm = s.iter().map(crate::fea_solve::von_mises).fold(0.0f32, f32::max) as f64;
                 if best.as_ref().is_none_or(|b| vm > b.0) {
-                    best = Some((vm, *tt, s));
+                    best = Some((vm, *tt, s, u));
                 }
                 if printed {
                     let (w, c, _) = shell_core_failure(&mesh, &mat, &body_mats, &shell, u);
@@ -1134,9 +1306,9 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
             if printed {
                 warnings.extend(printed_warning((walls.0, Some(walls.1)), (core.0, Some(core.1))));
             }
-            best.map(|(vm, tt, s)| {
+            best.map(|(vm, tt, s, u)| {
                 if !printed {
-                    warnings.extend(yield_warning(&mesh, &mat, &body_mats, &s, Some(tt)));
+                    warnings.extend(yield_warning(&mesh, &mat, &body_mats, u, &s, Some(tt)));
                 }
                 (vm, tt)
             })
@@ -1154,7 +1326,11 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
         }
         _ => None,
     };
-    Ok(Outcome { mesh, material, mat, body_mats, printed, safety, solution, warnings, mass, peak_stress })
+    let failure = match &solution {
+        Solution::Static { u, .. } if !printed => crate::fea_solve::material_failure(&mesh, &mat, &body_mats, u).unwrap_or_default().into_iter().map(|f| f.0).collect(),
+        _ => vec![],
+    };
+    Ok(Outcome { mesh, material, mat, body_mats, printed, safety, failure, solution, warnings, mass, peak_stress })
 }
 
 /// Reaction force of each support. Every node's reaction is counted once: a Fixed support takes all of it
@@ -1188,12 +1364,18 @@ fn reactions(mesh: &Mesh, mat: &Elastic, body_mats: &[Elastic], u: &[f64], force
 }
 
 /// How close each node's stress comes to failing its material (1 = at its strength; the factor of
-/// safety is its inverse): the averaged nodal stress against the weakest material around the node, or
-/// with displacements `u` (3D-printed parts, whose walls and infill differ widely in stiffness) each
-/// element's own stress against its own material, averaged at each node (`fea_solve::element_failure`).
-pub fn node_failure(mesh: &Mesh, mat: &Elastic, body_mats: &[Elastic], u: Option<&[f64]>, stress: &[[f32; 6]]) -> Vec<f64> {
-    if let Some(u) = u {
-        return crate::fea_solve::element_failure(mesh, mat, body_mats, u);
+/// safety is its inverse) under displacements `u`: the averaged nodal stress against the material, each
+/// material by its own stress where parts of different ones are bonded; for 3D-`printed` parts, whose walls
+/// and infill differ widely in stiffness, each element's own stress against its own material, averaged at
+/// each node (`fea_solve::element_failure`).
+fn node_failure(mesh: &Mesh, mat: &Elastic, body_mats: &[Elastic], printed: bool, u: &[f64], stress: &[[f32; 6]]) -> Vec<f64> {
+    if u.len() == 3 * mesh.nodes.len() {
+        if printed {
+            return crate::fea_solve::element_failure(mesh, mat, body_mats, u);
+        }
+        if let Some(f) = crate::fea_solve::material_failure(mesh, mat, body_mats, u) {
+            return f.into_iter().map(|x| x.0).collect();
+        }
     }
     let mut out = vec![f64::NEG_INFINITY; mesh.nodes.len()];
     for (ei, t) in mesh.tets.iter().enumerate() {
@@ -1210,7 +1392,10 @@ pub fn node_failure(mesh: &Mesh, mat: &Elastic, body_mats: &[Elastic], u: Option
 
 /// Factor of safety at each node (see `node_failure`) for displacements `u` and their nodal stresses.
 pub fn node_safety(o: &Outcome, u: &[f64], stress: &[[f32; 6]]) -> Vec<f64> {
-    node_failure(&o.mesh, &o.mat, &o.body_mats, o.printed.then_some(u), stress).iter().map(|f| 1.0 / f.max(1e-12)).collect()
+    if !o.failure.is_empty() && matches!(&o.solution, Solution::Static { .. }) {
+        return o.failure.iter().map(|f| 1.0 / f.max(1e-12)).collect();
+    }
+    node_failure(&o.mesh, &o.mat, &o.body_mats, o.printed, u, stress).iter().map(|f| 1.0 / f.max(1e-12)).collect()
 }
 
 /// The largest nodal failure index in the walls (nodes whose elements are mostly shell) and in the infill,
@@ -1255,13 +1440,17 @@ fn printed_warning(w: (f64, Option<f64>), c: (f64, Option<f64>)) -> Vec<String> 
 }
 
 /// A warning when the stress somewhere passes the material's strength (at time `at` of a time history).
-fn yield_warning(mesh: &Mesh, mat: &Elastic, body_mats: &[Elastic], stress: &[[f32; 6]], at: Option<f64>) -> Option<String> {
-    let fi = node_failure(mesh, mat, body_mats, None, stress);
+fn yield_warning(mesh: &Mesh, mat: &Elastic, body_mats: &[Elastic], u: &[f64], stress: &[[f32; 6]], at: Option<f64>) -> Option<String> {
+    let by_material = crate::fea_solve::material_failure(mesh, mat, body_mats, u);
+    let fi: Vec<f64> = match &by_material {
+        Some(f) => f.iter().map(|x| x.0).collect(),
+        None => node_failure(mesh, mat, body_mats, false, u, stress),
+    };
     let (k, ratio) = fi.iter().copied().enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
     if ratio <= 1.0 {
         return None;
     }
-    let vm = crate::fea_solve::von_mises(&stress[k]);
+    let vm = by_material.map_or_else(|| crate::fea_solve::von_mises(&stress[k]), |f| f[k].1);
     let when = at.map(|t| format!(" at {}", fmt_time(t))).unwrap_or_default();
     Some(format!(
         "The stress reaches {vm:.0} MPa{when}, above the yield strength ({:.0} MPa): the part would bend permanently there, which a linear analysis does not model",
@@ -1632,5 +1821,150 @@ mod tests {
         s.load_mut(id).unwrap().faces = vec![pick([300.0, 15.0, 2.0], [1.0, 0.0, 0.0])];
         let e = run(&s, &input, None, &|_, _| {}, &|| false).err().unwrap();
         assert!(e.starts_with("Force 1 has no faces"), "{e}");
+    }
+
+    /// Several parts (or shells) in one study: `b` added to `a` as another part, `at` its corner.
+    fn beside(mut a: Input, b: Input, at: DVec3) -> Input {
+        let (f0, b0) = (a.planar.len() as u32, a.bodies.len() as u32);
+        a.tris.extend(b.tris.iter().map(|t| t.map(|p| p + at)));
+        a.face.extend(b.face.iter().map(|f| f + f0));
+        a.body.extend(b.body.iter().map(|x| x + b0));
+        a.planar.extend(b.planar.iter().map(|p| p.map(|(n, q)| (n, q + at))));
+        a.bodies.push((1 + b0 as u64, 0));
+        a.materials.extend(b.materials);
+        a
+    }
+
+    #[test]
+    fn a_bonded_soft_strip_does_not_look_overstressed() {
+        // steel and foam bars side by side, stretched together: the steel carries all of it at 100 MPa,
+        // the foam next to nothing. Averaging the two at their joint gave the foam 50 MPa.
+        let bar = || block(DVec3::new(40.0, 10.0, 10.0));
+        let mut input = beside(bar(), bar(), DVec3::new(0.0, 10.0, 0.0));
+        input.materials = vec![Some("Steel".into()), Some("Urethane foam".into())];
+        let mut s = Study { mesh_size: Some(2.5), refine: false, ..Default::default() };
+        for (p, n) in [([0.0, 5.0, 5.0], [-1.0, 0.0, 0.0]), ([20.0, 0.0, 5.0], [0.0, -1.0, 0.0]), ([20.0, 5.0, 0.0], [0.0, 0.0, -1.0])] {
+            let id = s.add_support(SupportKind::Roller);
+            s.support_mut(id).unwrap().faces = vec![pick(p, n)];
+        }
+        s.supports[0].faces.push(pick([0.0, 15.0, 5.0], [-1.0, 0.0, 0.0]));
+        let id = s.add_load(LoadKind::Force);
+        let l = s.load_mut(id).unwrap();
+        (l.value, l.direction) = (10000.0, [1.0, 0.0, 0.0]);
+        l.faces = vec![pick([40.0, 5.0, 5.0], [1.0, 0.0, 0.0])];
+        let o = run(&s, &input, None, &|_, _| {}, &|| false).unwrap();
+        let Solution::Static { u, stress, .. } = &o.solution else { panic!() };
+        let steel = elastic("Steel").unwrap().yield_mpa;
+        let sf = node_safety(&o, u, stress).into_iter().fold(f64::INFINITY, f64::min);
+        assert!((sf / (steel / 100.0) - 1.0).abs() < 0.05, "factor of safety {sf}, steel yields at {steel}");
+        assert!(o.warnings.iter().all(|w| !w.contains("yield")), "{:?}", o.warnings);
+        // and the steel at the joint shows its full stress
+        let joint = o.mesh.nodes.iter().zip(stress).filter(|(p, _)| (p.y - 10.0).abs() < 1e-6 && (p.x - 20.0).abs() < 5.0).map(|(_, s)| s[0]).fold(f32::INFINITY, f32::min);
+        assert!((joint - 100.0).abs() < 3.0, "{joint}");
+    }
+
+    #[test]
+    fn a_gap_the_mesh_closes_is_reported() {
+        let bar = || block(DVec3::new(40.0, 10.0, 5.0));
+        let study = |size: f64| {
+            let mut s = Study { material: "Steel".into(), mesh_size: Some(size), refine: false, ..Default::default() };
+            let id = s.add_support(SupportKind::Fixed);
+            s.support_mut(id).unwrap().faces = vec![pick([0.0, 5.0, 2.5], [-1.0, 0.0, 0.0]), pick([0.0, 5.0, 7.8], [-1.0, 0.0, 0.0])];
+            let id = s.add_load(LoadKind::Force);
+            s.load_mut(id).unwrap().faces = vec![pick([40.0, 5.0, 2.5], [1.0, 0.0, 0.0])];
+            s
+        };
+        let input = beside(bar(), bar(), DVec3::new(0.0, 0.0, 5.3));
+        let o = run(&study(2.5), &input, None, &|_, _| {}, &|| false).unwrap();
+        assert!(o.warnings.iter().any(|w| w.starts_with("The gap at") && w.contains("0.3 mm wide")), "{:?}", o.warnings);
+        // parts that touch, or are further apart than the elements, have nothing to report
+        for gap in [0.0, 4.0] {
+            let input = beside(bar(), bar(), DVec3::new(0.0, 0.0, 5.0 + gap));
+            let mut s = study(2.5);
+            s.supports[0].faces[1].point[2] = 7.5 + gap;
+            let o = run(&s, &input, None, &|_, _| {}, &|| false).unwrap();
+            assert!(o.warnings.is_empty(), "{gap}: {:?}", o.warnings);
+        }
+        // nor does an ordinary plate with a hole
+        assert_eq!(missed_warning(&plate(), &mesh_input(&study(2.0), &plate(), 2.0, &|| false).unwrap()), None);
+        // a part too small to mesh isn't dropped without a word
+        let input = beside(bar(), block(DVec3::splat(0.5)), DVec3::new(0.0, 0.0, 20.0));
+        let m = mesh_input(&study(2.5), &input, 2.5, &|| false).unwrap();
+        assert!(missed_warning(&input, &m).is_some_and(|w| w.starts_with("Too small")));
+    }
+
+    #[test]
+    fn a_part_nothing_holds_is_named() {
+        let bar = || block(DVec3::new(40.0, 10.0, 10.0));
+        let input = beside(bar(), bar(), DVec3::new(0.0, 30.0, 0.0));
+        let mut s = Study { material: "Steel".into(), mesh_size: Some(5.0), refine: false, ..Default::default() };
+        let id = s.add_support(SupportKind::Fixed);
+        s.support_mut(id).unwrap().faces = vec![pick([0.0, 5.0, 5.0], [-1.0, 0.0, 0.0])];
+        let id = s.add_load(LoadKind::Force);
+        s.load_mut(id).unwrap().faces = vec![pick([40.0, 5.0, 5.0], [1.0, 0.0, 0.0])];
+        let e = run(&s, &input, None, &|_, _| {}, &|| false).err().unwrap();
+        assert!(e.contains("Nothing holds the part around (20.0, 35.0, 5.0)"), "{e}");
+        // one roller plane holds a part, but not from sliding along it
+        s.supports[0].kind = SupportKind::Roller;
+        let e = run(&s, &bar(), None, &|_, _| {}, &|| false).err().unwrap();
+        assert!(e.contains("can still slide or turn"), "{e}");
+    }
+
+    #[test]
+    fn a_solve_that_cannot_fit_is_refused() {
+        let c = Cost { dof: 6.5e6, bytes: 200e9, secs: 1.0 };
+        let e = check_memory(&c, 1.4, Some(60e9), 1.0).err().unwrap();
+        assert!(e.starts_with("Not enough memory") && e.contains("1.5 mm"), "{e}");
+        assert!(check_memory(&c, 1.4, Some(150e9), 1.0).is_ok() && check_memory(&c, 1.4, None, 1.0).is_ok());
+        // and `run` asks before it meshes: a 1 m block at 1 mm needs a thousand times what anything has
+        let mut s = pulled(1.0, false);
+        s.mesh_size = Some(2.6);
+        if free_memory().is_some() {
+            let e = run(&s, &block(DVec3::splat(1000.0)), None, &|_, _| {}, &|| false).err().unwrap();
+            assert!(e.starts_with("Not enough memory"), "{e}");
+        }
+    }
+
+    #[test]
+    fn auto_size_meshes_a_thin_box() {
+        // a 60 × 60 × 40 mm box with 1.6 mm walls, open at the top
+        let (w, h, t) = (60.0, 40.0, 1.6);
+        let input = open_box(w, h, t);
+        let s = Study { material: "PLA".into(), ..Default::default() };
+        let size = s.element_size(&input);
+        assert!(size <= 2.0, "{size}");
+        let m = mesh_input(&s, &input, size, &|| false).unwrap();
+        assert_eq!(missed_warning(&input, &m), None);
+        // too coarse a size says how thick the walls are
+        let e = mesh_input(&s, &input, 6.0, &|| false).err().unwrap();
+        assert!(e.contains("walls are about 1.") && e.contains("Use an element size of"), "{e}");
+    }
+
+    /// A box with an open top: `w` square, `h` high, walls and floor `t` thick.
+    fn open_box(w: f64, h: f64, t: f64) -> Input {
+        let mut input = block(DVec3::new(w, w, h));
+        // drop the top, put the inside in facing the other way, and join the two with a rim
+        let top = input.planar.iter().position(|p| p.unwrap().0.z > 0.5).unwrap() as u32;
+        let keep: Vec<bool> = input.face.iter().map(|f| *f != top).collect();
+        let mut k = keep.iter();
+        input.tris.retain(|_| *k.next().unwrap());
+        input.face.retain(|f| *f != top);
+        let mut inside = block(DVec3::new(w - 2.0 * t, w - 2.0 * t, h - t));
+        let mut k = keep.iter();
+        inside.tris.retain(|_| *k.next().unwrap());
+        inside.face.retain(|f| *f != top);
+        input.tris.extend(inside.tris.iter().map(|q| [q[0], q[2], q[1]].map(|p| p + DVec3::splat(t))));
+        input.face.extend(inside.face.iter().map(|f| f + 6));
+        let ring = |r: f64| [[r, r], [w - r, r], [w - r, w - r], [r, w - r]].map(|p| DVec3::new(p[0], p[1], h));
+        let (o, i) = (ring(0.0), ring(t));
+        for a in 0..4 {
+            let b = (a + 1) % 4;
+            input.tris.extend([[o[a], o[b], i[b]], [o[a], i[b], i[a]]]);
+            input.face.extend([top; 2]);
+        }
+        input.body = vec![0; input.tris.len()];
+        let inner = inside.planar.iter().map(|p| p.map(|(n, q)| (-n, q + DVec3::splat(t))));
+        input.planar.extend(inner);
+        input
     }
 }

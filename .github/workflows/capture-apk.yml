@@ -26,14 +26,14 @@ jobs:
           gradle-version: "8.14.3"
       - name: Build APK
         working-directory: capture/android
-        run: gradle --no-daemon assembleRelease
+        run: gradle --no-daemon testDebugUnitTest assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: rcad-capture-apk
           path: capture/android/app/build/outputs/apk/release/app-release.apk
       - name: Build rCAD app APK
         working-directory: mobile/android
-        run: gradle --no-daemon assembleRelease
+        run: gradle --no-daemon testDebugUnitTest assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: rcad-apk

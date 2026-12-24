@@ -268,18 +268,21 @@ impl Workspace {
     /// later ones (assembly instances, drawing views, manufacture and simulation tabs).
     pub fn fix_refs_after_studio_removed(&mut self, i: usize) {
         let fix = |k: usize| if k > i { k - 1 } else { k };
+        let carried = crate::assembly::carry(&self.assemblies);
         for a in &mut self.assemblies {
             a.instances.retain(|x| x.sub.is_some() || x.studio != i);
             for x in a.instances.iter_mut().filter(|x| x.sub.is_none()) {
                 x.studio = fix(x.studio);
             }
         }
+        crate::assembly::put_back(&mut self.assemblies, &carried, &Some);
         for d in &mut self.drawings {
             // assembly views name an assembly; their studio number means nothing
             d.views.retain(|v| v.assembly.is_some() || v.studio != i);
             for v in d.views.iter_mut().filter(|v| v.assembly.is_none()) {
                 v.studio = fix(v.studio);
             }
+            d.prune_views();
         }
         #[cfg(feature = "cam")]
         for c in &mut self.cams {
@@ -335,6 +338,7 @@ impl Workspace {
         if i >= self.assemblies.len() {
             return;
         }
+        let carried = crate::assembly::carry(&self.assemblies);
         self.assemblies.remove(i);
         let fix = |k: usize| if k > i { k - 1 } else { k };
         for a in &mut self.assemblies {
@@ -343,11 +347,14 @@ impl Workspace {
                 x.sub = x.sub.map(fix);
             }
         }
+        crate::assembly::put_back(&mut self.assemblies, &carried, &|k| (k != i).then(|| fix(k)));
         for d in &mut self.drawings {
             d.views.retain(|v| v.assembly != Some(i));
             for v in &mut d.views {
                 v.assembly = v.assembly.map(fix);
             }
+            d.bom = d.bom.filter(|b| b.0 != i).map(|(k, at)| (fix(k), at));
+            d.prune_views();
         }
         #[cfg(feature = "pcb")]
         for p in &mut self.pcbs {
@@ -372,12 +379,21 @@ impl Workspace {
 
     /// Load a workspace, or a single Part Studio document saved by older versions.
     pub fn from_json(s: &str) -> Result<Workspace, String> {
-        if let Ok(w) = serde_json::from_str::<Workspace>(s) {
-            if w.format.starts_with("cad-rust-app/workspace") {
+        match serde_json::from_str::<Workspace>(s) {
+            Ok(w) if w.format.starts_with("cad-rust-app/workspace") => {
                 #[cfg(feature = "cam")]
                 crate::machine_file::register(&w.machines);
                 return Ok(w);
             }
+            // a workspace that doesn't read isn't an old single document: say what is wrong with it
+            Err(e) if crate::vcs::is_document(s) => {
+                let e = e.to_string();
+                return Err(match e.split_once(", expected") {
+                    Some((what, _)) if what.starts_with("unknown variant") => format!("{what}: it was probably saved by a newer rCAD, update this one to open it"),
+                    _ => e,
+                });
+            }
+            _ => {}
         }
         let doc = Document::from_json(s)?;
         Ok(Workspace { studios: vec![Studio { name: "Part Studio 1".into(), doc }], ..Default::default() })
@@ -398,6 +414,18 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document that doesn't read says why, not what an old single-part file would lack.
+    #[test]
+    fn a_newer_document_says_so() {
+        let mut v = serde_json::to_value(Workspace::default()).unwrap();
+        v["studios"][0]["doc"]["features"] = serde_json::json!([{"id": 1, "name": "X", "suppressed": false, "op": {"type": "FutureThing"}}]);
+        let e = Workspace::from_json(&v.to_string()).unwrap_err();
+        assert!(e.contains("FutureThing") && e.contains("newer rCAD") && e.len() < 200, "{e}");
+        let whole = Workspace::default().to_json();
+        let e = Workspace::from_json(&whole[..whole.len() / 2]).unwrap_err();
+        assert!(e.contains("EOF"), "{e}");
+    }
 
     #[test]
     fn versions_and_old_files() {
@@ -432,6 +460,44 @@ mod tests {
         assert_eq!(w.tabs(), vec![Tab::Assembly(0), Tab::Studio(0), Tab::Drawing(0)]);
         let back = Workspace::from_json(&w.to_json()).unwrap();
         assert_eq!(back.tabs(), w.tabs());
+    }
+
+    /// Deleting a tab renumbers what names the later ones: a drawing's parts list, and the mates onto parts
+    /// inside a sub-assembly.
+    #[test]
+    fn deleting_tabs_keeps_references() {
+        use crate::assembly::{Assembly, ConnRef, Connector, Instance, Mate, MateKind, Pose};
+        let part = |id: u64, studio: usize| Instance { id, name: format!("p{id}"), studio, body: (1, 0), pose: Pose { t: [10.0 * id as f64, 0.0, 0.0], ..Default::default() }, fixed: false, hidden: false, sub: None };
+        let mut w = Workspace::default();
+        w.studios.push(Studio { name: "B".into(), doc: Document::default() });
+        w.assemblies.push(Assembly { name: "first".into(), ..Default::default() });
+        w.assemblies.push(Assembly { name: "sub".into(), instances: vec![part(1, 0), part(2, 1)], ..Default::default() });
+        // the assembly above holds the sub-assembly by its second part
+        let held = Connector { inst: 1, origin: [20.0, 0.0, 5.0], z: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], on: Some(ConnRef { leaf: 1, kind: 0, index: 0, centre: false, size: 0.0, name: 0 }) };
+        let other = Connector { inst: 2, on: None, ..held };
+        let mate = Mate { id: 3, name: "m".into(), kind: MateKind::Fastened, a: Some(held), b: Some(other), flip: false, offset: 0.0, offset_xy: [0.0; 2], rotation: 0.0, limits: None, suppressed: false };
+        let top = Assembly { name: "top".into(), instances: vec![Instance { sub: Some(1), pose: Pose::default(), ..part(1, 0) }, part(2, 1)], mates: vec![mate], ..Default::default() };
+        w.assemblies.push(top);
+        let mut d = Drawing { bom: Some((2, [0.0; 2])), ..Default::default() };
+        d.views.push(crate::drawing::DrawView { id: 1, assembly: Some(0), ..Default::default() });
+        d.views.push(crate::drawing::DrawView { id: 2, assembly: Some(0), detail: Some((1, [0.0; 2], 5.0)), ..Default::default() });
+        d.views.push(crate::drawing::DrawView { id: 3, assembly: Some(2), ..Default::default() });
+        d.dims.push(crate::drawing::DrawDim { id: 4, view: 1, ..Default::default() });
+        d.dims.push(crate::drawing::DrawDim { id: 5, view: 3, ..Default::default() });
+        w.drawings.push(d);
+
+        w.remove_assembly(0);
+        assert_eq!(w.drawings[0].bom.map(|b| b.0), Some(1), "the parts list is still the top assembly's");
+        assert_eq!(w.drawings[0].views.iter().map(|v| (v.id, v.assembly)).collect::<Vec<_>>(), vec![(3, Some(1))]);
+        assert_eq!(w.drawings[0].dims.iter().map(|x| x.id).collect::<Vec<_>>(), vec![5]);
+        // the first Part Studio goes, and the sub-assembly's first part with it
+        w.studios.remove(0);
+        w.fix_refs_after_studio_removed(0);
+        assert_eq!(w.assemblies[0].instances.len(), 1);
+        let c = w.assemblies[1].mates[0].a.unwrap();
+        assert_eq!((c.on.unwrap().leaf, c.origin), (0, [20.0, 0.0, 5.0]));
+        w.remove_assembly(1);
+        assert!(w.drawings[0].bom.is_none());
     }
 
     #[test]

@@ -1,0 +1,315 @@
+//! Features at the edges of what they take: zero, negative and too large values, surfaces next to solids, and
+//! references after something before them changed.
+
+use super::*;
+use crate::doc::{Document, Op, OriginPlane, Ref};
+use crate::sketch::{Geom, Sketch};
+use serde_json::{json, Value};
+
+fn top() -> Value {
+    json!({"kind": "origin_plane", "plane": OriginPlane::Top})
+}
+
+/// A sketch of rectangles (corner, corner) and circles (centre, radius).
+fn sketch(doc: &mut Document, plane: Value, rects: &[[f64; 4]], circles: &[[f64; 3]]) -> FeatId {
+    let mut s = Sketch::default();
+    for r in rects {
+        let p: Vec<_> = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
+        for i in 0..4 {
+            s.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false);
+        }
+    }
+    for c in circles {
+        let p = s.add_point(DVec2::new(c[0], c[1]));
+        s.add_curve(Geom::Circle { c: p, r: c[2] }, false);
+    }
+    doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(plane).unwrap(), sketch: s, frame: Frame::TOP })
+}
+
+/// A sketch of an open chain of lines, and references to them.
+fn chain(doc: &mut Document, pts: &[[f64; 2]]) -> (FeatId, Vec<Value>) {
+    let mut s = Sketch::default();
+    let p: Vec<_> = pts.iter().map(|p| s.add_point(DVec2::from(*p))).collect();
+    let ids: Vec<_> = p.windows(2).map(|w| s.add_curve(Geom::Line { a: w[0], b: w[1] }, false)).collect();
+    let id = doc.insert("Sketch".into(), Op::Sketch { plane: serde_json::from_value(top()).unwrap(), sketch: s, frame: Frame::TOP });
+    (id, ids.iter().map(|c| json!({"kind": "sketch_curve", "sketch": id, "curve": c})).collect())
+}
+
+fn add(doc: &mut Document, kind: &str, params: Value) -> FeatId {
+    let mut v = serde_json::to_value(Op::new_default(kind).unwrap()).unwrap();
+    for (k, x) in params.as_object().unwrap() {
+        assert!(v.get(k).is_some(), "{kind} has no {k}");
+        v[k] = x.clone();
+    }
+    doc.insert(kind.into(), serde_json::from_value(v).unwrap())
+}
+
+fn region(sketch: FeatId, x: f64, y: f64) -> Value {
+    json!({"kind": "region", "sketch": sketch, "point": [x, y]})
+}
+
+fn face(p: [f64; 3], n: [f64; 3]) -> Value {
+    json!({"kind": "face", "point": p, "normal": n})
+}
+
+/// A 20 mm cube standing on the top plane at the origin (features 1 and 2).
+fn cube() -> Document {
+    let mut doc = Document::default();
+    let s = sketch(&mut doc, top(), &[[0.0, 0.0, 20.0, 20.0]], &[]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "20", "op": "new"}));
+    doc
+}
+
+fn build(doc: &Document) -> RebuildResult {
+    rebuild(doc, &[], |_| {})
+}
+
+fn last_error(r: &RebuildResult) -> Option<String> {
+    r.features.last().unwrap().error.clone()
+}
+
+fn volumes(r: &RebuildResult) -> Vec<f64> {
+    r.bodies.iter().map(|b| b.volume).collect()
+}
+
+#[track_caller]
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-6 * b.abs().max(1.0), "{a} is not {b}");
+}
+
+/// A surface body beside (or in) what is cut stays: it used to vanish, with no error.
+#[test]
+fn cuts_and_splits_keep_surface_bodies() {
+    let mut doc = cube();
+    let (_, c) = chain(&mut doc, &[[-5.0, 10.0], [30.0, 10.0]]);
+    add(&mut doc, "surfaceExtrude", json!({"curves": c, "depth": "30"}));
+    let with_surface = doc.clone();
+    let s = sketch(&mut doc, top(), &[], &[[10.0, 10.0, 3.0]]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "10", "end": "through_all", "op": "remove"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    assert_eq!(r.bodies.len(), 2);
+    assert_eq!(r.bodies.iter().filter(|b| b.surface).count(), 1);
+    assert!(volumes(&r).iter().any(|v| (v - (8000.0 - std::f64::consts::PI * 180.0)).abs() < 0.1), "{:?}", volumes(&r));
+
+    // a surface split by a plane is a surface on each side
+    let mut doc = with_surface;
+    let id = build(&doc).bodies.iter().find(|b| b.surface).unwrap().id;
+    let p = add(&mut doc, "plane", json!({"base": top(), "offset": "12"}));
+    add(&mut doc, "split", json!({"target": {"kind": "body", "body": id}, "plane": {"kind": "feature_plane", "feature": p}}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    let mut areas: Vec<f64> = r.bodies.iter().filter(|b| b.surface).map(|b| b.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2);
+    near(areas[0], 35.0 * 12.0);
+    near(areas[1], 35.0 * 18.0);
+}
+
+/// Moving a face by nothing never finished; moving it through the whole part left an empty one, on which
+/// meshing crashed the kernel again and again.
+#[test]
+fn moving_a_face_nowhere_or_through_the_part() {
+    let moved = |d: &str| {
+        let mut doc = cube();
+        add(&mut doc, "moveFace", json!({"faces": [face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])], "distance": d}));
+        build(&doc)
+    };
+    for d in ["0", "0.0000001"] {
+        let r = moved(d);
+        assert_eq!(last_error(&r), None);
+        near(volumes(&r)[0], 8000.0);
+    }
+    near(volumes(&moved("-5"))[0], 6000.0);
+    for d in ["-20", "-30"] {
+        let r = moved(d);
+        assert!(last_error(&r).unwrap().contains("nothing of the part"), "{:?}", last_error(&r));
+        assert_eq!(volumes(&r).len(), 1);
+        near(volumes(&r)[0], 8000.0);
+    }
+}
+
+/// An intersect whose profile faces away from the part goes into it, as a cut does (it deleted every part).
+#[test]
+fn an_intersect_pointing_away_goes_into_the_part() {
+    let mut doc = cube();
+    let s = sketch(&mut doc, face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0]), &[[5.0, 5.0, 15.0, 15.0]], &[]);
+    // (whichever way the sketch's axes lie, the middle is in the profile)
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "4", "op": "intersect"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    assert_eq!(r.bodies.len(), 1);
+    near(volumes(&r)[0], 400.0);
+}
+
+/// Whole turns the other way round, or more than one, don't put a copy on the original.
+#[test]
+fn circular_patterns_of_whole_turns() {
+    for angle in ["360", "-360", "720"] {
+        let mut doc = Document::default();
+        let s = sketch(&mut doc, top(), &[], &[[20.0, 0.0, 3.0]]);
+        let e = add(&mut doc, "extrude", json!({"profiles": [region(s, 20.0, 0.0)], "depth": "5", "op": "new"}));
+        add(&mut doc, "circularPattern", json!({"bodies": [{"kind": "body", "body": [e, 0]}], "axis": {"kind": "axis", "axis": 2}, "count": "4", "angle": angle}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        assert_eq!(r.bodies.len(), 4, "{angle}");
+        for (i, a) in r.bodies.iter().enumerate() {
+            for b in &r.bodies[..i] {
+                assert!((DVec3::from(a.centroid) - DVec3::from(b.centroid)).length() > 1.0, "two copies in one place at {angle}");
+            }
+        }
+    }
+}
+
+/// A symmetric revolve of more than a turn is a ring, not the wedge the angle wraps round to.
+#[test]
+fn a_revolve_of_more_than_a_turn_is_a_full_one() {
+    for angle in ["360", "400", "450"] {
+        let mut doc = Document::default();
+        let s = sketch(&mut doc, top(), &[[10.0, 0.0, 12.0, 4.0]], &[]);
+        add(&mut doc, "revolve", json!({"profiles": [region(s, 11.0, 2.0)], "axis": {"kind": "axis", "axis": 1}, "mode": "symmetric", "angle": angle, "op": "new"}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        near(volumes(&r)[0], std::f64::consts::PI * 44.0 * 4.0);
+    }
+}
+
+fn plate(doc: &mut Document, x: f64, t: &str) -> FeatId {
+    let s = sketch(doc, top(), &[[x, 0.0, x + 40.0, 20.0]], &[]);
+    add(doc, "sheetMetal", json!({"profile": [region(s, x + 20.0, 10.0)], "thickness": t, "op": "new"}))
+}
+
+/// A tab is as thick as the sheet metal part it touches (it was as thick as any one of them).
+#[test]
+fn a_tab_takes_the_thickness_of_its_own_part() {
+    // several times: which part it took changed from run to run
+    for _ in 0..6 {
+        let mut doc = Document::default();
+        plate(&mut doc, 0.0, "1");
+        plate(&mut doc, 100.0, "4");
+        let s = sketch(&mut doc, top(), &[[140.0, 5.0, 150.0, 15.0]], &[]);
+        add(&mut doc, "tab", json!({"profiles": [region(s, 145.0, 10.0)]}));
+        let r = build(&doc);
+        assert_eq!(last_error(&r), None);
+        near(volumes(&r).iter().sum(), 800.0 + 3200.0 + 400.0);
+    }
+}
+
+/// A segment has to hold the bends at both its ends; the part came out invalid with no volume.
+#[test]
+fn a_sheet_metal_segment_too_short_for_two_bends() {
+    let u = |w: f64| {
+        let mut doc = Document::default();
+        let (_, c) = chain(&mut doc, &[[0.0, 20.0], [0.0, 0.0], [w, 0.0], [w, 20.0]]);
+        add(&mut doc, "sheetMetal", json!({"profile": c, "thickness": "1", "radius": "3", "depth": "10", "op": "new"}));
+        build(&doc)
+    };
+    assert_eq!(last_error(&u(12.0)), None);
+    // just long enough: one half turn, inside radius 3, and 16 mm straight on each side
+    let r = u(8.0);
+    assert_eq!(last_error(&r), None);
+    near(volumes(&r)[0], (2.0 * 16.0 + std::f64::consts::PI * 3.5) * 10.0);
+    let r = u(6.0);
+    assert!(last_error(&r).unwrap().contains("too short for the bends at both its ends"), "{:?}", last_error(&r));
+}
+
+/// Two plates in one feature: the flat pattern has both outlines (it had the first one twice).
+#[test]
+fn the_flat_pattern_of_two_plates() {
+    let mut doc = Document::default();
+    let s = sketch(&mut doc, top(), &[[0.0, 0.0, 40.0, 20.0], [50.0, 0.0, 60.0, 20.0]], &[]);
+    add(&mut doc, "sheetMetal", json!({"profile": [region(s, 20.0, 10.0), region(s, 55.0, 10.0)], "thickness": "1", "op": "new"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    assert_eq!(r.flats[0].outline.len(), 2);
+    near(r.flats[0].size[0], 60.0);
+}
+
+/// What refers to a face of a moved part follows it when it is moved somewhere else.
+#[test]
+fn references_follow_a_moved_part() {
+    let mut doc = cube();
+    let t = add(&mut doc, "transform", json!({"bodies": [{"kind": "body", "body": [2, 0]}], "mode": "translate", "direction": {"kind": "axis", "axis": 2}, "distance": "5"}));
+    let s = sketch(&mut doc, face([10.0, 10.0, 25.0], [0.0, 0.0, 1.0]), &[], &[[10.0, 10.0, 3.0]]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "4", "op": "add"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    let v = volumes(&r)[0];
+    let mut doc = stored_back(&doc, &r);
+    let i = doc.index_of(t).unwrap();
+    if let Op::Transform { distance, .. } = &mut doc.features[i].op {
+        *distance = "300".into();
+    }
+    let r = build(&doc);
+    for f in &r.features {
+        assert_eq!(f.error, None, "feature {}", f.id);
+    }
+    near(volumes(&r)[0], v);
+    near(r.bodies[0].bbox[1][2], 324.0);
+}
+
+/// Features that change nothing say so instead of looking as if they had worked.
+#[test]
+fn a_shell_or_deleted_face_that_does_nothing_is_an_error() {
+    let mut doc = cube();
+    add(&mut doc, "shell", json!({"faces": [face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])], "thickness": "25"}));
+    let r = build(&doc);
+    assert!(last_error(&r).is_some_and(|e| e.contains("changed nothing")), "{:?}", last_error(&r));
+    near(volumes(&r)[0], 8000.0);
+    let mut doc = cube();
+    add(&mut doc, "deleteFace", json!({"faces": [face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0])]}));
+    let r = build(&doc);
+    assert!(last_error(&r).is_some_and(|e| e.contains("could not be deleted")), "{:?}", last_error(&r));
+    near(volumes(&r)[0], 8000.0);
+}
+
+/// An IGES file holds the parts' faces: closed ones come in as solids, a hollow inside one as a hollow.
+#[test]
+fn iges_faces_that_close_are_solids() {
+    let outer = Shape::box_from_corners(DVec3::ZERO, DVec3::splat(20.0));
+    let hollow = occ::cut(&outer, &Shape::box_from_corners(DVec3::splat(5.0), DVec3::splat(10.0))).unwrap();
+    let beside = Shape::box_from_corners(DVec3::new(30.0, 0.0, 0.0), DVec3::new(40.0, 10.0, 10.0));
+    let both = occ::compound(&[&hollow, &beside]).unwrap();
+    let path = std::env::temp_dir().join(format!("rcad-iges-solids-{}.igs", std::process::id()));
+    both.write_iges(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut doc = Document::default();
+    let op = json!({"type": "import", "name": "both.igs", "step": text, "format": "iges", "data": "", "scale": "1", "merge": false});
+    doc.insert("Import".into(), serde_json::from_value(op).unwrap());
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    let mut v = volumes(&r);
+    v.sort_by(f64::total_cmp);
+    assert_eq!(v.len(), 2, "{v:?}");
+    near(v[0], 1000.0);
+    near(v[1], 8000.0 - 125.0);
+    assert!(r.bodies.iter().all(|b| !b.surface));
+}
+
+/// A part of many flat faces (an imported mesh) has its moments of inertia too: they were all zero.
+#[test]
+fn faceted_parts_have_inertia() {
+    // a fine-sided prism of radius 10 and height 6, off the origin
+    let (n, r, h, at) = (900usize, 10.0f64, 6.0, DVec3::new(50.0, -20.0, 7.0));
+    let mut pts = vec![at.x, at.y, at.z, at.x, at.y, at.z + h];
+    for z in [0.0, h] {
+        for i in 0..n {
+            let a = i as f64 / n as f64 * std::f64::consts::TAU;
+            pts.extend([at.x + r * a.cos(), at.y + r * a.sin(), at.z + z]);
+        }
+    }
+    let (lo, hi) = (|i: usize| (2 + i % n) as u32, |i: usize| (2 + n + i % n) as u32);
+    let tris: Vec<u32> = (0..n).flat_map(|i| [0, lo(i + 1), lo(i), 1, hi(i), hi(i + 1), lo(i), lo(i + 1), hi(i + 1), lo(i), hi(i + 1), hi(i)]).collect();
+    let s = occ::mesh_solid(&pts, &tris, false).unwrap();
+    assert!(unique_faces(&s).len() >= 1500);
+    let b = mesh_body(&s).unwrap();
+    let v = std::f64::consts::PI * r * r * h;
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-3 * v * r * r, "{a} is not {b}");
+    let i = DMat3::from_cols_array(&b.inertia);
+    close(i.z_axis.z, v * r * r / 2.0);
+    close(i.x_axis.x, v * (3.0 * r * r + h * h) / 12.0);
+    close(i.y_axis.y, v * (3.0 * r * r + h * h) / 12.0);
+    close(i.x_axis.y, 0.0);
+    close(i.x_axis.z, 0.0);
+}

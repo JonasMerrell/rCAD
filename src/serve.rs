@@ -292,6 +292,15 @@ fn is_project_dir(d: &Path) -> bool {
     })
 }
 
+/// A folder or project name a client typed, cleaned; an error for one the lists leave out.
+fn listed_name(typed: &str) -> Result<String, String> {
+    let name = crate::project::clean_name(typed);
+    if SKIP_DIRS.contains(&name.as_str()) {
+        return Err(format!("folders named {name} are left out of the project list: pick another name"));
+    }
+    Ok(name)
+}
+
 /// A folder path a client typed (names joined by '/', each cleaned as a file name); "" is the
 /// projects folder itself.
 fn clean_folder(typed: &str) -> Result<String, String> {
@@ -300,14 +309,14 @@ fn clean_folder(typed: &str) -> Result<String, String> {
         if part.starts_with('.') {
             return Err(format!("a folder name can't start with a dot ({part})"));
         }
-        out.push(crate::project::clean_name(part));
+        out.push(listed_name(part)?);
     }
     Ok(out.join("/"))
 }
 
 /// Why the bytes aren't a document, or None.
 fn check_doc(bytes: &[u8]) -> Option<String> {
-    let s = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    let Some(s) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else { return Some("that is empty, not an rCAD document".into()) };
     if bytes[s] != b'{' || !bytes[..bytes.len().min(4096)].windows(14).any(|w| w == b"\"cad-rust-app/") {
         return Some("that isn't an rCAD document".into());
     }
@@ -373,8 +382,9 @@ fn mtime_secs(m: &std::fs::Metadata) -> u64 {
 fn replace_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".rcad-upload-{name}.{}.part", std::process::id()));
+    // (not named after the file, whose name may be as long as a name can be)
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = dir.join(format!(".rcad-upload-{}-{}.part", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -918,6 +928,9 @@ impl Server {
         if name.trim().is_empty() {
             return err(400, "give the project a name");
         }
+        if let Err(e) = listed_name(name) {
+            return err(400, e);
+        }
         let _g = self.write_lock.lock().unwrap();
         let parent = match self.folder_dir(folder) {
             Ok(p) => p,
@@ -995,7 +1008,10 @@ impl Server {
                 if name.trim().is_empty() || name.trim().starts_with('.') {
                     return err(400, "give the folder a name (not starting with a dot)");
                 }
-                from.with_file_name(crate::project::clean_name(&name))
+                match listed_name(&name) {
+                    Ok(n) => from.with_file_name(n),
+                    Err(e) => return err(400, e),
+                }
             }
             "move" => {
                 // checked before folder_dir makes anything
@@ -1209,9 +1225,12 @@ impl Server {
     // ---------------------------------------------------------------- etags
 
     /// The sha256 of a file (hex), kept while its mtime and size stay the same; None if it is gone.
+    /// Not kept while the file is seconds old: another save of the same size right after it can carry
+    /// the same mtime, and would pass for this one.
     pub fn etag(&self, p: &Path) -> Option<String> {
         let m = std::fs::metadata(p).ok()?;
         let key = (m.modified().ok()?, m.len());
+        let settled = SystemTime::now().duration_since(key.0).is_ok_and(|d| d.as_secs() >= 2);
         if let Some(hit) = self.hashes.lock().unwrap().get(p) {
             if (hit.0, hit.1) == key {
                 return Some(hit.2.clone());
@@ -1228,7 +1247,9 @@ impl Server {
             ctx.update(&buf[..n]);
         }
         let hex: String = ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        self.hashes.lock().unwrap().insert(p.to_path_buf(), (key.0, key.1, hex.clone()));
+        if settled {
+            self.hashes.lock().unwrap().insert(p.to_path_buf(), (key.0, key.1, hex.clone()));
+        }
         Some(hex)
     }
 
@@ -1489,6 +1510,157 @@ mod tests {
         assert_eq!(name, "bracket (laptop).json");
         assert_eq!(c.documents().unwrap().len(), 2);
         assert!(c.content(&cid, None).unwrap().is_some());
+    }
+
+    /// A working copy of the server's bracket, as `remote::open` leaves it.
+    fn working_copy(r: &Running, c: &Client) -> PathBuf {
+        let id = make_id(0, "bracket/bracket.json");
+        let (bytes, etag) = c.content(&id, None).unwrap().unwrap();
+        let local = r.dir.join("copy/bracket.json");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, &bytes).unwrap();
+        crate::remote::write_link(&local, &crate::remote::Link { id, synced: etag.clone(), etag, ..Default::default() }).unwrap();
+        local
+    }
+
+    fn named(name: &str) -> Vec<u8> {
+        let mut ws = crate::workspace::Workspace::default();
+        ws.studios[0].name = name.into();
+        ws.to_json().into_bytes()
+    }
+
+    /// Two sessions on one computer (agents, an editor window) share the working copy and its link:
+    /// the second one's save must not pass for one made from the first one's.
+    #[test]
+    fn sessions_sharing_a_working_copy_dont_overwrite_each_other() {
+        use crate::remote::{Seen, link_for, push_seen, set_aside, unsent};
+        let r = start("shared");
+        let c = client(&r);
+        let local = working_copy(&r, &c);
+        let id = make_id(0, "bracket/bracket.json");
+        let (mut a, mut b) = (Seen::of(&local).unwrap(), Seen::of(&local).unwrap());
+        let save = |s: &mut Seen, bytes: &[u8]| {
+            let kept = s.keep_others_unsent(&local);
+            std::fs::write(&local, bytes).unwrap();
+            s.wrote(&local);
+            kept
+        };
+        assert_eq!(save(&mut a, &named("A")), None);
+        a.synced(&push_seen(&c, &local, &a).unwrap().etag);
+        assert_eq!(save(&mut b, &named("B")), None, "A's save is on the server");
+        assert!(matches!(push_seen(&c, &local, &b), Err(SaveError::Stale(_))));
+        assert_eq!(c.content(&id, None).unwrap().unwrap().0, named("A"));
+        // the link tells the next session what B's version was made from, too
+        assert_eq!(link_for(&local).unwrap().etag, b.etag);
+        assert!(unsent(&local));
+        // set aside, so the document opens as it is on the server; B's version isn't lost
+        let kept = set_aside(&local).unwrap();
+        assert!(!local.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), named("B"));
+        // A goes on saving
+        save(&mut a, &named("A2"));
+        a.synced(&push_seen(&c, &local, &a).unwrap().etag);
+        // a save of A's that never got out is kept beside when B writes over it
+        save(&mut a, &named("A3"));
+        let kept = save(&mut b, &named("B2")).unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), named("A3"));
+    }
+
+    /// A save that reached the server but whose answer was lost isn't somebody else's change.
+    #[test]
+    fn own_save_with_a_lost_answer_is_no_conflict() {
+        use crate::remote::{Seen, push_seen};
+        let r = start("lost");
+        let c = client(&r);
+        let local = working_copy(&r, &c);
+        let id = make_id(0, "bracket/bracket.json");
+        let mut s = Seen::of(&local).unwrap();
+        let send_and_lose = |s: &mut Seen, name: &str| {
+            std::fs::write(&local, named(name)).unwrap();
+            s.wrote(&local);
+            c.put(&id, None, &named(name), &s.etag).unwrap();
+        };
+        // sent again as it is
+        send_and_lose(&mut s, "one");
+        s.synced(&push_seen(&c, &local, &s).unwrap().etag);
+        // sent again with more changes
+        send_and_lose(&mut s, "two");
+        std::fs::write(&local, named("three")).unwrap();
+        s.wrote(&local);
+        push_seen(&c, &local, &s).unwrap();
+        assert_eq!(c.content(&id, None).unwrap().unwrap().0, named("three"));
+    }
+
+    /// An earlier version of this session's own that someone puts back on the server is their change.
+    #[test]
+    fn an_older_own_version_put_back_is_a_conflict() {
+        use crate::remote::{Seen, push_seen};
+        let r = start("putback");
+        let c = client(&r);
+        let local = working_copy(&r, &c);
+        let id = make_id(0, "bracket/bracket.json");
+        let mut s = Seen::of(&local).unwrap();
+        let opened = std::fs::read(&local).unwrap();
+        let write = |s: &mut Seen, name: &str| {
+            std::fs::write(&local, named(name)).unwrap();
+            s.wrote(&local);
+        };
+        for name in ["41", "42"] {
+            write(&mut s, name);
+            s.synced(&push_seen(&c, &local, &s).unwrap().etag);
+        }
+        write(&mut s, "43");
+        for back in [named("41"), opened] {
+            let (_, now) = c.content(&id, None).unwrap().unwrap();
+            c.put(&id, None, &back, &now).unwrap();
+            assert!(matches!(push_seen(&c, &local, &s), Err(SaveError::Stale(_))));
+            assert_eq!(c.content(&id, None).unwrap().unwrap().0, back);
+        }
+    }
+
+    /// Two saves of the same size within one tick of the file system's clock are still two versions.
+    #[test]
+    fn saves_in_the_same_instant_have_their_own_etags() {
+        let r = start("tick");
+        let s = Server::new(vec![r.dir.join("projects")], "secret".into(), None);
+        let p = r.dir.join("projects/bracket/bracket.json");
+        let at = SystemTime::now();
+        let tag = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+            s.etag(&p).unwrap()
+        };
+        assert_ne!(tag("41"), tag("42"));
+    }
+
+    #[test]
+    fn a_blank_upload_is_no_document() {
+        let r = start("blank");
+        let c = client(&r);
+        let id = make_id(0, "bracket/bracket.json");
+        let (bytes, tag) = c.content(&id, None).unwrap().unwrap();
+        assert!(matches!(c.put(&id, None, b" \n", &tag), Err(SaveError::Other(_))));
+        assert_eq!(c.content(&id, None).unwrap().unwrap().0, bytes);
+    }
+
+    /// What is made is listed: names the lists leave out are refused, long ones work.
+    #[test]
+    fn odd_project_names() {
+        let r = start("names");
+        let c = client(&r);
+        for (path, body) in [
+            ("/api/projects", json!({"name": "target", "git": false})),
+            ("/api/projects", json!({"name": "x", "git": false, "folder": "node_modules"})),
+            ("/api/folders", json!({"name": "target"})),
+        ] {
+            assert!(c.post_json(path, &body).unwrap_err().contains("pick another name"), "{body}");
+        }
+        c.post_json("/api/folders", &json!({"name": "CNC"})).unwrap();
+        assert!(c.post_json(&format!("/api/folder/{}/rename", make_id(0, "CNC")), &json!({"name": "target"})).is_err());
+        for name in ["部".repeat(80), "x".repeat(240)] {
+            let v = c.post_json("/api/projects", &json!({"name": name, "git": false})).unwrap();
+            assert!(c.documents().unwrap().iter().any(|d| d.id == v["id"].as_str().unwrap()));
+        }
     }
 
     #[test]

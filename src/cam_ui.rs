@@ -2832,6 +2832,20 @@ pub fn gcode_found(c: &Cam, part: &Part, paths: &[Toolpath], found: Option<(glam
     crate::cam_post::gcode_noted(c, paths, ctx.origin, ctx.safe(), Some(cam_paths::work_zero_note(c, part)), stock)
 }
 
+/// What to say with a saved program: what is wrong with it, or that the simulation hasn't been through it.
+/// `sim`: the problems it found and whether it ran to the end. True for a problem.
+fn saved_note(sim: Option<(usize, bool)>, wrong: &[String]) -> (String, bool) {
+    if let Some(w) = wrong.first() {
+        return (format!(" · do not run it: {w}"), true);
+    }
+    match sim {
+        Some((n, _)) if n > 0 => (format!(" · the simulation found {n} problem(s)"), true),
+        Some((_, true)) => (String::new(), false),
+        Some((_, false)) => (" · the simulation hasn't run to the end: run it before cutting".into(), false),
+        None => (" · not simulated: run the simulation before cutting".into(), false),
+    }
+}
+
 pub(crate) fn export_dialog(app: &mut App) {
     let (Some(c), Some(part)) = (cam(app).cloned(), app.cam.part.clone()) else { return };
     if app.cam.computing {
@@ -2850,11 +2864,14 @@ pub(crate) fn export_dialog(app: &mut App) {
     let text = gcode_for(&c, &part, &app.cam.paths);
     match std::fs::write(&p, text) {
         Ok(()) => {
-            let crashes = app.cam.sim.as_ref().map(|s| s.events.len()).unwrap_or(0);
-            if crashes > 0 {
-                app.flash(format!("Saved {} · the simulation found {crashes} problem(s)", p.display()), ToastKind::Error);
+            let sim = app.cam.sim.as_ref().map(|s| (s.events.len(), s.done >= s.total()));
+            let wrong = crate::cam_verify::tool_problems(&[(&c, &app.cam.paths)]);
+            let (note, bad) = saved_note(sim, &wrong);
+            let text = format!("Saved {}{note}", p.display());
+            if bad {
+                app.flash(text, ToastKind::Error);
             } else {
-                app.flash_info(format!("Saved {}", p.display()), Some(std::time::Duration::from_secs(3)));
+                app.flash_info(text, Some(std::time::Duration::from_secs(if note.is_empty() { 3 } else { 8 })));
             }
             // a button to look at the CNC's page, if the list has one with an address
             crate::web_pages::hint(app, "cnc");
@@ -3520,6 +3537,15 @@ fn sim_card(app: &mut App, ui: &mut Ui, rect: egui::Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_program_says_when_nothing_checked_it() {
+        assert_eq!(saved_note(Some((0, true)), &[]), (String::new(), false));
+        assert!(saved_note(None, &[]).0.contains("not simulated"));
+        assert!(saved_note(Some((0, false)), &[]).0.contains("to the end"));
+        assert!(saved_note(Some((2, false)), &[]).1);
+        assert!(saved_note(Some((0, true)), &["T1 is two tools".into()]).1);
+    }
 
     #[test]
     fn side_names_skip_taken_ones() {

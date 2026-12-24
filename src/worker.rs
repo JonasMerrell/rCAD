@@ -45,6 +45,8 @@ pub enum Request {
     Project { id: u64, tag: usize, key: String, doc: Document, views: Vec<kernel::ProjReq> },
     /// Mass properties, point classification or ray casting on a Part Studio's solids (agent tools).
     Query { id: u64, doc: Document, query: serde_json::Value },
+    /// `kernel::KNOWN_BAD`.
+    KnownBad { features: Vec<(FeatId, u64)> },
     /// Stop the interference check or export with this id, running or still waiting (read as it arrives, not
     /// after what was asked before it). It is answered as usual, with the error "cancelled".
     Cancel { id: u64 },
@@ -118,6 +120,11 @@ pub fn worker_main() {
                 send(&Reply::Interference { id, result });
             }
             Request::Cancel { id } => kernel::job::cancel(id),
+            Request::KnownBad { features } => {
+                if let Ok(mut l) = kernel::KNOWN_BAD.lock() {
+                    *l = features;
+                }
+            }
             Request::SetStudios { studios } => {
                 if let Ok(mut s) = kernel::STUDIOS.lock() {
                     *s = studios;
@@ -327,6 +334,13 @@ pub struct KernelClient {
     /// everything before it). They stay skipped until that changes, so later rebuilds don't
     /// crash on them again.
     crashed: Vec<(usize, FeatId, u64, bool)>,
+    /// Those the worker has been told of (`Request::KnownBad`).
+    told_bad: Vec<(FeatId, u64)>,
+    /// Crashes since the last rebuild that finished, and those of them after the features were done.
+    streak: u32,
+    after_features: u32,
+    /// The projections not answered yet: (request, part studio, key).
+    projecting: Vec<(u64, usize, String)>,
     /// Last Part Studio list sent, re-sent when the worker restarts.
     studios: Vec<Document>,
     studios_json: String,
@@ -393,6 +407,10 @@ impl KernelClient {
             querying: None,
             crashes: 0,
             crashed: vec![],
+            told_bad: vec![],
+            streak: 0,
+            after_features: 0,
+            projecting: vec![],
             ctx,
             studios: vec![],
             studios_json: String::new(),
@@ -450,6 +468,7 @@ impl KernelClient {
         });
         self.proc = Some(Proc { child, stdin, rx });
         self.meshes.clear();
+        self.told_bad.clear();
         self.send(&Request::Ping);
         if !self.studios.is_empty() {
             let studios = self.studios.clone();
@@ -493,9 +512,21 @@ impl KernelClient {
 
     /// A rebuild reply arrived: finish the request in flight and keep the result unless stale.
     fn on_rebuilt(&mut self, id: u64, tag: usize, result: RebuildResult, out: &mut Vec<Outcome>) {
-        if self.inflight.as_ref().map(|f| f.0) == Some(id) {
-            self.inflight = None;
+        if let Some((_, _, doc, ..)) = self.inflight.take_if(|f| f.0 == id) {
+            // the document gets the frames and references found stored back in it: the features that
+            // crashed are known by it as it is then, too
+            if self.crashed.iter().any(|c| c.0 == tag) {
+                let d = kernel::stored_back(&doc, &result);
+                for (t, f, h, slow) in self.crashed.clone() {
+                    let now = fingerprint(&d, f).filter(|n| t == tag && *n != h && fingerprint(&doc, f) == Some(h));
+                    if let Some(n) = now.filter(|n| !self.crashed.iter().any(|c| c.0 == t && c.1 == f && c.2 == *n)) {
+                        self.crashed.push((t, f, n, slow));
+                    }
+                }
+                self.tell_bad();
+            }
             self.state = KernelState::Ready;
+            (self.streak, self.after_features) = (0, 0);
             log::info!("Part Studio {tag} built by the kernel");
             let replaced = self.dropped.contains(&id);
             self.dropped.retain(|d| *d != id);
@@ -584,6 +615,16 @@ impl KernelClient {
         self.start(tag, doc.clone(), vec![]);
     }
 
+    /// Tell the worker which features to skip: what builds these parts later (an export, a query, a drawing)
+    /// must not run into them again.
+    fn tell_bad(&mut self) {
+        let bad: Vec<(FeatId, u64)> = self.crashed.iter().map(|c| (c.1, c.2)).collect();
+        if bad != self.told_bad {
+            self.send(&Request::KnownBad { features: bad.clone() });
+            self.told_bad = bad;
+        }
+    }
+
     fn start_next(&mut self) {
         if self.inflight.is_none() && !self.queued.is_empty() {
             let (tag, d) = self.queued.remove(0);
@@ -602,6 +643,7 @@ impl KernelClient {
                 slow.push(*f);
             }
         }
+        self.tell_bad();
         let id = self.next_id;
         self.next_id += 1;
         self.inflight_key = if skip.is_empty() { self.cache_key(&doc) } else { 0 };
@@ -621,6 +663,7 @@ impl KernelClient {
         let id = self.next_id;
         self.next_id += 1;
         let views = views.into_iter().map(Into::into).collect();
+        self.projecting.push((id, tag, key.clone()));
         self.send(&Request::Project { id, tag, key, doc: doc.clone(), views });
     }
 
@@ -752,7 +795,10 @@ impl KernelClient {
                         self.send(&r);
                     }
                 }
-                Ev::Reply(Reply::Projected { tag, key, views, .. }) => out.push(Outcome::Projected(tag, key, views)),
+                Ev::Reply(Reply::Projected { id, tag, key, views }) => {
+                    self.projecting.retain(|p| p.0 != id);
+                    out.push(Outcome::Projected(tag, key, views));
+                }
                 Ev::Reply(Reply::Interference { id, result }) => {
                     self.job_done(id);
                     out.push(Outcome::Interference(result));
@@ -806,6 +852,7 @@ impl KernelClient {
     fn on_exit(&mut self, slow: bool, out: &mut Vec<Outcome>) {
         if !slow {
             self.crashes += 1;
+            self.streak += 1;
         }
         if let Some(mut p) = self.proc.take() {
             let _ = p.child.kill();
@@ -825,10 +872,14 @@ impl KernelClient {
         if self.querying.take().is_some() {
             out.push(Outcome::Queried(Err(format!("{what} during the query"))));
         }
+        // (no views: they could not be made)
+        for (_, tag, key) in std::mem::take(&mut self.projecting) {
+            out.push(Outcome::Projected(tag, key, vec![]));
+        }
         // (a stale request is not retried)
         let stale_before = self.stale_before;
         let retry = self.inflight.take().filter(|f| f.0 >= stale_before && !self.dropped.contains(&f.0));
-        if self.crashes > 50 {
+        if self.streak > 50 {
             self.state = KernelState::Error;
             return;
         }
@@ -844,10 +895,15 @@ impl KernelClient {
                     }
                 }
                 // stopped after the features, while meshing: trying again would only take as long
-                None if slow && !cancelled => {
-                    self.failure = Some(format!("{what} while meshing the parts of Part Studio {}", tag + 1));
+                // (crashed there twice: it would again)
+                None if !cancelled && (slow || self.after_features > 0) => {
+                    self.after_features = 0;
+                    let e = format!("{what} while meshing the parts of Part Studio {}", tag + 1);
+                    log::error!("{e}");
+                    self.failure = Some(e);
                     return;
                 }
+                None if !cancelled => self.after_features += 1,
                 _ => {}
             }
             let newer = self.queued.iter().position(|q| q.0 == tag).map(|i| self.queued.remove(i).1);
@@ -861,7 +917,7 @@ impl KernelClient {
 
 /// A hash of feature `id` with everything it can depend on: the variables, configurations,
 /// units and every feature up to it. `None` when the feature is gone.
-fn fingerprint(doc: &Document, id: FeatId) -> Option<u64> {
+pub(crate) fn fingerprint(doc: &Document, id: FeatId) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let i = doc.index_of(id)?;
     let json = serde_json::to_string(&(&doc.variables, &doc.configs, doc.active_config, &doc.units, &doc.features[..=i], &doc.custom_features)).ok()?;
@@ -891,6 +947,12 @@ impl KernelClient {
                 return Err("the modelling kernel keeps crashing".into());
             }
             // (an interference check or export, too, counts from when it last got somewhere)
+            // (a feature may have been given longer than that, or as long as it takes)
+            let limit = match self.limit {
+                _ if self.inflight.is_none() => limit,
+                Some(l) => limit.max(l.as_secs() + 60),
+                None => u64::MAX,
+            };
             let since = if self.inflight.is_some() { start.max(self.active_at) } else if !self.jobs.is_empty() { start.max(self.job_at) } else { start };
             if self.on_wait.is_some() {
                 let now = self.jobs.first().cloned().or_else(|| self.building());
@@ -962,11 +1024,13 @@ impl KernelClient {
     }
 
     pub fn project_blocking<V: Into<kernel::ProjReq>>(&mut self, tag: usize, key: &str, doc: &Document, views: Vec<V>) -> Result<Vec<kernel::ProjView>, String> {
+        let none = views.is_empty();
         self.project(tag, key.to_string(), doc, views);
         self.wait_for(|o| match o {
             Outcome::Projected(t, k, v) if t == tag && k == key => Some(v),
             _ => None,
         })
+        .and_then(|v| if v.is_empty() && !none { Err("the kernel crashed while drawing the views".into()) } else { Ok(v) })
     }
 }
 

@@ -269,6 +269,20 @@ pub fn erc(p: &Pcb, nl: &Netlist) -> Vec<Issue> {
             out.push(Issue::new("erc_footprint", a.sch, true, format!("{}: footprint {} is not in the library", a.reference, a.footprint)));
         }
     }
+    // the transistor symbols number their pins as a SOT-23 does; other packages differ
+    for a in p.parts.iter().filter(|a| a.symbol.starts_with("Q_") && ["TO-92", "TO-220", "SOT-223"].contains(&a.footprint.as_str())) {
+        let pins = if a.symbol.ends_with("MOS") { "1 G, 2 S, 3 D" } else { "1 B, 2 E, 3 C" };
+        out.push(Issue::new("erc_footprint", a.sch, false, format!("{}: the symbol's pins are {pins} (SOT-23); most transistors in {} are not. Check the datasheet, or use a symbol for that package", a.reference, a.footprint)));
+    }
+    // a net's pin the footprint has no pad for is an open circuit the board check can't see
+    for n in nl.nets.iter().filter(|n| n.pins.len() > 1) {
+        for (i, num) in &n.pins {
+            let a = &p.parts[*i];
+            if pcb_lib::footprint(&a.footprint).is_some_and(|f| !f.pads.iter().any(|x| &x.num == num)) {
+                out.push(Issue::new("erc_footprint", a.sch, true, format!("{} pin {num} ({}) has no pad on footprint {}", a.reference, n.name, a.footprint)));
+            }
+        }
+    }
     out.retain(|i| p.board.rules.checks(i.rule));
     out
 }

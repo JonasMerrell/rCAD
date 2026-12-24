@@ -235,6 +235,12 @@ pub struct App {
     /// Sketch button pressed with no plane selected: the next planar pick starts the sketch.
     pub awaiting_sketch_plane: bool,
     pub was_narrow: Option<bool>,
+    /// A text box other than a dialog's had the keyboard at the end of the last frame.
+    typing: bool,
+    /// The last undo step made by a drag: of what, when the button went down, the steps there were.
+    drag_step: Option<(egui::Id, f64, usize)>,
+    /// The window title last sent.
+    title: String,
     /// Model-check problem being pointed at in the viewport.
     pub issue_focus: Option<[f64; 3]>,
     /// Isolate: only some parts (or assembly instances) are shown until it ends. View state only.
@@ -356,6 +362,9 @@ impl App {
             home: Default::default(),
             awaiting_sketch_plane: false,
             was_narrow: None,
+            typing: false,
+            drag_step: None,
+            title: String::new(),
             issue_focus: None,
             isolation: None,
             notes: Default::default(),
@@ -455,6 +464,16 @@ impl App {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// `checkpoint` for something dragged with the pointer, which changes every frame: one step from
+    /// press to release.
+    fn drag_checkpoint(&mut self, ctx: &egui::Context, what: egui::Id) {
+        let press = ctx.input(|i| i.pointer.press_start_time());
+        if !same_drag(self.drag_step, what, press, self.undo.len()) {
+            self.checkpoint();
+        }
+        self.drag_step = press.map(|t| (what, t, self.undo.len()));
     }
 
     pub fn changed(&mut self) {
@@ -827,11 +846,13 @@ impl App {
         if let Some(s) = self.ws.studios.get_mut(self.cur_studio) {
             s.doc = self.doc.clone();
         }
+        crate::asm_ui::put_back(self);
         self.ws.active = self.tab;
     }
 
     pub fn load_workspace(&mut self, ws: crate::workspace::Workspace) {
         self.ws = ws;
+        self.asm.carried = None;
         // (documents from before the PCB ids: each tab gets one, linking it to its 3D studio)
         #[cfg(feature = "pcb")]
         crate::pcb::ensure_uids(&mut self.ws.pcbs);
@@ -904,6 +925,8 @@ impl App {
         #[cfg(feature = "pcb")]
         let pcb_before = crate::pcb_ui::history_pcb(self);
         self.ws = ws;
+        // (remembered from the workspace just replaced)
+        self.asm.carried = None;
         if cur >= self.ws.studios.len() {
             self.cur_studio = 0;
             self.undo.clear();
@@ -1099,6 +1122,7 @@ impl App {
         #[cfg(feature = "cam")]
         self.ws.refresh_machines();
         let json = serde_json::to_string_pretty(&self.ws).map_err(|e| e.to_string());
+        let others = crate::remote_ui::before_save(self, &p);
         match json.and_then(|j| crate::session::write_atomic(&p, j.as_bytes()).map_err(|e| e.to_string())) {
             Ok(()) => {
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&p));
@@ -1107,6 +1131,9 @@ impl App {
                 crate::build_cache::saved(self, &p);
                 let mut committed = crate::vcs_ui::after_save(self, &p);
                 committed += &crate::remote_ui::after_save(self, &p);
+                if let Some(o) = others {
+                    committed += &format!(" · another rCAD here had a save of it that was never sent: kept in {}", o.display());
+                }
                 let secs = if committed.is_empty() { 2 } else { 4 };
                 self.flash_info(format!("Saved {}{committed}", crate::remote_ui::shown_path(&p)), Some(Duration::from_secs(secs)));
                 self.path = Some(p.clone());
@@ -1540,6 +1567,20 @@ impl App {
         crate::build_cache::key(&self.doc, || serde_json::to_string(&self.studio_docs()).unwrap_or_default())
     }
 
+    /// Zoom to fit what the current tab shows.
+    pub fn fit_tab(&mut self) {
+        match self.tab {
+            crate::workspace::Tab::Assembly(_) => crate::asm_ui::fit(self),
+            #[cfg(feature = "cam")]
+            crate::workspace::Tab::Cam(_) => crate::cam_ui::fit(self),
+            #[cfg(feature = "fea")]
+            crate::workspace::Tab::Sim(_) => crate::fea_ui::fit(self),
+            #[cfg(feature = "pcb")]
+            crate::workspace::Tab::Pcb(_) => crate::pcb_ui::fit(self),
+            _ => self.fit_view(),
+        }
+    }
+
     pub fn fit_view(&mut self) {
         let (lo, hi) = self.model_bounds();
         self.camera.fit(lo.as_vec3(), hi.as_vec3());
@@ -1580,6 +1621,12 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // Esc closes what is on top of the window (the shortcut list, a right-click menu, a text
+        // box being typed in) and does nothing else
+        let on_top = self.session.show_shortcuts || self.context_menu.is_some() || self.typing;
+        if on_top && ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
         let (ctrl, shift) = key_mods(ctx);
@@ -1796,12 +1843,24 @@ impl App {
             });
             return;
         }
-        Frame::new().fill(theme::panel_2()).corner_radius(theme::radius() + 2).inner_margin(Margin::symmetric(3, 1)).show(ui, |ui| {
+        // a chip isn't broken over two rows, so one too wide for what is left of this row (going by
+        // its width in the last frame) starts the next instead of running off the window
+        let id = ui.next_auto_id().with("group-width");
+        let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+        if ui.layout().main_wrap() && width > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
+        let r = Frame::new().fill(theme::panel_2()).corner_radius(theme::radius() + 2).inner_margin(Margin::symmetric(3, 1)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 add(ui);
             });
         });
+        let now = r.response.rect.width();
+        if (now - width).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, now));
+            ui.ctx().request_repaint();
+        }
         ui.spacing_mut().item_spacing.x = 1.0;
     }
 
@@ -2079,7 +2138,7 @@ impl App {
             }
         }
         if ui.button("Zoom to fit (F)").clicked() {
-            self.fit_view();
+            self.fit_tab();
             ui.close();
         }
         if matches!(self.tab, crate::workspace::Tab::Studio(_)) {
@@ -3038,6 +3097,11 @@ impl App {
 
     fn set_part(&mut self, id: doc::BodyId, f: impl FnOnce(&mut doc::PartProps)) {
         self.checkpoint();
+        self.set_part_props(id, f);
+    }
+
+    /// `set_part` without an undo step.
+    fn set_part_props(&mut self, id: doc::BodyId, f: impl FnOnce(&mut doc::PartProps)) {
         let key = doc::body_key(id);
         let mut p = self.doc.parts.get(&key).cloned().unwrap_or_default();
         let was_hidden = p.hidden;
@@ -3137,8 +3201,10 @@ impl App {
                 }
                 ui.menu_button("Appearance", |ui| {
                     let mut c = self.part_color(id);
-                    if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
-                        self.set_part(id, |p| p.color = Some([c.r(), c.g(), c.b()]));
+                    let was = c;
+                    if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) && c != was {
+                        self.drag_checkpoint(ui.ctx(), egui::Id::new(("part-color", id)));
+                        self.set_part_props(id, |p| p.color = Some([c.r(), c.g(), c.b()]));
                     }
                     ui.horizontal_wrapped(|ui| {
                         let cur = self.part_props(id).finish;
@@ -3229,7 +3295,7 @@ impl App {
             });
         }
         if !edits.is_empty() || del.is_some() {
-            self.checkpoint();
+            self.drag_checkpoint(ui.ctx(), egui::Id::new(("decal", edits.first().map(|e| e.0), del)));
             for (i, w, a) in edits {
                 self.doc.decals[i].width = w;
                 self.doc.decals[i].angle = a;
@@ -3501,10 +3567,16 @@ impl App {
     pub fn solve_sketches(&mut self) {
         let (vars, _) = self.doc.var_values();
         let env = crate::expr::Env { vars: &vars, units: self.doc.units };
+        let mut stuck: Vec<String> = vec![];
         for f in &mut self.doc.features {
             if let Op::Sketch { sketch, .. } = &mut f.op {
-                sketch.solve(&env, &[]);
+                if !sketch.solve(&env, &[]).ok {
+                    stuck.push(f.name.clone());
+                }
             }
+        }
+        if !stuck.is_empty() {
+            self.flash(format!("{} can't be solved at these sizes and keeps its last shape: its constraints conflict", stuck.join(", ")), ToastKind::Error);
         }
     }
 
@@ -3563,13 +3635,16 @@ impl App {
                 ui.end_row();
             }
             ui.add(egui::TextEdit::singleline(&mut self.var_name).hint_text("name").desired_width(90.0));
-            ui.add(egui::TextEdit::singleline(&mut self.var_value).hint_text("value").desired_width(90.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.var_value).hint_text("value").desired_width(90.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let valid = is_ident(&self.var_name) && !self.var_value.trim().is_empty() && !self.doc.variables.iter().any(|v| v.name == self.var_name);
-            if ui.add_enabled(valid, egui::Button::new("Add")).clicked() {
+            if ui.add_enabled(valid, egui::Button::new("Add")).clicked() || (enter && valid) {
                 self.checkpoint();
                 self.doc.variables.push(doc::Variable { name: self.var_name.trim().into(), expr: self.var_value.trim().into() });
                 self.var_name.clear();
                 self.var_value.clear();
+                // a dimension may have been waiting for this name
+                self.solve_sketches();
                 self.changed();
             }
             ui.end_row();
@@ -3583,6 +3658,7 @@ impl App {
             };
             self.checkpoint();
             self.doc.variables.remove(i);
+            self.solve_sketches();
             self.changed();
         }
         ui.add_space(4.0);
@@ -4140,7 +4216,6 @@ impl App {
                     _ => self.cur_studio,
                 };
                 self.ws.sims.push(crate::fea::Study { name: format!("Simulation {n}"), studio, ..Default::default() });
-                self.fea = Default::default();
                 self.switch_tab(Tab::Sim(n - 1));
             }
             #[cfg(feature = "pcb")]
@@ -4425,9 +4500,7 @@ impl eframe::App for App {
             crate::web_pages::frame(self, &ctx);
             crate::plugin_ui::frame(self, &ctx);
             crate::session::windows(self, &ctx);
-            if ctx.input(|i| i.viewport().title.as_deref() != Some("rCAD")) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("rCAD".into()));
-            }
+            set_title(&ctx, &mut self.title, "rCAD".into());
             return;
         }
         // isolation belongs to the tab it was started in
@@ -4441,7 +4514,7 @@ impl eframe::App for App {
             self.notes.edit = None;
         }
         // while Claude changes the document the editor is locked (claude_ui), keys included
-        if !self.claude_busy() {
+        if !self.claude_busy() && !keys_taken(&ctx) {
             crate::palette::shortcut(self, &ctx);
             self.shortcuts(&ctx);
         }
@@ -4591,11 +4664,39 @@ impl eframe::App for App {
         crate::session::windows(self, &ctx);
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled document".into());
         let on = crate::remote_ui::status(self).map(|s| format!(" ({s})")).unwrap_or_default();
+        self.typing = typing_outside_dialog(&ctx);
         let title = format!("rCAD · {}{name}{on}", if self.is_dirty() { "• " } else { "" });
-        if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        }
+        set_title(&ctx, &mut self.title, title);
     }
+}
+
+/// The keyboard belongs to a prompt over the window or to an open menu or dropdown (which Esc
+/// closes): the editor's shortcuts stay quiet.
+fn keys_taken(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some()
+}
+
+/// Whether a change belongs to the undo step `last` made: the same thing, the button held down since
+/// then, and no other step made or undone in between.
+fn same_drag(last: Option<(egui::Id, f64, usize)>, what: egui::Id, press: Option<f64>, steps: usize) -> bool {
+    press.is_some_and(|t| last == Some((what, t, steps)))
+}
+
+/// Give the window its title when it changed since the last one sent. The window can't be asked: on
+/// X11 it always says "", and each title sent draws another frame, so it would never come to rest.
+fn set_title(ctx: &egui::Context, last: &mut String, title: String) {
+    if *last != title {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+        *last = title;
+    }
+}
+
+/// A text box has the keyboard, and it isn't in one of the dialogs that Esc cancels as a whole.
+fn typing_outside_dialog(ctx: &egui::Context) -> bool {
+    let dialogs = ["feature-dialog", "dim-edit", "sk-pattern", "mate-dialog", "cam-settings"].map(egui::Id::new);
+    // (not `read_response`: in the frame of a click that takes the focus from a box just given it)
+    let layer = ctx.memory(|m| m.focused()).and_then(|id| ctx.viewport(|v| v.this_pass.widgets.get(id).map(|w| w.layer_id.id)));
+    ctx.text_edit_focused() && layer.is_some_and(|l| !dialogs.contains(&l))
 }
 
 // ---------------------------------------------------------------- widgets
@@ -4896,5 +4997,119 @@ mod view_filter_tests {
         let old: Document = serde_json::from_str(&plain).unwrap();
         assert!(old.view.is_default());
         assert_eq!(crate::build_cache::key(&d, String::new), key, "hiding sketches needs no rebuild");
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// One frame drawing `add`; true when the shortcuts would be quiet at the start of the next.
+    fn frame(ctx: &egui::Context, add: impl FnMut(&mut Ui)) -> bool {
+        let _ = ctx.run_ui(Default::default(), add);
+        keys_taken(ctx)
+    }
+
+    #[test]
+    fn prompts_and_dropdowns_keep_the_keys() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, |_| {}));
+        // a prompt over the window, until it is gone
+        frame(&ctx, |ui| {
+            egui::Modal::new(egui::Id::new("prompt")).show(ui.ctx(), |ui| ui.label("Sure?"));
+        });
+        let mut taken = false;
+        let _ = ctx.run_ui(Default::default(), |ui| taken = keys_taken(ui.ctx()));
+        assert!(taken, "a prompt is open");
+        frame(&ctx, |_| {});
+        assert!(!frame(&ctx, |_| {}));
+        // an open dropdown
+        egui::Popup::open_id(&ctx, egui::Id::new("combo"));
+        assert!(keys_taken(&ctx));
+    }
+
+    #[test]
+    fn a_drag_is_one_undo_step() {
+        let (a, b) = (egui::Id::new("a"), egui::Id::new("b"));
+        let last = Some((a, 2.5, 4));
+        assert!(same_drag(last, a, Some(2.5), 4));
+        // the first change, another press, a click or typed value, something else, an undo in between
+        assert!(!same_drag(None, a, Some(2.5), 4));
+        assert!(!same_drag(last, a, Some(3.0), 4));
+        assert!(!same_drag(last, a, None, 4));
+        assert!(!same_drag(last, b, Some(2.5), 4));
+        assert!(!same_drag(last, a, Some(2.5), 3));
+    }
+
+    #[test]
+    fn toolbar_groups_wrap_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), ..Default::default() };
+        let mut rects = vec![];
+        for _ in 0..3 {
+            rects.clear();
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for _ in 0..5 {
+                        App::group(ui, |ui| rects.push(ui.allocate_space(egui::vec2(150.0, 20.0)).1));
+                    }
+                });
+            });
+        }
+        assert!(rects.iter().all(|r| r.right() <= 400.0), "{rects:?}");
+        // two to a row
+        let row = |i: usize| (rects[i].top() / 24.0) as i32;
+        assert_eq!([0, 1, 2, 3, 4].map(row), [0, 0, 1, 1, 2], "{rects:?}");
+    }
+
+    #[test]
+    fn a_title_is_sent_once() {
+        let ctx = egui::Context::default();
+        let mut last = String::new();
+        let mut sent = |t: &str| {
+            let out = ctx.run_ui(Default::default(), |ui| set_title(ui.ctx(), &mut last, t.into()));
+            out.viewport_output.values().flat_map(|v| &v.commands).filter(|c| matches!(c, egui::ViewportCommand::Title(_))).count()
+        };
+        assert_eq!([sent("rCAD"), sent("rCAD"), sent("rCAD · part.json"), sent("rCAD · part.json")], [1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn typing_in_a_dialog_is_not_typing_elsewhere() {
+        for (area, want) in [("feature-dialog", false), ("command-search", true)] {
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            for _ in 0..3 {
+                let _ = ctx.run_ui(Default::default(), |ui| {
+                    egui::Area::new(egui::Id::new(area)).show(ui.ctx(), |ui| ui.text_edit_singleline(&mut text).request_focus());
+                });
+            }
+            assert!(ctx.text_edit_focused());
+            let mut typing = false;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                egui::Area::new(egui::Id::new(area)).show(ui.ctx(), |ui| ui.text_edit_singleline(&mut text));
+                typing = typing_outside_dialog(ui.ctx());
+            });
+            assert_eq!(typing, want, "{area}");
+        }
+    }
+
+    #[test]
+    fn a_box_opened_by_a_click_keeps_the_keyboard() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(300.0, 300.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut text = String::new();
+        // the click's release opens a box elsewhere, which asks for the focus
+        for (events, open) in [(vec![egui::Event::PointerMoved(at), button(true)], false), (vec![button(false)], true)] {
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if open {
+                    egui::Area::new(egui::Id::new("note-editor")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
+                        ui.text_edit_singleline(&mut text).request_focus();
+                    });
+                }
+                typing_outside_dialog(ui.ctx());
+            });
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some());
     }
 }

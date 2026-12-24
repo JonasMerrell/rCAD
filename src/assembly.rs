@@ -121,6 +121,151 @@ pub fn leaves_shown(all: &[Assembly], inst: &Instance) -> Vec<(Leaf, bool)> {
     out
 }
 
+/// A mate connector on a part inside a sub-assembly, remembered by which part it is on and where on it.
+/// Connectors keep the part's number among the sub-assembly's parts and a place in the sub-assembly's
+/// coordinates; both go wrong when a part in there is added, removed or moved.
+#[derive(Clone, Debug)]
+pub struct Carried {
+    asm: usize,
+    mate: u64,
+    first: bool,
+    inst: u64,
+    on: ConnRef,
+    /// The instances to go through to the part, and the connector in the part's own coordinates.
+    path: Vec<u64>,
+    local: Frame3,
+}
+
+impl Carried {
+    /// The assembly the mate is in.
+    pub fn assembly(&self) -> usize {
+        self.asm
+    }
+}
+
+/// The way to each part of an instance (the ids of the instances inside it) and the part's pose, in
+/// the order of `leaves_shown`.
+fn leaf_paths(all: &[Assembly], inst: &Instance) -> Vec<(Vec<u64>, Pose)> {
+    fn rec(all: &[Assembly], inst: &Instance, acc: Pose, path: &mut Vec<u64>, out: &mut Vec<(Vec<u64>, Pose)>) {
+        match inst.sub {
+            None => out.push((path.clone(), acc)),
+            Some(k) if path.len() < 8 => {
+                for c in all.get(k).map(|a| a.instances.as_slice()).unwrap_or_default() {
+                    path.push(c.id);
+                    rec(all, c, acc.compose(&c.pose), path, out);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    rec(all, inst, Pose::default(), &mut vec![], &mut out);
+    out
+}
+
+/// Remember every mate connector on a part inside a sub-assembly, before the assemblies change;
+/// `put_back` then keeps each on its part.
+pub fn carry(all: &[Assembly]) -> Vec<Carried> {
+    let mut out = vec![];
+    for (asm, a) in all.iter().enumerate() {
+        for x in a.instances.iter().filter(|x| x.sub.is_some()) {
+            let mut paths = None;
+            for m in &a.mates {
+                for (first, c) in [(true, m.a), (false, m.b)] {
+                    let Some(c) = c.filter(|c| c.inst == x.id) else { continue };
+                    let Some(on) = c.on else { continue };
+                    let paths = paths.get_or_insert_with(|| leaf_paths(all, x));
+                    let Some((path, p)) = paths.get(on.leaf as usize) else { continue };
+                    let local = (p.inverse_apply(c.origin.into()), p.inverse_dir(c.z.into()), p.inverse_dir(c.x.into()));
+                    out.push(Carried { asm, mate: m.id, first, inst: x.id, on, path: path.clone(), local });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Put connectors remembered by `carry` back on their parts where those are now. One whose part is gone
+/// is left on no part, so its mate shows as failed. `now` gives an assembly's index after the change
+/// (None when it was removed).
+pub fn put_back(all: &mut [Assembly], carried: &[Carried], now: &dyn Fn(usize) -> Option<usize>) {
+    for k in carried {
+        let Some(ai) = now(k.asm) else { continue };
+        let Some(x) = all.get(ai).and_then(|a| a.instance(k.inst)) else { continue };
+        let found = leaf_paths(all, x).into_iter().enumerate().find(|(_, (p, _))| *p == k.path);
+        let Some(m) = all[ai].mates.iter_mut().find(|m| m.id == k.mate) else { continue };
+        let c = if k.first { &mut m.a } else { &mut m.b };
+        // (not one picked again since)
+        let Some(c) = c.as_mut().filter(|c| c.inst == k.inst && c.on.is_some_and(|on| on.kind == k.on.kind && on.name == k.on.name && on.size == k.on.size)) else { continue };
+        let leaf = found.as_ref().map(|(i, _)| *i as u32).unwrap_or(u32::MAX);
+        c.on = c.on.map(|on| ConnRef { leaf, ..on });
+        if let Some((_, (_, p))) = found {
+            let near = |a: [f64; 3], b: DVec3| (DVec3::from(a) - b).length() < 1e-9;
+            let (o, z, xx) = (p.apply(k.local.0), p.dir(k.local.1), p.dir(k.local.2));
+            // (one that stayed keeps its very numbers)
+            if !(near(c.origin, o) && near(c.z, z) && near(c.x, xx)) {
+                (c.origin, c.z, c.x) = (o.into(), z.into(), xx.into());
+            }
+        }
+    }
+}
+
+/// The volume-weighted centre of an instance's parts, in its own coordinates.
+fn centre_of<'m>(all: &[Assembly], x: &Instance, mesh: &dyn Fn(usize, BodyId) -> Option<&'m BodyMesh>) -> DVec3 {
+    let (mut sum, mut w) = (DVec3::ZERO, 0.0);
+    for l in leaves_with(all, x, true) {
+        if let Some(m) = mesh(l.studio, l.body) {
+            let v = m.volume.abs().max(1e-9);
+            sum += l.pose.apply(m.centroid.into()) * v;
+            w += v;
+        }
+    }
+    if w > 0.0 { sum / w } else { DVec3::ZERO }
+}
+
+/// Bring the sub-assemblies inside assembly `ai` up to date with their parts, innermost first: their
+/// connectors follow the geometry, their mates are solved again when that moved something, and the
+/// mates onto their parts from outside follow in turn.
+pub fn settle_subs<'m>(all: &mut [Assembly], ai: usize, mesh: &dyn Fn(usize, BodyId) -> Option<&'m BodyMesh>) {
+    fn order(all: &[Assembly], k: usize, depth: usize, out: &mut Vec<usize>) {
+        for s in all.get(k).into_iter().flat_map(|a| a.instances.iter().filter_map(|x| x.sub)) {
+            if depth < 8 && !out.contains(&s) {
+                order(all, s, depth + 1, out);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    let mut subs = vec![];
+    order(all, ai, 0, &mut subs);
+    subs.retain(|k| *k != ai && *k < all.len());
+    for k in subs {
+        let carried = carry(all);
+        refresh_connectors(all, k, mesh);
+        let centers: Vec<(u64, DVec3)> = all[k].instances.iter().map(|x| (x.id, centre_of(all, x, mesh))).collect();
+        if solve_if_failing(&mut all[k], &|x| centers.iter().find(|c| c.0 == x.id).map(|c| c.1).unwrap_or(DVec3::ZERO)) {
+            put_back(all, &carried, &Some);
+        }
+    }
+}
+
+/// Solve when some mate doesn't hold, and keep the outcome only when fewer fail than before (mates in
+/// conflict would otherwise nudge the parts at every look). Whether anything moved.
+pub fn solve_if_failing(asm: &mut Assembly, centers: &dyn Fn(&Instance) -> DVec3) -> bool {
+    let before = failed_mates(asm).len();
+    if before == 0 {
+        return false;
+    }
+    let old = asm.clone();
+    if solve(asm, &[], centers).failed.len() < before {
+        return true;
+    }
+    *asm = old;
+    false
+}
+
 /// The parts in sight of assembly `ai` placed in its coordinates, for a STEP export:
 /// (studio, body, row-major 3x4 pose, name). Parts inside sub-assemblies are named after the
 /// instance with a number.
@@ -427,6 +572,25 @@ impl Assembly {
             g.members.retain(|m| !ids.contains(m));
         }
         self.prune_groups();
+    }
+
+    /// After instances were removed: drop the mates that were on them, the relations of mates that are
+    /// gone, and their places in the groups and explode steps.
+    pub fn prune(&mut self) {
+        let have: std::collections::HashSet<u64> = self.instances.iter().map(|x| x.id).collect();
+        self.mates.retain(|m| [m.a, m.b].into_iter().flatten().all(|c| have.contains(&c.inst)));
+        self.prune_relations();
+        for st in &mut self.explode_steps {
+            st.insts.retain(|i| have.contains(i));
+        }
+        self.explode_steps.retain(|st| !st.insts.is_empty());
+        self.prune_groups();
+    }
+
+    /// Drop relations of mates that are gone: they couple nothing.
+    pub fn prune_relations(&mut self) {
+        let mates = &self.mates;
+        self.relations.retain(|r| r.mates().all(|id| mates.iter().any(|m| m.id == id)));
     }
 
     /// Drop deleted instances from the groups, and groups that no longer hold two.
@@ -1124,6 +1288,28 @@ pub fn failed_mates(asm: &Assembly) -> Vec<u64> {
     failed
 }
 
+/// Mates standing outside their travel limits (something else holds the parts there).
+pub fn over_limit(asm: &Assembly) -> Vec<u64> {
+    let out = |m: &Mate| -> Option<bool> {
+        let lim = m.limits?;
+        let (a, b) = (asm.world(m.a.as_ref()?)?, asm.world(m.b.as_ref()?)?);
+        let (lo, hi) = (lim[0].min(lim[1]), lim[0].max(lim[1]));
+        Some(match m.kind {
+            MateKind::Revolute => {
+                // whole turns don't show in the poses: beyond only when no turn of it is within
+                let v = asm.mate_turn(m, a, b).to_degrees();
+                (-2..=2).all(|k| v + 360.0 * k as f64 + 0.05 < lo || v + 360.0 * k as f64 - 0.05 > hi)
+            }
+            MateKind::Slider | MateKind::Cylindrical => {
+                let v = mate_slide(m, a, b);
+                v < lo - 0.01 || v > hi + 0.01
+            }
+            _ => false,
+        })
+    };
+    asm.mates.iter().filter(|m| !m.suppressed && out(m) == Some(true)).map(|m| m.id).collect()
+}
+
 /// The X axis a connector with Z axis `z` gets: the same for `z` and `-z`, so connectors on
 /// opposed faces (fastened face to face) line up without turning the part over.
 pub fn connector_x(o: DVec3, z: DVec3) -> DVec3 {
@@ -1206,8 +1392,8 @@ fn nearest_on_face(mesh: &BodyMesh, fi: usize, p: DVec3) -> Option<DVec3> {
 }
 
 /// Find a connector's geometry on its part (`mesh`, in the part's own coordinates; `o`, `z` too).
-/// With no record of what it was on (older files), it is attached to what it sits on, or to the
-/// nearest parallel face whose outline holds it. Returns the new origin and the reference.
+/// With no record of what it was on (older files, or placed by coordinates), it is attached to what
+/// it sits on, if anything. Returns the new origin and the reference.
 fn locate(mesh: &BodyMesh, on: Option<ConnRef>, leaf: u32, o: DVec3, z: DVec3) -> Option<(DVec3, ConnRef)> {
     let tol = 1e-3 * (1.0 + o.length() * 1e-3);
     let planes = |want: Option<ConnRef>| -> Option<(DVec3, ConnRef)> {
@@ -1295,9 +1481,9 @@ fn locate(mesh: &BodyMesh, on: Option<ConnRef>, leaf: u32, o: DVec3, z: DVec3) -
         Some(r) if r.kind == 1 => axes(Some(r)),
         Some(r) => lines(Some(r.index)),
         None => {
-            // what it sits on now, else the nearest parallel face that holds it
+            // what it sits on now; one placed in the open (inside a bore, off the part) stays there
             let exact = |x: Option<(DVec3, ConnRef)>| x.filter(|(q, _)| (*q - o).length() < tol);
-            exact(planes(None)).or_else(|| exact(axes(None))).or_else(|| exact(lines(None))).or_else(|| planes(None))
+            exact(planes(None)).or_else(|| exact(axes(None))).or_else(|| exact(lines(None)))
         }
     }
 }
@@ -1691,6 +1877,17 @@ mod tests {
         assert_eq!(refresh_connectors(&mut all, 0, &|_, _| Some(&gone)), vec![3]);
         // the moving side of a new mate is the less constrained one
         assert_eq!(mate_anchor(&all[0], 3), vec![1]);
+    }
+
+    #[test]
+    fn a_connector_placed_in_the_open_stays_there() {
+        let slab = slab(10.0);
+        // 15 mm above the top face: not pulled down onto it
+        assert!(locate(&slab, None, 0, DVec3::new(20.0, 20.0, 25.0), DVec3::Z).is_none());
+        // one that sits on the face is attached to it, and follows it
+        let (q, r) = locate(&slab, None, 0, DVec3::new(20.0, 20.0, 10.0), DVec3::Z).unwrap();
+        assert_eq!((r.kind, r.index), (0, 1));
+        assert!((q.z - 10.0).abs() < 1e-9);
     }
 
     #[test]

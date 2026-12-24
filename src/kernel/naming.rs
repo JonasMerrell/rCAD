@@ -425,6 +425,26 @@ impl Model<'_> {
         }
     }
 
+    /// Body `bi` is moved, giving `moved`: the names its faces go by move along.
+    pub(super) fn name_moved(&mut self, bi: usize, moved: &Shape) {
+        let _p = prof::scope("naming");
+        let (old, new) = (unique_faces(&self.bodies[bi].shape), unique_faces(moved));
+        if old.len() != new.len() || old.len() > 600 || self.named.is_empty() {
+            return;
+        }
+        mesh_faces(&old);
+        mesh_faces(&new);
+        let mut more = vec![];
+        for (f, g) in old.iter().zip(&new) {
+            let (Some(s), Some(surf)) = (surf_of(f), surf_of(g)) else { continue };
+            // (a face can be several features' work: flush faces joined to one)
+            for n in self.named.iter().filter(|n| overlap(&s, f, &n.surf, &n.face)) {
+                more.push(Named { name: n.name.clone(), face: Face::from_face(&g.inner), surf });
+            }
+        }
+        self.named.extend(more);
+    }
+
     /// How many faces have names.
     pub(super) fn named_count(&self) -> usize {
         self.named.len()

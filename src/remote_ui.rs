@@ -12,7 +12,7 @@ use egui::{Align, Frame, Layout, Margin, RichText};
 
 use crate::app::{App, ToastKind};
 use crate::icons;
-use crate::remote::{self, Client, Listing, Opened, ProjectFile, Pushed, RemoteDoc, SaveError, Server};
+use crate::remote::{self, Client, Listing, Opened, ProjectFile, Pushed, RemoteDoc, SaveError, Seen, Server};
 use crate::theme;
 
 /// How often an open remote document is checked for changes made over there.
@@ -54,13 +54,18 @@ pub struct RemoteUi {
     opening: Option<(String, Receiver<Result<Opened, String>>)>,
     /// The open document, when it is a working copy of a remote one.
     current: Option<PathBuf>,
+    /// What this window holds of it (other sessions here can share the working copy).
+    seen: Option<(PathBuf, Seen)>,
+    /// The last save of it never reached the other computer (as of the last check that found a change).
+    unsent: bool,
     saving: Option<(PathBuf, Receiver<Result<Pushed, SaveError>>)>,
     /// Saved again while the last save was still going over.
     save_again: Option<PathBuf>,
     conflict: Option<Conflict>,
     /// A reload / keep mine / copy under way: the document to open when it's done (None: stay).
     resolving: Option<Receiver<Result<Option<PathBuf>, String>>>,
-    polling: Rx<Result<Option<String>, String>>,
+    /// The remote copy's etag when it changed, and whether the save here was never sent.
+    polling: Rx<Result<(Option<String>, bool), String>>,
     polled: Option<Instant>,
     /// The remote copy changed (its etag), and the etag the user said "not now" to.
     changed: Option<String>,
@@ -124,7 +129,11 @@ fn load_docs(app: &mut App) {
 /// A document was opened: follow it when it is a working copy of a remote one.
 pub fn document_opened(app: &mut App, p: &Path) {
     let r = &mut app.remote;
-    r.current = remote::link_for(p).map(|_| p.to_path_buf());
+    r.seen = Seen::of(p).map(|s| (p.to_path_buf(), s));
+    r.current = r.seen.as_ref().map(|_| p.to_path_buf());
+    // (a check still under way is about the document open before)
+    r.polling = None;
+    r.unsent = false;
     r.changed = None;
     r.dismissed = None;
     r.offline = None;
@@ -135,6 +144,39 @@ pub fn document_opened(app: &mut App, p: &Path) {
     r.cache_pushed = None;
 }
 
+/// Unsaved work on `p` was recovered from an autosave written at `when`. If the working copy was
+/// saved or fetched again after that, the work may be older than what is there: its next save asks.
+pub fn document_recovered(app: &mut App, p: &Path, when: Option<std::time::SystemTime>) {
+    document_opened(app, p);
+    let newer = match (remote::link_written(p), when) {
+        (Some(l), Some(w)) => l > w,
+        _ => false,
+    };
+    if let Some((_, s)) = app.remote.seen.as_mut().filter(|_| newer) {
+        *s = Seen { etag: "recovered".into(), ours: vec![] };
+    }
+}
+
+/// Before a save to `p`: another session's save there that never reached the other computer is
+/// kept beside it. Where, if there was one.
+pub fn before_save(app: &App, p: &Path) -> Option<PathBuf> {
+    seen_of(app, p)?.keep_others_unsent(p)
+}
+
+fn seen_of(app: &App, p: &Path) -> Option<Seen> {
+    app.remote.seen.as_ref().filter(|(q, _)| q == p).map(|(_, s)| s.clone()).or_else(|| Seen::of(p))
+}
+
+/// A save or a "keep mine" is still going over: closing now would cut it off.
+pub fn sending(app: &App) -> bool {
+    app.remote.saving.is_some() || app.remote.save_again.is_some() || app.remote.resolving.is_some()
+}
+
+/// A save met a change made on the other computer and waits for the user's choice.
+pub fn in_conflict(app: &App) -> bool {
+    app.remote.conflict.is_some()
+}
+
 /// After a save to `p`: send it back when it is a working copy. A note for the "Saved" message.
 pub fn after_save(app: &mut App, p: &Path) -> String {
     let Some(link) = remote::link_for(p) else {
@@ -143,6 +185,10 @@ pub fn after_save(app: &mut App, p: &Path) -> String {
     };
     ensure_loaded(app);
     app.remote.current = Some(p.to_path_buf());
+    if let Some(mut s) = seen_of(app, p) {
+        s.wrote(p);
+        app.remote.seen = Some((p.to_path_buf(), s));
+    }
     let host = app.remote.server.as_ref().map(|s| s.label()).unwrap_or(link.host.clone());
     if app.remote.server.is_none() {
         return format!(" here only: pair with {host} again (File > Open from another computer) to send it");
@@ -150,14 +196,15 @@ pub fn after_save(app: &mut App, p: &Path) -> String {
     if app.remote.saving.is_some() {
         app.remote.save_again = Some(p.to_path_buf());
     } else {
-        start_push(app, p.to_path_buf(), None);
+        start_push(app, p.to_path_buf());
     }
     " (sending it…)".into()
 }
 
-fn start_push(app: &mut App, p: PathBuf, base: Option<String>) {
+fn start_push(app: &mut App, p: PathBuf) {
     let q = p.clone();
-    if let Some(rx) = with_client(app, move |c| remote::push(c, &q, base.as_deref()), |e| Err(SaveError::Other(e))) {
+    let Some(seen) = seen_of(app, &p) else { return };
+    if let Some(rx) = with_client(app, move |c| remote::push_seen(c, &q, &seen), |e| Err(SaveError::Other(e))) {
         app.remote.saving = Some((p, rx));
     }
 }
@@ -255,6 +302,11 @@ fn poll_results(app: &mut App) {
             let host = host_name(app);
             match res {
                 Ok(done) => {
+                    if let Some((_, s)) = app.remote.seen.as_mut().filter(|(q, _)| *q == p) {
+                        s.synced(&done.etag);
+                    }
+                    // (a check still under way may have seen the copy before this save)
+                    app.remote.polling = None;
                     app.remote.changed = None;
                     app.remote.offline = None;
                     let mut note = String::new();
@@ -267,13 +319,15 @@ fn poll_results(app: &mut App) {
                     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     let me = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "mine".into());
                     app.remote.conflict = Some(Conflict { local: p.clone(), theirs, copy_name: format!("{stem} ({me})") });
-                    app.remote.save_again = None;
+                    if app.remote.save_again.as_ref() == Some(&p) {
+                        app.remote.save_again = None;
+                    }
                 }
                 Err(SaveError::Busy(e)) => app.flash(format!("Saved here, not on {host} yet: {e}"), ToastKind::Error),
                 Err(SaveError::Other(e)) => app.flash(format!("Saved here, but not sent to {host}: {e}. It goes over the next time you save."), ToastKind::Error),
             }
             if let Some(next) = app.remote.save_again.take() {
-                start_push(app, next, None);
+                start_push(app, next);
             }
         }
     }
@@ -286,6 +340,13 @@ fn poll_results(app: &mut App) {
                     app.open_path(open);
                 }
                 Ok(None) => {
+                    // (the link says what was just sent)
+                    if let Some((p, s)) = &mut app.remote.seen {
+                        if let Some(l) = remote::link_for(p) {
+                            s.synced(&l.etag);
+                        }
+                    }
+                    app.remote.polling = None;
                     app.remote.changed = None;
                     let host = host_name(app);
                     app.flash_info(format!("Saved to {host}"), Some(Duration::from_secs(3)));
@@ -299,9 +360,12 @@ fn poll_results(app: &mut App) {
             app.remote.polling = None;
             app.remote.polled = Some(Instant::now());
             match res {
-                Ok(t) => {
+                Ok((t, unsent)) => {
                     app.remote.offline = None;
-                    app.remote.changed = t;
+                    // (a save of this window that went over while the check was under way is no change)
+                    let own = |t: &String| app.remote.seen.as_ref().is_some_and(|(_, s)| s.etag == *t || s.ours.contains(t));
+                    app.remote.changed = t.filter(|t| !own(t));
+                    app.remote.unsent = unsent;
                 }
                 Err(e) => app.remote.offline = Some(e),
             }
@@ -320,8 +384,20 @@ fn poll_remote(app: &mut App, ctx: &egui::Context) {
     let busy = app.remote.polling.is_some() || app.remote.saving.is_some() || app.remote.resolving.is_some() || app.remote.conflict.is_some();
     let due = app.remote.polled.is_none_or(|t| t.elapsed() >= POLL);
     if !busy && due {
-        if let Some(link) = remote::link_for(&p) {
-            app.remote.polling = with_client(app, move |c| remote::check(c, &link), Err);
+        if let Some(mut link) = remote::link_for(&p) {
+            if let Some(s) = seen_of(app, &p) {
+                link.etag = s.etag;
+            }
+            let q = p.clone();
+            app.remote.polling = with_client(
+                app,
+                move |c| {
+                    let t = remote::check(c, &link)?;
+                    let unsent = t.is_some() && remote::unsent(&q);
+                    Ok((t, unsent))
+                },
+                Err,
+            );
         }
     }
     // toolpaths, simulations and builds worked out here go back now and then (a save sends them too)
@@ -921,14 +997,16 @@ fn changed_window(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 56.0))
         .show(ctx, |ui| {
             ui.set_width(340.0);
-            if dirty {
+            if app.remote.unsent {
+                ui.label(format!("It was changed on {host} (the phone app or another computer), and your last save here never reached {host}. Reloading drops what you saved here; save again and you'll be asked which version to keep."));
+            } else if dirty {
                 ui.label(format!("It was changed on {host} (the phone app or another computer). Reloading drops your unsaved changes here; if you save instead you'll be asked which version to keep."));
             } else {
                 ui.label(format!("It was changed on {host} (the phone app or another computer). Reload to see the changes."));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(app.remote.resolving.is_none(), egui::Button::new(if dirty { "Reload theirs" } else { "Reload" })).clicked() {
+                if ui.add_enabled(app.remote.resolving.is_none(), egui::Button::new(if dirty || app.remote.unsent { "Reload theirs" } else { "Reload" })).clicked() {
                     choice = Some(true);
                 }
                 if ui.button("Not now").clicked() {

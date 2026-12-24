@@ -68,11 +68,11 @@ writes its own files into `rcad-scan/` inside the folder.
 ## Receiver on netdash
 
 The same service also serves the rCAD phone app (documents, web viewer and Claude chats,
-`rcad_projects.py`, see `mobile/README.md`); copy both Python files when installing.
+`rcad_projects.py`, see `mobile/README.md`); copy all four Python files when installing.
 
 ```sh
 mkdir -p ~/.local/share/rcad-capture ~/.config/systemd/user
-cp capture/receiver/rcad_capture_receiver.py ~/.local/share/rcad-capture/
+cp capture/receiver/rcad_{capture_receiver,projects,pages,print}.py ~/.local/share/rcad-capture/
 cp capture/android/app/build/outputs/apk/release/app-release.apk ~/.local/share/rcad-capture/rcad-capture.apk
 cp capture/receiver/rcad-capture-receiver.service ~/.config/systemd/user/
 systemctl --user daemon-reload

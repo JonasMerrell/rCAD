@@ -671,7 +671,7 @@ function select(it) {
 let drag = null, downAt = null;
 canvas.addEventListener('pointerdown', ev => {
   downAt = { x: ev.clientX, y: ev.clientY };
-  if (ev.button !== 0) return;
+  if (ev.button !== 0 || drag) return;
   const h = pick(ev);
   const j = h ? moverOf(h.object.userData.item.node) : null;
   if (j == null) return;
@@ -682,14 +682,15 @@ canvas.addEventListener('pointerdown', ev => {
   const parentW = NODES[j].parent != null ? groups[NODES[j].parent].matrixWorld : new THREE.Matrix4();
   const axis = new THREE.Vector3(...J.axis).normalize().transformDirection(parentW);
   const origin = new THREE.Vector3(...(J.origin || [0, 0, 0])).applyMatrix4(parentW);
-  drag = { j, axis, origin, point: h.point.clone(), start: vals[j], x: ev.clientX, y: ev.clientY, item: h.object.userData.item };
+  drag = { j, axis, origin, point: h.point.clone(), start: vals[j], x: ev.clientX, y: ev.clientY, item: h.object.userData.item,
+    id: ev.pointerId, turned: 0, last: null };
 }, true);
 function toScreen(p) {
   const v = p.clone().project(camera), r = canvas.getBoundingClientRect();
   return new THREE.Vector2((v.x + 1) / 2 * r.width, (1 - v.y) / 2 * r.height);
 }
 canvas.addEventListener('pointermove', ev => {
-  if (!drag) return;
+  if (!drag || ev.pointerId !== drag.id) return;
   const J = NODES[drag.j].joint, d = new THREE.Vector2(ev.clientX - drag.x, ev.clientY - drag.y);
   if (J.kind === 'slider') {
     const a = toScreen(drag.point), b = toScreen(drag.point.clone().add(drag.axis));
@@ -698,12 +699,20 @@ canvas.addEventListener('pointermove', ev => {
   } else {
     const c = toScreen(drag.origin), r = canvas.getBoundingClientRect();
     const p0 = new THREE.Vector2(drag.x - r.left, drag.y - r.top).sub(c), p1 = new THREE.Vector2(ev.clientX - r.left, ev.clientY - r.top).sub(c);
-    let ang = Math.atan2(p1.y, p1.x) - Math.atan2(p0.y, p0.x);
+    // add up the steps: the angle itself jumps by a whole turn where atan2 wraps round
+    const at = Math.atan2(p1.y, p1.x), step = at - (drag.last ?? Math.atan2(p0.y, p0.x));
+    drag.turned += step - 2 * Math.PI * Math.round(step / (2 * Math.PI));
+    drag.last = at;
     const facing = drag.axis.dot(camera.getWorldDirection(new THREE.Vector3())) > 0 ? 1 : -1;
-    move(drag.j, drag.start + facing * ang * 180 / Math.PI);
+    move(drag.j, drag.start + facing * drag.turned * 180 / Math.PI);
   }
 });
+// the system took the touch over (a gesture, a call): there is no pointerup
+canvas.addEventListener('pointercancel', ev => {
+  if (drag && ev.pointerId === drag.id) { controls.enabled = true; drag = null; }
+});
 canvas.addEventListener('pointerup', ev => {
+  if (drag && ev.pointerId !== drag.id) return;
   const click = downAt && Math.hypot(ev.clientX - downAt.x, ev.clientY - downAt.y) < 4;
   if (drag) { controls.enabled = true; if (click) select(drag.item); drag = null; return; }
   if (click && ev.button === 0 && appApi.mode === 'note') {

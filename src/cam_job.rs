@@ -292,27 +292,63 @@ impl Job {
         self.sim_of(c, part, paths, stock, resolution)
     }
 
+    /// What the combined simulation can't see but the machine would crash on: see `cam_verify::tool_problems`, and
+    /// two stations in different places with the same work offset (one of them would be cut where the other is).
+    pub fn problems(&self) -> Vec<String> {
+        let st: Vec<(&Cam, &[Toolpath])> = self.stations.iter().enumerate().filter(|(i, _)| self.order.iter().any(|o| o.0 == *i)).map(|(_, s)| (&s.cam, s.paths.as_slice())).collect();
+        let mut out = crate::cam_verify::tool_problems(&st);
+        for (i, a) in self.stations.iter().enumerate() {
+            for (j, b) in self.stations.iter().enumerate().skip(i + 1) {
+                let runs = |k: usize| self.order.iter().any(|o| o.0 == k);
+                let apart = (a.origin() + a.offset - b.origin() - b.offset).length();
+                if runs(i) && runs(j) && a.cam.wcs() == b.cam.wcs() && a.cam.on_table != b.cam.on_table && apart > 0.05 {
+                    out.push(format!(
+                        "{} and {} both run in G{}, but their work zeros are {} mm apart on the table: give each station its own work_offset",
+                        a.cam.name,
+                        b.cam.name,
+                        53 + a.cam.wcs() as u32,
+                        crate::cam_post::num(apart)
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// Split a job's program into its stations' stretches: the first station's from its work-offset line (G54…G59),
-    /// each later one from the post's "(station N: name)" switch comment, each starting with the tool that is in
-    /// at that point, for reading back one station at a time.
+    /// each later one from the one after the post's "(station N: name)" switch comment, each starting with the tool that is in
+    /// at that point and what it runs at (length offset, spindle, feed), for reading back one station at a time.
     pub fn split_program(&self, text: &str) -> Vec<(usize, String)> {
         let first = self.order.first().map(|o| o.0).unwrap_or(0);
         let switch = |l: &str| {
             let c = l.strip_prefix("(station ")?.strip_suffix(')')?;
             let (n, name) = c.split_once(": ")?;
             let i = n.trim().parse::<usize>().ok()?.checked_sub(1)?;
-            (self.stations.get(i)?.cam.name == name).then_some(i)
+            // the post writes names in plain ASCII
+            (crate::cam_post::ascii(&self.stations.get(i)?.cam.name) == name).then_some(i)
         };
         let mut out: Vec<(usize, String)> = vec![];
         let mut cur: Option<usize> = None;
+        let mut next = None;
+        let moves = |l: &str| !l.starts_with('(') && !l.contains("G53") && !l.contains("G28") && l.contains(['X', 'Y', 'Z']);
         let mut tool: Option<String> = None;
+        let mut state: Vec<String> = vec![];
         let mut buf = String::new();
         for line in text.lines() {
             let l = line.trim();
+            // the station's work offset: what comes before it (up to the top) still runs in the last one's
+            let offset = |i: usize| l == format!("G{}", 53 + self.stations[i].cam.wcs() as u32);
+            if cur.is_some() {
+                next = switch(l).or(next);
+            }
             let start = match cur {
-                None => (l == format!("G{}", 53 + self.stations[first].cam.wcs() as u32)).then_some(first),
-                Some(_) => switch(l),
+                // (whichever offset it is: reading the stretch refuses another one's)
+                None => (matches!(l, "G54" | "G55" | "G56" | "G57" | "G58" | "G59") || moves(l)).then_some(first),
+                Some(_) => next.filter(|i| offset(*i)),
             };
+            if start.is_some() {
+                next = None;
+            }
             if let Some(si) = start {
                 if let Some(c) = cur {
                     out.push((c, std::mem::take(&mut buf)));
@@ -321,10 +357,18 @@ impl Job {
                     buf.push_str(t);
                     buf.push('\n');
                 }
+                for w in &state {
+                    buf.push_str(w);
+                    buf.push('\n');
+                }
                 cur = Some(si);
             }
-            if l.starts_with('T') && l.ends_with("M6") {
+            let by_hand = l.strip_prefix('(').and_then(|c| c.strip_suffix(')')).and_then(crate::cam_verify::manual_change).is_some();
+            if (l.starts_with('T') && l.ends_with("M6")) || by_hand {
                 tool = Some(l.to_string());
+                state.clear();
+            } else if let Some(w) = crate::cam_verify::state_words(l) {
+                state.push(w);
             }
             if cur.is_some() {
                 buf.push_str(line);
@@ -433,6 +477,71 @@ mod tests {
         assert_eq!(parts.iter().map(|p| moves(&p.1)).sum::<usize>(), moves(&g[first..]));
         // the header's station list is not a switch
         assert!(!parts[0].1.contains("work zero"), "{}", parts[0].1);
+    }
+
+    #[test]
+    fn stretches_carry_the_spindle_and_the_tools_length() {
+        // names as people write them: the post turns them into ASCII
+        for post in ["rcnc", "mach3", "grbl", "linuxcnc", "fanuc"] {
+            let mut a = station("Côté Ø1", 1, -50.0, &[(24, OpKind::Face), (1, OpKind::Chamfer)]);
+            let mut b = station("Côté Ø2", 2, 50.0, &[(24, OpKind::Face), (1, OpKind::Chamfer)]);
+            a.cam.post = post.into();
+            b.cam.post = post.into();
+            let job = Job::new(vec![a, b]);
+            assert_eq!(job.problems(), Vec::<String>::new());
+            let g = job.gcode();
+            let parts = job.split_program(&g);
+            assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 1, 0, 1], "{g}");
+            for (si, t) in &parts {
+                let s = &job.stations[*si];
+                let r = crate::cam_verify::parse_lines(t, &s.cam, s.origin(), 40.0).unwrap_or_else(|e| panic!("{post}: {e}\n{t}"));
+                assert!(r.problems.is_empty(), "{post}: {:?}\n{t}", r.problems);
+                assert!(r.paths.iter().any(|p| p.tool != 0 && p.moves.iter().any(|m| matches!(m, Move::Feed(..)))), "{post}\n{t}");
+            }
+            // the second station cut with the spindle the first one started: stop it there, and it is seen
+            let k = g.find("(station 2: Cote D2)").unwrap_or_else(|| panic!("{g}"));
+            let k = g[k + 5..].find("(station 2: Cote D2)").map(|i| i + k + 5).unwrap_or(k);
+            let stopped = format!("{}M5\n{}", &g[..k], &g[k..]);
+            let bad = job.split_program(&stopped).iter().any(|(si, t)| {
+                let s = &job.stations[*si];
+                crate::cam_verify::parse_lines(t, &s.cam, s.origin(), 40.0).unwrap().problems.iter().any(|p| p.1.contains("spindle stopped"))
+            });
+            assert!(bad, "{post}\n{stopped}");
+        }
+    }
+
+    #[test]
+    fn a_job_program_in_the_wrong_offset_isnt_read_as_the_right_one() {
+        let job = Job::new(vec![station("Op1", 1, -50.0, &[(24, OpKind::Face), (1, OpKind::Chamfer)]), station("Op2", 2, 50.0, &[(24, OpKind::Face)])]);
+        let g = job.gcode();
+        let read = |t: &str| -> Result<Vec<usize>, String> {
+            job.split_program(t).iter().map(|(si, t)| crate::cam_verify::parse_lines(t, &job.stations[*si].cam, DVec3::ZERO, 40.0).map(|_| *si)).collect()
+        };
+        assert_eq!(read(&g), Ok(vec![0, 1, 0]), "{g}");
+        // the first station's offset wrong, or gone with another one's before it: its moves aren't skipped
+        assert!(read(&g.replacen("\nG54\n", "\nG56\n", 1)).unwrap_err().contains("G56"));
+        assert!(read(&g.replacen("\nG54\n", "\nG55\n", 1)).unwrap_err().contains("G55"));
+        // no switch to the second station's offset: its cuts are read where they would be made, in the first's
+        assert_eq!(read(&g.replacen("\nG55\n", "\n", 1)), Ok(vec![0, 0]));
+    }
+
+    #[test]
+    fn two_places_in_one_work_offset_are_a_problem() {
+        let two = |w: u8, x: f64| Job::new(vec![station("Op1", 1, -50.0, &[(24, OpKind::Face)]), station("Op2", w, x, &[(24, OpKind::Face)])]);
+        assert!(two(2, 50.0).problems().is_empty());
+        // the same station (an engraving after op 2)
+        assert!(two(1, -50.0).problems().is_empty());
+        let p = two(1, 50.0).problems();
+        assert!(p.len() == 1 && p[0].contains("G54") && p[0].contains("100 mm"), "{p:?}");
+        // op 1 alone never goes to the other one
+        let mut one = two(1, 50.0);
+        one.only(&[0]);
+        assert!(one.problems().is_empty());
+        // one number for two cutters across the stations
+        let mut b = station("Op2", 2, 50.0, &[(24, OpKind::Face)]);
+        b.cam.tools[0].diameter += 2.0;
+        let p = Job::new(vec![station("Op1", 1, -50.0, &[(24, OpKind::Face)]), b]).problems();
+        assert!(p.len() == 1 && p[0].starts_with("T24 is") && p[0].contains("in Op2"), "{p:?}");
     }
 
     #[test]

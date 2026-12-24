@@ -102,47 +102,27 @@ object Uploader {
         }
         val (api, url) = connect(context, prefs) ?: return false
         publish(context, true, host(url), null)
+        val device = "${Build.MANUFACTURER} ${Build.MODEL}"
+        var refused: ApiException? = null
         try {
             for (s in work) {
-                if (s.serverId == null) {
-                    val body = JSONObject()
-                        .put("name", s.name)
-                        .put("stamp", s.meta.optString("stamp"))
-                        .put("created", s.meta.optString("created"))
-                        .put("client_id", s.meta.optString("client_id"))
-                        .put("notes", s.meta.optString("notes"))
-                        .put("ruler_mm", s.meta.opt("ruler_mm"))
-                        .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
-                        .put("app", "rCAD Capture ${BuildConfigShim.VERSION}")
-                        .put("camera", s.meta.optJSONObject("camera") ?: JSONObject())
-                        .put("reference", s.reference ?: JSONObject.NULL)
-                    s.serverId = api.postJson("/api/sessions", body).getString("id")
-                }
-                val sid = s.serverId!!
-                for (f in s.pendingPhotos()) {
-                    api.putPhoto(sid, f)
-                    f.delete()
-                    s.markUploaded()
-                    publish(context, true, host(url), null)
-                }
-                if (s.finished && s.writingCount() == 0 && s.pendingPhotos().isEmpty()) {
-                    api.postJson("/api/sessions/${Api.enc(sid)}/finish", JSONObject()
-                        .put("captured", s.shots)
-                        .put("reference", s.reference ?: JSONObject.NULL)
-                        .put("ruler_mm", s.meta.opt("ruler_mm"))
-                        .put("camera", s.meta.optJSONObject("camera") ?: JSONObject()))
-                    s.dir.deleteRecursively()
+                // what netdash refuses for one session mustn't hold up the others
+                try {
+                    sendSession(api, s, device) { publish(context, true, host(url), null) }
+                } catch (e: ApiException) {
+                    refused = e
                 }
             }
-            publish(context, true, host(url), null)
-            return true
-        } catch (e: ApiException) {
-            publish(context, false, host(url), "netdash: ${e.message}")
-            return false
         } catch (e: IOException) {
             publish(context, false, host(url), "upload interrupted: ${e.message}")
             return false
         }
+        refused?.let {
+            publish(context, false, host(url), "netdash: ${it.message}")
+            return false
+        }
+        publish(context, true, host(url), null)
+        return true
     }
 
     private fun host(url: String) = url.removePrefix("http://").removePrefix("https://")

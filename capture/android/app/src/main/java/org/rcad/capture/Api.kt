@@ -12,7 +12,7 @@ import java.security.MessageDigest
 class ApiException(val code: Int, msg: String) : IOException(msg)
 
 /** Tiny client for capture/receiver/rcad_capture_receiver.py. */
-class Api(private val base: String, private val token: String) {
+open class Api(private val base: String, private val token: String) {
 
     private fun open(path: String, method: String, connectMs: Int = 4000, readMs: Int = 30000): HttpURLConnection {
         val c = URL(base + path).openConnection() as HttpURLConnection
@@ -39,7 +39,7 @@ class Api(private val base: String, private val token: String) {
 
     fun ping(): JSONObject = read(open("/api/ping", "GET", connectMs = 2500, readMs = 4000))
 
-    fun postJson(path: String, body: JSONObject): JSONObject {
+    open fun postJson(path: String, body: JSONObject): JSONObject {
         val c = open(path, "POST")
         val bytes = body.toString().toByteArray()
         c.doOutput = true
@@ -50,7 +50,7 @@ class Api(private val base: String, private val token: String) {
     }
 
     /** Uploads one photo; returns only when netdash has it on disk with a matching SHA-256. */
-    fun putPhoto(sessionId: String, file: File) {
+    open fun putPhoto(sessionId: String, file: File) {
         val sha = sha256(file)
         val c = open("/api/sessions/${enc(sessionId)}/photos/${enc(file.name)}", "PUT", readMs = 60000)
         c.doOutput = true

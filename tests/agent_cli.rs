@@ -482,6 +482,30 @@ doc.render("plate.png", "iso");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// A variable its sketch can't follow is an error on the sketch, not a part quietly left at the old size.
+#[test]
+fn a_sketch_that_cannot_follow_a_variable_says_so() {
+    let dir = scratch("unsolved");
+    let steps = json!([
+        {"tool": "set_variable", "args": {"name": "v", "expr": "20"}},
+        {"tool": "create_sketch", "args": {"plane": "top"}},
+        {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [20, 10]}]}},
+        {"tool": "sketch_constrain", "args": {"sketch_id": 1, "constraints": [{"type": "length", "l": 5, "value": "v"}, {"type": "length", "l": 7, "value": "20"}]}},
+        {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 5}}},
+        {"tool": "set_variable", "args": {"name": "v", "expr": "30"}},
+        {"tool": "set_variable", "args": {"name": "v", "expr": "20"}}
+    ]);
+    std::fs::write(dir.join("run.json"), steps.to_string()).unwrap();
+    let o = Command::new(exe()).args(["run", "run.json"]).current_dir(&dir).output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[4]["result"]["errors"], json!([]), "{}", lines[4]);
+    let r = &lines[5]["result"];
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(r["new_errors"][0]["feature"] == 1 && r["new_errors"][0]["error"].as_str().unwrap().contains("conflict"), "{r}");
+    // and it clears once the sizes agree again
+    assert_eq!(lines[6]["result"]["errors"], json!([]), "{}", lines[6]);
+}
+
 /// sketch_add `dims` stores driving dimensions, and their expressions resize the geometry.
 #[test]
 fn sketch_add_dims_drive_the_geometry() {
@@ -620,6 +644,40 @@ fn a_feature_that_never_finishes_is_stopped() {
     assert!(lines[3]["error"].as_str().unwrap().contains("stopped on this feature after 2 s"), "{}", lines[3]);
     assert!(lines[6].get("error").is_none(), "{}", lines[6]);
     assert_eq!(lines[6]["result"]["parts"].as_array().unwrap().len(), 1);
+}
+
+/// What builds the parts after that (an export, a query, a drawing) skips the feature too: each ran into it
+/// again and waited for the kernel's own time limit.
+#[test]
+fn exports_and_queries_skip_a_feature_that_never_finishes() {
+    let dir = scratch("stall-export");
+    stall_script(&dir);
+    let mut steps: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("stall.json")).unwrap()).unwrap();
+    steps.push(json!({"tool": "mass_properties", "args": {}}));
+    steps.push(json!({"tool": "export", "args": {"format": "step", "path": "s.step"}}));
+    steps.push(json!({"tool": "export_drawing", "args": {"path": "d.pdf"}}));
+    std::fs::write(dir.join("stall.json"), Value::Array(steps).to_string()).unwrap();
+    let env = [("RCAD_TEST_STALL_FEATURE", "Stuck"), ("RCAD_FEATURE_TIMEOUT", "2"), ("RCAD_KERNEL_TIMEOUT", "15")];
+    let (_, lines) = run_within(&dir, &["stall.json"], &env, 120);
+    assert_eq!(lines.len(), 10);
+    for l in &lines[7..] {
+        assert!(l.get("error").is_none(), "{l}");
+    }
+}
+
+/// A crash while the finished parts are meshed is tried once more, then reported: the kernel was started
+/// again and again until it was given up for good.
+#[cfg(unix)]
+#[test]
+fn a_crash_while_meshing_is_reported() {
+    let dir = scratch("mesh-crash");
+    stall_script(&dir);
+    let (code, lines) = run_within(&dir, &["stall.json"], &[("RCAD_TEST_CRASH_MESHING", "1")], 120);
+    assert_eq!(code, Some(1));
+    let e = lines[3]["error"].as_str().unwrap();
+    assert!(e.contains("crashed while meshing the parts"), "{e}");
+    // still going after it
+    assert_eq!(lines.len(), 7);
 }
 
 /// The kernel worker ends with the program that started it, also when that is killed outright in the
@@ -975,5 +1033,61 @@ fn documents_carry_their_machine() {
     assert_eq!(b[2]["result"]["machine"], json!("Mill"));
     assert_eq!(b[2]["result"], sim_home);
     assert!(!clean.join("cad-rust-app/machines/Mill").exists(), "opening the document installs nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A simulation of a Part Studio derived from another one solves again when the other one changes, and a load
+/// that points nowhere is refused rather than turned to -z.
+#[test]
+fn a_simulation_follows_the_studio_its_parts_come_from() {
+    let dir = scratch("sim-derived");
+    let load = |d: Value| json!([{"kind": "force", "value": 100, "direction": d, "faces": [{"point": [50, 5, 5], "normal": [1, 0, 0]}]}]);
+    let script = json!([
+        {"tool": "new_document", "args": {}},
+        {"tool": "create_sketch", "args": {"plane": "top"}},
+        {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [50, 10]}]}},
+        {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}}},
+        {"tool": "new_part_studio", "args": {}},
+        {"tool": "add_feature", "args": {"kind": "derived", "params": {"studio": 0}}},
+        {"tool": "create_simulation", "args": {"material": "Steel", "mesh_size": 5, "loads": load(json!("-z")),
+            "supports": [{"kind": "fixed", "faces": [{"point": [0, 5, 5], "normal": [-1, 0, 0]}]}]}},
+        {"tool": "solve_simulation", "args": {"simulation": 0}},
+        {"tool": "switch_part_studio", "args": {"index": 0}},
+        {"tool": "edit_feature", "args": {"id": 2, "params": {"depth": "20"}}},
+        {"tool": "solve_simulation", "args": {"simulation": 0}},
+        {"tool": "edit_simulation", "args": {"simulation": 0, "loads": load(json!([0, 0, 0]))}},
+    ]);
+    std::fs::write(dir.join("s.json"), script.to_string()).unwrap();
+    let o = Command::new(exe()).args(["run", "s.json"]).current_dir(&dir).output().unwrap();
+    let r: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let bend = |i: usize| r[i]["result"]["max_displacement_mm"].as_f64().unwrap_or_else(|| panic!("{}", r[i]));
+    // twice as deep: about an eighth of the deflection
+    assert!(bend(10) < 0.2 * bend(7), "{} then {}", bend(7), bend(10));
+    assert!(r[11]["error"].as_str().is_some_and(|e| e.contains("points nowhere")), "{}", r[11]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save replaces the document in one step: the old file is never cut short and written over
+/// (a full disk or a crash half way would leave neither the old document nor the new one).
+#[cfg(unix)]
+#[test]
+fn saving_never_writes_into_the_old_file() {
+    let dir = scratch("save");
+    let run = |name: &str| {
+        let script = json!([
+            {"tool": "new_document", "args": {}},
+            {"tool": "set_variable", "args": {"name": name, "expr": "1"}},
+            {"tool": "save_document", "args": {"path": "part.json"}}
+        ]);
+        std::fs::write(dir.join("s.json"), script.to_string()).unwrap();
+        assert!(Command::new(exe()).args(["run", "s.json"]).current_dir(&dir).output().unwrap().status.success());
+    };
+    run("first");
+    // a second name for the same file sees anything written into it
+    std::fs::hard_link(dir.join("part.json"), dir.join("before.json")).unwrap();
+    let before = std::fs::read(dir.join("before.json")).unwrap();
+    run("second");
+    assert_eq!(std::fs::read(dir.join("before.json")).unwrap(), before);
+    assert!(std::fs::read_to_string(dir.join("part.json")).unwrap().contains("second"));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -53,6 +53,8 @@ pub struct Session {
     /// The active Part Studio (its copy in `ws` is stale until `sync`).
     pub doc: Document,
     pub path: Option<String>,
+    /// What this session holds of the working copy at `path` (a document on another computer).
+    seen: Option<crate::remote::Seen>,
     pub result: RebuildResult,
     kernel: KernelClient,
     /// The whole document: Part Studios, Assemblies and Drawings.
@@ -73,6 +75,9 @@ pub struct Session {
     /// The sketches `rebuild` solved, by Part Studio and feature, with a hash of the sketch as solved and of
     /// the variables it was solved with.
     solved: HashMap<(usize, FeatId), u64>,
+    /// Sketches of the active Part Studio whose constraints could not be met at the last build, and why: what
+    /// is built from them still has an earlier shape.
+    unsolved: Vec<(FeatId, String)>,
     /// Set while a long computation (a simulation solve) should give up: the chat's Stop button.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// A tool panicked part way; the caller should not trust what it changed outside the active
@@ -128,6 +133,15 @@ pub(crate) struct CamBuild {
 
 type R<T> = Result<T, String>;
 
+/// The document and what goes with it (see `Session::snapshot`).
+struct Snapshot {
+    ws: crate::workspace::Workspace,
+    cur: usize,
+    path: Option<String>,
+    saved_keys: std::collections::HashSet<u64>,
+    rebuilds: u64,
+}
+
 impl Session {
     pub fn new() -> Session {
         Session::with_kernel(KernelClient::new_headless())
@@ -143,6 +157,7 @@ impl Session {
         Session {
             doc: Document::default(),
             path: None,
+            seen: None,
             result: RebuildResult::default(),
             kernel,
             ws: Default::default(),
@@ -153,6 +168,7 @@ impl Session {
             base_dir: None,
             rebuilds: 0,
             solved: HashMap::new(),
+            unsolved: vec![],
             cancel: None,
             crashed: false,
             #[cfg(feature = "cam")]
@@ -210,7 +226,9 @@ impl Session {
             h.finish()
         };
         let cur = self.cur;
-        for f in &mut self.doc.features {
+        let built = self.doc.rollback_index();
+        self.unsolved.clear();
+        for (i, f) in self.doc.features.iter_mut().enumerate() {
             if let Op::Sketch { sketch, .. } = &mut f.op {
                 if self.solved.get(&(cur, f.id)) == Some(&stamp(sketch)) {
                     continue;
@@ -220,6 +238,9 @@ impl Session {
                     self.solved.insert((cur, f.id), stamp(sketch));
                 } else {
                     self.solved.remove(&(cur, f.id));
+                    if i < built && !f.suppressed {
+                        self.unsolved.push((f.id, "the sketch's constraints can't all be met (they conflict, or a size is impossible); it keeps an earlier shape".into()));
+                    }
                 }
             }
         }
@@ -266,8 +287,20 @@ impl Session {
         }
     }
 
+    /// Features that fail as last built, and sketches that don't solve.
     fn errors_now(&self) -> Vec<(FeatId, String)> {
-        self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect()
+        let built = self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e)));
+        let failing = |id: FeatId| self.result.features.iter().any(|f| f.id == id && f.error.is_some());
+        self.unsolved.iter().filter(|u| !failing(u.0)).cloned().chain(built).collect()
+    }
+
+    /// The errors not in `old`, as results list them.
+    fn errors_since(&self, old: &[(FeatId, String)]) -> Vec<Value> {
+        self.errors_json(self.errors_now().into_iter().filter(|e| !old.contains(e)).collect())
+    }
+
+    fn errors_json(&self, errors: Vec<(FeatId, String)>) -> Vec<Value> {
+        errors.into_iter().map(|(id, e)| json!({"feature": id, "name": self.doc.feature(id).map(|x| x.name.clone()), "error": e})).collect()
     }
 
     /// Whether `name` can run on the document alone while rebuilds are deferred: it changes features,
@@ -336,12 +369,7 @@ impl Session {
         self.defer = defer;
         r?;
         let mut v = self.status();
-        let new: Vec<Value> = self
-            .result
-            .features
-            .iter()
-            .filter_map(|f| f.error.as_ref().filter(|e| !old.iter().any(|o| o.0 == f.id && &o.1 == *e)).map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
-            .collect();
+        let new = self.errors_since(&old);
         if !new.is_empty() {
             v["ok"] = json!(false);
             v["new_errors"] = json!(new);
@@ -353,12 +381,7 @@ impl Session {
         if self.dirty {
             return json!({"deferred": true});
         }
-        let errors: Vec<Value> = self
-            .result
-            .features
-            .iter()
-            .filter_map(|f| f.error.as_ref().map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
-            .collect();
+        let errors = self.errors_json(self.errors_now());
         if self.brief {
             return json!({"part_count": self.result.bodies.len(), "errors": errors, "warnings": self.result.issues.iter().map(|i| json!({"body": [i.body.0, i.body.1], "kind": i.kind, "message": i.describe(), "at": i.at.map(round)})).collect::<Vec<_>>()});
         }
@@ -399,15 +422,33 @@ impl Session {
         let empty = json!({});
         let a = if a.is_null() { &empty } else { a };
         check_args(name, a)?;
+        // a plugin's script reaches files only with the permission, whichever way it gets here (`batch`)
+        crate::plugin::check_tool(name, a)?;
+        if self.defer && schema::MODELLING_TOOLS.contains(&name) && a.get("rollback").and_then(|r| r.as_bool()).unwrap_or(false) {
+            // to undo it when it fails to build, it has to be built now
+            if self.dirty {
+                self.flushed = self.flush()?;
+            }
+            self.defer = false;
+            let r = self.call(name, a);
+            self.defer = true;
+            return r;
+        }
         if self.dirty && !self.deferrable(name, a) {
             // this call reads the built Part Studio: build the deferred changes first
             self.flushed = self.flush()?;
         }
         if !schema::MODELLING_TOOLS.contains(&name) {
-            return self.call_guarded(name, a);
+            // these change the document in several steps, any of which can fail
+            let before = ["plugin_run", "insert_standard_part", "assembly_group"].contains(&name).then(|| self.snapshot());
+            let r = self.call_guarded(name, a);
+            if let (Err(_), Some(b)) = (&r, before) {
+                self.put_back(b)?;
+            }
+            return r;
         }
         let (cur, doc, rebuilds) = (self.cur, self.doc.clone(), self.rebuilds);
-        let old: Vec<(FeatId, String)> = self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect();
+        let old = self.errors_now();
         let undo = |s: &mut Session| -> R<()> {
             s.doc = doc.clone();
             if s.rebuilds != rebuilds { s.rebuild() } else { Ok(()) }
@@ -421,12 +462,7 @@ impl Session {
                 return Err(e);
             }
         };
-        let new: Vec<Value> = self
-            .result
-            .features
-            .iter()
-            .filter_map(|f| f.error.as_ref().filter(|e| !old.iter().any(|o| o.0 == f.id && &o.1 == *e)).map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
-            .collect();
+        let new = self.errors_since(&old);
         if !new.is_empty() && self.cur == cur {
             if a.get("rollback").and_then(|r| r.as_bool()).unwrap_or(false) {
                 undo(self)?;
@@ -437,6 +473,29 @@ impl Session {
             v["new_errors"] = json!(new);
         }
         Ok((v, img))
+    }
+
+    /// The whole document as it is now, for `put_back`.
+    fn snapshot(&mut self) -> Snapshot {
+        self.sync();
+        Snapshot { ws: self.ws.clone(), cur: self.cur, path: self.path.clone(), saved_keys: self.saved_keys.clone(), rebuilds: self.rebuilds }
+    }
+
+    /// Go back to the document of a snapshot, dropping what changed since.
+    fn put_back(&mut self, b: Snapshot) -> R<()> {
+        if b.path != self.path {
+            let path = b.path.as_deref().map(std::path::Path::new);
+            self.kernel.cache_dirs = crate::build_cache::dirs_for(path);
+            #[cfg(feature = "cam")]
+            crate::cam_sim_saves::set_doc(path);
+        }
+        self.doc = b.ws.studios.get(b.cur).map(|s| s.doc.clone()).unwrap_or_default();
+        (self.ws, self.cur, self.path, self.saved_keys) = (b.ws, b.cur, b.path, b.saved_keys);
+        // (what is built of the other Part Studios may be of the changed ones)
+        self.others.clear();
+        self.built.clear();
+        self.proj.clear();
+        if self.rebuilds != b.rebuilds { self.rebuild() } else { Ok(()) }
     }
 
     /// `call_tool`, with a panic turned into an error (and `crashed` set) so a server keeps
@@ -459,6 +518,7 @@ impl Session {
                 self.built.clear();
                 self.doc.units = serde_json::from_value(json!(units)).map_err(|_| "units must be mm, cm, m, in or ft")?;
                 self.path = None;
+                self.seen = None;
                 self.saved_keys.clear();
                 #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(None);
@@ -475,7 +535,9 @@ impl Session {
                 } else {
                     self.input_path(&str_arg(a, "path")?)
                 };
+                let link = crate::remote::link_for(std::path::Path::new(&path));
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("can't open {path}: {e}"))?;
+                let seen = link.map(|l| crate::remote::Seen::new(l, text.as_bytes()));
                 let ws = crate::workspace::Workspace::from_json(&text).map_err(|e| format!("can't open {path}: {e}"))?;
                 self.doc = ws.studios.first().map(|s| s.doc.clone()).unwrap_or_default();
                 self.ws = ws;
@@ -485,6 +547,7 @@ impl Session {
                 #[cfg(feature = "cam")]
                 crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
                 self.path = Some(path.clone());
+                self.seen = seen;
                 self.saved_keys = self.studio_keys();
                 self.rebuild()?;
                 let mut v = self.status();
@@ -501,30 +564,53 @@ impl Session {
                 self.sync();
                 #[cfg(feature = "cam")]
                 self.ws.refresh_machines();
-                write_out(&path, self.ws.to_json())?;
+                let file = std::path::PathBuf::from(&path);
+                let same = |p: &str| std::fs::canonicalize(p).is_ok_and(|p| std::fs::canonicalize(&file).is_ok_and(|f| p == f));
+                // (a file that was set aside after a refused save isn't there to compare)
+                let mut seen = if self.path.as_deref().is_some_and(|p| p == path || same(p)) { self.seen.clone() } else { None };
+                if seen.is_none() {
+                    seen = crate::remote::Seen::of(&file);
+                }
+                let others = seen.as_ref().and_then(|s| s.keep_others_unsent(&file));
+                make_parent(&path)?;
+                // all of it or the old file, whatever happens on the way
+                crate::session::write_atomic(&file, self.ws.to_json().as_bytes()).map_err(|e| format!("can't write {path}: {e}"))?;
                 if self.path.as_deref() != Some(path.as_str()) {
-                    self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));
+                    self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(&file));
                     #[cfg(feature = "cam")]
-                    crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
+                    crate::cam_sim_saves::set_doc(Some(&file));
                 }
                 self.path = Some(path.clone());
+                if let Some(s) = &mut seen {
+                    s.wrote(&file);
+                }
+                self.seen = seen.clone();
                 // what is built of the document as saved is kept for the next session
                 self.saved_keys = self.studio_keys();
                 for r in std::iter::once(&self.result).chain(self.others.values()).cloned().collect::<Vec<_>>() {
                     self.keep_built(&r);
                 }
                 let mut v = json!({"saved": path});
-                if let Some(l) = crate::remote::link_for(std::path::Path::new(&path)) {
+                if let Some(o) = others {
+                    v["note"] = json!(format!("another rCAD on this computer had saved this document without reaching the other computer: that version is in {}", o.display()));
+                }
+                if let Some((l, mut seen)) = crate::remote::link_for(&file).zip(seen) {
                     // a working copy of a document on another computer: send it back
                     let force = a.get("overwrite_remote").and_then(|o| o.as_bool()).unwrap_or(false);
                     let server = crate::remote::load_server().ok_or_else(|| format!("saved {path} here, but no computer is paired to send it to {}", l.host))?;
                     let c = crate::remote::Client::connect(&server).map_err(|e| format!("saved {path} here, but can't reach {}: {e}", l.host))?;
-                    match crate::remote::push(&c, std::path::Path::new(&path), force.then_some("*")) {
-                        Ok(p) => v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats, "cache_entries_sent": p.cache_sent}),
+                    let sent = if force { crate::remote::push(&c, &file, Some("*")) } else { crate::remote::push_seen(&c, &file, &seen) };
+                    match sent {
+                        Ok(p) => {
+                            seen.synced(&p.etag);
+                            self.seen = Some(seen);
+                            v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats, "cache_entries_sent": p.cache_sent});
+                        }
                         Err(crate::remote::SaveError::Stale(_)) => {
+                            let kept = crate::remote::set_aside(&file).map(|p| format!("your version is in {}", p.display())).unwrap_or_else(|e| format!("your version is still only in the working copy ({e})"));
                             return Err(format!(
-                                "saved {path} here, but {} changed {} since it was opened, so it wasn't sent: open_document the remote one again (dropping these changes), save_document with overwrite_remote: true (dropping theirs), or save_document to another path",
-                                l.host, l.remote_path
+                                "not sent: {} changed on {} since it was opened; {kept}. open_document the remote one again and redo your change on it, save_document with overwrite_remote: true (dropping theirs), or save_document to another path",
+                                l.remote_path, l.host
                             ));
                         }
                         Err(e) => return Err(format!("saved {path} here, but it wasn't sent to {}: {e}", l.host)),
@@ -579,7 +665,11 @@ impl Session {
                     return Err(if v.name == name { format!("{name} = {expr}: {e}") } else { format!("{name} = {expr} breaks {} = {}: {e}", v.name, v.expr) });
                 }
                 self.rebuild()?;
-                self.status()
+                let mut v = self.status();
+                if let Some(c) = self.doc.active_config.and_then(|i| self.doc.configs.get(i)).filter(|c| c.values.contains_key(&name)) {
+                    v["note"] = json!(format!("the active configuration {:?} has its own value for {name}, so this one isn't used now", c.name));
+                }
+                v
             }
             "create_sketch" => {
                 let plane = parse_plane(a.get("plane").unwrap_or(&json!("top")))?;
@@ -624,6 +714,7 @@ impl Session {
                 let sid = id_arg(a, "sketch_id")?;
                 let list = a.get("constraints").and_then(|i| i.as_array()).ok_or("give constraints")?.clone();
                 let mut applied = vec![];
+                let before = self.sketch(sid)?.0.constraints.len();
                 let (vars, _) = self.doc.var_values();
                 let env = crate::expr::Env { vars: &vars, units: self.doc.units };
                 for (i, c) in list.iter().enumerate() {
@@ -642,6 +733,13 @@ impl Session {
                     applied.push(format!("added {}", c.get("type").and_then(|t| t.as_str()).unwrap_or("constraint")));
                     sk.constraints.push(k);
                 }
+                // one the solver has no rule for (tangent to a spline) would sit there and hold nothing
+                let sk = self.sketch(sid)?.0;
+                let unsupported = sk.clone().solve(&env, &[]).unsupported;
+                if let Some(k) = unsupported.iter().filter(|&&k| k >= before).filter_map(|&k| sk.constraints.get(k)).next() {
+                    let ty = serde_json::to_value(k).unwrap_or_default();
+                    return Err(format!("{} can't be applied to these curves", ty["type"].as_str().unwrap_or("that constraint")));
+                }
                 self.rebuild()?;
                 json!({"applied": applied, "sketch": self.sketch_summary(sid)?})
             }
@@ -658,7 +756,9 @@ impl Session {
                     crate::plugin::embed(&crate::plugin::Store::user(), &mut self.doc, name)?;
                     let def = self.doc.custom_features.iter().find(|d| d.name == *name).ok_or_else(|| format!("no custom feature named {name:?}; define it with define_custom_feature, or install the plugin that has it (plugins, plugin_install)"))?;
                     *select = def.selection.clone();
+                    check_custom_values(name, &self.doc, a.get("params").unwrap_or(&Value::Null))?;
                 }
+                let notes = unused_params(&op, a.get("params").unwrap_or(&Value::Null));
                 let auto = match &op {
                     Op::Custom { name, .. } => format!("{name} {}", self.doc.features.iter().filter(|f| matches!(&f.op, Op::Custom { name: n, .. } if n == name)).count() + 1),
                     _ => self.doc.next_name(&kind),
@@ -668,15 +768,24 @@ impl Session {
                 self.rebuild()?;
                 let mut v = self.status();
                 v["feature_id"] = json!(id);
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
                 v
             }
             "edit_feature" => {
                 let id = id_arg(a, "id")?;
                 let f = self.doc.feature(id).ok_or("no such feature")?;
                 let mut cur = serde_json::to_value(&f.op).map_err(|e| e.to_string())?;
-                merge(&mut cur, &custom_values_as_text(a.get("params").unwrap_or(&json!({}))), self)?;
+                let given = custom_values_as_text(a.get("params").unwrap_or(&json!({})));
+                merge(&mut cur, &given, self)?;
+                check_modes(f.op.kind(), &given)?;
                 let op: Op = serde_json::from_value(cur).map_err(|e| format!("bad params: {e}"))?;
                 check_values(&op, &self.doc)?;
+                if let Op::Custom { name, .. } = &op {
+                    check_custom_values(name, &self.doc, &given)?;
+                }
+                let notes = unused_params(&op, &given);
                 let recolor = matches!((&f.op, &op), (Op::Wire { colors: a, .. }, Op::Wire { colors: b, .. }) if a != b);
                 if recolor {
                     self.doc.reset_wire_colors(id);
@@ -688,7 +797,11 @@ impl Session {
                     }
                 }
                 self.rebuild()?;
-                self.status()
+                let mut v = self.status();
+                if !notes.is_empty() {
+                    v["notes"] = json!(notes);
+                }
+                v
             }
             "set_rollback" => {
                 // the editor's rollback bar: features at or after `at` are not built; no `at` (or
@@ -711,6 +824,10 @@ impl Session {
                 let id = id_arg(a, "id")?;
                 let i = self.doc.index_of(id).ok_or("no such feature")?;
                 self.doc.features.remove(i);
+                // the bar stays between the same features, as in the editor
+                if let Some(rb) = self.doc.rollback.filter(|&rb| i < rb) {
+                    self.doc.rollback = Some(rb - 1);
+                }
                 self.rebuild()?;
                 self.status()
             }
@@ -779,6 +896,7 @@ impl Session {
                 }
                 let mut results = vec![];
                 let mut stopped = None;
+                let (cur, old) = (self.cur, self.errors_now());
                 for (i, c) in calls.iter().enumerate() {
                     let name = c.get("tool").and_then(|t| t.as_str()).unwrap_or("");
                     if name == "batch" {
@@ -803,8 +921,20 @@ impl Session {
                 let mut v = match built {
                     Ok(Some(b)) => b,
                     Ok(None) => self.status(),
-                    Err(e) => json!({"build_error": e}),
+                    Err(e) => json!({"ok": false, "build_error": e}),
                 };
+                if v.get("new_errors").is_none() && v.get("build_error").is_none() && !self.dirty {
+                    // built part way (a call that reads the geometry): what fails since the batch began
+                    let new = if self.cur == cur {
+                        self.errors_since(&old)
+                    } else {
+                        results.iter().filter_map(|r: &Value| r["result"]["new_errors"].as_array()).flatten().cloned().collect()
+                    };
+                    if !new.is_empty() {
+                        v["ok"] = json!(false);
+                        v["new_errors"] = json!(new);
+                    }
+                }
                 v["results"] = json!(results);
                 if let Some(st) = stopped {
                     v["ok"] = json!(false);
@@ -825,11 +955,7 @@ impl Session {
                 }
                 if let Some(c) = a.get("color") {
                     p.color = match c {
-                        Value::String(h) => {
-                            let h = h.trim_start_matches('#');
-                            let v = u32::from_str_radix(h, 16).map_err(|_| "color: #rrggbb or [r,g,b]")?;
-                            Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-                        }
+                        Value::String(h) => Some(hex_color(h)?),
                         Value::Array(v) if v.len() == 3 => Some([0, 1, 2].map(|k| v[k].as_u64().unwrap_or(0).min(255) as u8)),
                         _ => None,
                     };
@@ -866,11 +992,7 @@ impl Session {
                     }
                     if let Some(c) = a.get("color") {
                         p.color = match c {
-                            Value::String(h) => {
-                                let h = h.trim_start_matches('#');
-                                let v = u32::from_str_radix(h, 16).map_err(|_| "color: #rrggbb or [r,g,b]")?;
-                                Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-                            }
+                            Value::String(h) => Some(hex_color(h)?),
                             Value::Array(v) if v.len() == 3 => Some([0, 1, 2].map(|k| v[k].as_u64().unwrap_or(0).min(255) as u8)),
                             _ => None,
                         };
@@ -1132,6 +1254,7 @@ impl Session {
                         return Err("an assembly exports as STEP only".into());
                     }
                     let name = self.ws.assemblies.get(ai).map(|x| x.name.clone()).ok_or_else(|| format!("there is no assembly {ai}"))?;
+                    let failed = self.ready_assembly(ai)?;
                     let items = crate::assembly::export_items(&self.ws.assemblies, ai);
                     if items.is_empty() {
                         return Err("the assembly has no parts in sight".into());
@@ -1144,10 +1267,16 @@ impl Session {
                     if let Some(n) = note {
                         v["note"] = json!(n);
                     }
+                    if !failed.is_empty() {
+                        v["failed_mates"] = json!(failed);
+                    }
                     return Ok((v, None));
                 }
                 if single {
                     return Err("single_body needs an assembly".into());
+                }
+                if self.result.bodies.is_empty() {
+                    return Err(format!("nothing was written to {path}: the active Part Studio has no parts"));
                 }
                 match format.as_str() {
                     "stl" if !ascii => write_out(&path, stl_binary(&self.result))?,
@@ -1444,7 +1573,7 @@ impl Session {
                 .filter(|(_, f)| want != "edges" && in_box(f.center.into()) && planar_only.map(|p| p == f.planar).unwrap_or(true))
                 .filter(|(_, f)| fnormal.map(|n| DVec3::from(f.normal).dot(n) > 0.9998).unwrap_or(true))
                 .map(|(i, f)| {
-                    json!({"index": i, "ref": {"kind": "face", "point": f.center.map(round), "normal": f.normal.map(round)}, "planar": f.planar, "area_mm2": round(f.area)})
+                    json!({"index": i, "ref": {"kind": "face", "point": on_face(b, i).map(round), "normal": f.normal.map(round)}, "planar": f.planar, "area_mm2": round(f.area)})
                 })
                 .collect();
             let edges: Vec<Value> = b
@@ -2034,10 +2163,115 @@ fn expand_refs(v: &Value, s: &Session) -> R<Value> {
     Ok(Value::Array(out))
 }
 
+/// A point on face `i` of a part, for its ref: its centre, or where that isn't on the face (a plate
+/// with a hole in the middle) the middle of its largest triangle.
+fn on_face(b: &crate::kernel::BodyMesh, i: usize) -> [f64; 3] {
+    let f = &b.faces[i];
+    if !f.planar {
+        return f.center;
+    }
+    let at = |k: u32| DVec3::from_array([0, 1, 2].map(|j| b.positions[k as usize * 3 + j] as f64));
+    let (c, n) = (DVec3::from(f.center), DVec3::from(f.normal));
+    let mut best = (0.0, c);
+    for (t, _) in b.indices.chunks_exact(3).zip(&b.tri_face).filter(|(_, face)| **face as usize == i) {
+        let (p, q, r) = (at(t[0]), at(t[1]), at(t[2]));
+        let side = |a: DVec3, b: DVec3| (b - a).cross(c - a).dot(n);
+        if side(p, q) >= 0.0 && side(q, r) >= 0.0 && side(r, p) >= 0.0 {
+            return f.center;
+        }
+        let area = (q - p).cross(r - p).length();
+        if area > best.0 {
+            let m = (p + q + r) / 3.0;
+            best = (area, m - n * (m - c).dot(n));
+        }
+    }
+    best.1.into()
+}
+
+/// The modes that are text in the document: a name the kernel doesn't know would silently mean
+/// another mode. Only what this call gives is checked, so an older document still edits.
+fn check_modes(kind: &str, params: &Value) -> R<()> {
+    let (key, allowed): (&str, &[&str]) = match kind {
+        "chamfer" => ("mode", &["equal", "two", "angle"]),
+        "revolve" => ("mode", &["full", "one", "symmetric"]),
+        "plane" => ("mode", &["offset", "angle", "threePoint", "normalToCurve", "midPlane"]),
+        "transform" => ("mode", &["translate", "rotate"]),
+        "linearPattern" | "circularPattern" | "curvePattern" | "pointPattern" | "mirror" => ("kind", &["part", "feature"]),
+        _ => return Ok(()),
+    };
+    match params.get(key).and_then(|v| v.as_str()) {
+        Some(m) if !allowed.contains(&m) => Err(format!("{kind} {key} is one of {}, not {m:?}{}", allowed.join(", "), schema::did_you_mean(m, allowed.iter().copied()))),
+        _ => Ok(()),
+    }
+}
+
+/// The values a call gives a custom feature must be parameters it has.
+fn check_custom_values(name: &str, doc: &Document, params: &Value) -> R<()> {
+    let (Some(def), Some(vals)) = (doc.custom_features.iter().find(|d| d.name == name), params.get("values").and_then(|v| v.as_object())) else { return Ok(()) };
+    match vals.keys().find(|k| !def.params.iter().any(|p| p.name == **k)) {
+        Some(k) => {
+            let names: Vec<&str> = def.params.iter().map(|p| p.name.as_str()).collect();
+            let takes = if names.is_empty() { "no values".to_string() } else { names.join(", ") };
+            Err(format!("{name} has no parameter {k:?}{}; it takes {takes}", schema::did_you_mean(k, names.iter().copied())))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Params this call gives that the feature doesn't use as it is set, each with what would make it.
+fn unused_params(op: &Op, params: &Value) -> Vec<String> {
+    let (Some(given), Ok(v)) = (params.as_object(), serde_json::to_value(op)) else { return vec![] };
+    let default = Op::new_default(op.kind()).and_then(|d| serde_json::to_value(d).ok()).unwrap_or_default();
+    let is = |k: &str, x: &str| v[k] == json!(x);
+    let on = |k: &str| v[k] == json!(true);
+    let mut rules: Vec<(&[&str], bool, &str)> = vec![];
+    match op {
+        Op::Revolve { .. } => rules.push((&["angle"], is("mode", "full"), "mode \"full\" turns 360°; give mode \"one\" or \"symmetric\"")),
+        Op::Hole { .. } => {
+            rules.push((&["depth"], on("through"), "the hole goes through; give through: false"));
+            rules.push((&["cb_diameter", "cb_depth"], !is("hole_type", "counterbore"), "give hole_type \"counterbore\""));
+            rules.push((&["cs_diameter", "cs_angle"], !is("hole_type", "countersink"), "give hole_type \"countersink\""));
+        }
+        Op::Extrude { .. } => {
+            rules.push((&["up_to"], !is("end", "up_to_face") && !is("end", "up_to_vertex"), "give end \"up_to_face\" or \"up_to_vertex\""));
+            rules.push((&["depth2"], !on("second"), "give second: true"));
+        }
+        Op::Chamfer { .. } => {
+            rules.push((&["distance2"], !is("mode", "two"), "give mode \"two\""));
+            rules.push((&["angle"], !is("mode", "angle"), "give mode \"angle\""));
+        }
+        Op::Fillet { .. } => rules.push((&["end_radius"], !on("variable"), "give variable: true")),
+        Op::Transform { .. } => {
+            rules.push((&["axis", "angle"], !is("mode", "rotate"), "give mode \"rotate\""));
+            rules.push((&["direction", "distance"], is("mode", "rotate"), "give mode \"translate\""));
+        }
+        _ => {}
+    }
+    let mut out = vec![];
+    for (keys, unused, fix) in rules {
+        for k in keys.iter().filter(|k| unused && given.contains_key(**k) && v[**k] != default[**k]) {
+            out.push(format!("{k} has no effect here: {fix}"));
+        }
+    }
+    out
+}
+
+/// `#rrggbb` (or the short `#rgb`).
+fn hex_color(text: &str) -> R<[u8; 3]> {
+    let h = text.strip_prefix('#').unwrap_or(text);
+    let bad = || format!("color {text:?}: #rrggbb or [r,g,b]");
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) || ![3, 6].contains(&h.len()) {
+        return Err(bad());
+    }
+    let v = u32::from_str_radix(h, 16).map_err(|_| bad())?;
+    Ok(if h.len() == 3 { [8, 4, 0].map(|k| (v >> k & 15) as u8 * 17) } else { [16, 8, 0].map(|k| (v >> k) as u8) })
+}
+
 fn build_op(kind: &str, params: &Value, s: &Session) -> R<Op> {
     let base = Op::new_default(kind).ok_or(format!("unknown feature kind {kind}"))?;
     let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
     merge(&mut v, params, s)?;
+    check_modes(kind, params)?;
     serde_json::from_value(v).map_err(|e| format!("bad params for {kind}: {e}"))
 }
 
@@ -2411,9 +2645,22 @@ pub(crate) fn tools() -> Value {
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Whether a tool result reports a failure that the call itself survived (a feature that
-/// doesn't build).
+/// doesn't build, a batch that stopped).
 pub fn failed(v: &Value) -> bool {
-    v.get("ok") == Some(&json!(false)) && v.get("new_errors").is_some()
+    v.get("ok") == Some(&json!(false)) && ["new_errors", "stopped_at", "build_error"].iter().any(|k| v.get(*k).is_some())
+}
+
+/// What failed in a result that `failed`, in one line.
+pub fn failure_text(v: &Value) -> String {
+    let st = &v["stopped_at"];
+    if let Some(e) = st["error"].as_str() {
+        return format!("stopped at call {} ({}): {e}", st["call"], st["tool"].as_str().unwrap_or("batch"));
+    }
+    if let Some(e) = v["build_error"].as_str() {
+        return e.to_string();
+    }
+    let e = &v["new_errors"][0];
+    format!("{}: {}", e["name"].as_str().unwrap_or("feature"), e["error"].as_str().unwrap_or("failed"))
 }
 
 /// The environment variable that carries the chat panel's bridge token to `rcad mcp --bridge`.
@@ -2511,7 +2758,7 @@ pub fn mcp_main() {
         client = h.client;
         pending = h.pending;
         let what = match (&mut s, &h.document) {
-            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys).unwrap_or_else(|e| {
+            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()).unwrap_or_else(|e| {
                 // keep what would have been lost where the agent can get it back
                 let keep = std::env::temp_dir().join(format!("rcad-mcp-unsaved-{}.json", std::process::id()));
                 let kept = std::fs::write(&keep, doc).map(|_| format!("; it is kept in {}", keep.display())).unwrap_or_default();
@@ -2670,6 +2917,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
         path,
         studio,
         saved_keys,
+        seen: s.as_ref().and_then(|s| s.seen.clone()),
         tools_hash: restart::stable_hash(&tools().to_string()),
     };
     let file = match restart::write_handoff(&h) {
@@ -2693,7 +2941,7 @@ fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut 
     if had_session {
         let mut fresh = Session::new();
         if let Some(d) = &h.document {
-            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys) {
+            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys, h.seen.clone()) {
                 *note = Some(format!("rcad couldn't switch to a new build and lost the open document ({e})"));
             }
         }
@@ -2737,8 +2985,7 @@ pub fn run_script(path: &str, stop_on_error: bool, defer: bool, no_parts: bool) 
     let report_build = |i: usize, v: Value| -> bool {
         let bad = failed(&v);
         if bad {
-            let first = v["new_errors"][0].clone();
-            println!("{}", json!({"step": i, "tool": "(build)", "error": format!("{}: {}", first["name"].as_str().unwrap_or("feature"), first["error"].as_str().unwrap_or("failed")), "result": v}));
+            println!("{}", json!({"step": i, "tool": "(build)", "error": failure_text(&v), "result": v}));
         } else {
             println!("{}", json!({"step": i, "tool": "(build)", "result": v}));
         }
@@ -2759,8 +3006,7 @@ pub fn run_script(path: &str, stop_on_error: bool, defer: bool, no_parts: bool) 
         }
         let ok = match r {
             Ok((v, _)) if failed(&v) => {
-                let first = v["new_errors"][0].clone();
-                println!("{}", json!({"step": i, "tool": name, "error": format!("{}: {}", first["name"].as_str().unwrap_or("feature"), first["error"].as_str().unwrap_or("failed")), "result": v}));
+                println!("{}", json!({"step": i, "tool": name, "error": failure_text(&v), "result": v}));
                 false
             }
             Ok((v, _)) => {

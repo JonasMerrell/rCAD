@@ -393,6 +393,22 @@ fn mm(p: DVec3) -> String {
     format!("[{:.1}, {:.1}, {:.1}]", p.x, p.y, p.z)
 }
 
+/// Refuse a run that can't fit in the `free` memory (bytes), before it takes the computer down with it.
+fn check_memory(cells: usize, h: f64, gpu: bool, free: Option<f64>) -> Result<(), String> {
+    // the maps of the cells and the averaged fields; on the CPU the solver's own arrays too
+    let need = cells as f64 * 60.0 + if gpu { 0.0 } else { Setup::memory(cells) as f64 };
+    match free {
+        Some(f) if need > f => Err(format!(
+            "{:.0} million cells of {h} mm need about {:.0} GB of memory and {:.1} GB is free: use a cell size of about {} mm",
+            cells as f64 / 1e6,
+            need / 1e9,
+            f / 1e9,
+            crate::expr::trim(crate::fea::nice(h * (need / f).cbrt() * 1.1), 4)
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn prepare(flow: &Flow, input: &Input, gpu: bool) -> Result<Prepared, String> {
     if input.tris.is_empty() {
         return Err("no parts to simulate the flow round".into());
@@ -404,6 +420,7 @@ pub fn prepare(flow: &Flow, input: &Input, gpu: bool) -> Result<Prepared, String
     if cells > 400_000_000 {
         return Err(format!("{cells} cells of {h} mm is too many: give a larger cell size"));
     }
+    check_memory(cells, h, gpu, crate::fea::free_memory())?;
     let (rho, mu) = flow.fluid_props();
     if !(rho > 0.0 && mu > 0.0) {
         return Err("the fluid's density and viscosity must be above 0".into());
@@ -1100,5 +1117,14 @@ mod tests {
         assert!(f[0] > 0.0);
         // a cube face-on: about 1.05 in free air at high Re, 0.88 here when the tunnel is twice as wide
         assert!((0.7..1.3).contains(&cd), "Cd {cd}");
+    }
+
+    #[test]
+    fn a_run_that_cannot_fit_is_refused() {
+        let e = check_memory(300_000_000, 0.5, false, Some(20e9)).err().unwrap();
+        assert!(e.contains("300 million cells") && e.contains("20.0 GB is free"), "{e}");
+        // the CPU holds the whole flow field in memory; with a GPU it is on the card
+        assert!(check_memory(300_000_000, 0.5, true, Some(20e9)).is_ok());
+        assert!(check_memory(300_000_000, 0.5, false, None).is_ok());
     }
 }

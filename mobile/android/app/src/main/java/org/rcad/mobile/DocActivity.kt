@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.BitmapFactory
 import android.graphics.Paint
+import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
 import android.view.Gravity
@@ -104,6 +105,10 @@ class DocActivity : Activity() {
     private var attemptAt = 0
     private var attemptLen: Int? = null
     private var docChanged = false
+    /** Pages of this and other documents kept on the phone. */
+    private val pages by lazy { PageCache(java.io.File(cacheDir, PageCache.DIR)) }
+    /** The netdash address and tab the page on screen was opened with; null before the first. */
+    private var openedWith: Pair<String, String>? = null
     private lateinit var placeLine: TextView
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -156,7 +161,7 @@ class DocActivity : Activity() {
             // the 3D pages say when they have drawn their first frame (window.RcadApp.ready())
             addJavascriptInterface(object {
                 @JavascriptInterface
-                fun ready() = runOnUiThread { pageReady() }
+                fun ready() = runOnUiThread { if (timing.loading) pageReady() else pageSwapped() }
 
                 /** a tap on the model while placing a note: {at, normal, part} */
                 @JavascriptInterface
@@ -176,7 +181,7 @@ class DocActivity : Activity() {
             }, "RcadApp")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? =
-                    Bundled.response(this@DocActivity, request?.url?.toString())
+                    Bundled.response(this@DocActivity, request?.url?.toString()) ?: keptPage(request)
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                     if (url?.startsWith("http") != true) return
@@ -190,6 +195,8 @@ class DocActivity : Activity() {
                     timing.mark("loaded")
                     // the page is built and cached now, so the tree it was built from comes quickly
                     loadBuiltTree()
+                    // the page swapped a newer one in: the document's features and notes changed with it
+                    if (!timing.loading && Uri.parse(url).getQueryParameter("have") != null) load()
                     if (kind == "studio" || kind == "assembly" || kind == "cam" || (kind == "simulation" && page != "pictures") || (kind == "pcb" && page == "3d")) {
                         // a 3D page: its first frame hides the note; if it never comes (the page shows
                         // its own error), stop covering it after a while
@@ -381,14 +388,48 @@ class DocActivity : Activity() {
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitStage() }
 
         setContentView(Ui.screen(this, root))
+        savedInstanceState?.let { restoreDraft(it) }
         showPane(pane, expand = false)
         buildTree()
+        // a copy on the phone shows while netdash is still being reached; the page checks itself against it
+        if (prefs.paired && pages.has(docId, selection())) openPage(Api(prefs.orderedUrls().first(), prefs.token))
         load(first = true)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("pane", pane)
+        saveDraft(outState)
+    }
+
+    /** The request being written, for when Android drops the app meanwhile (behind the camera, say). */
+    private fun saveDraft(out: Bundle) {
+        out.putString("draft", input.text.toString())
+        out.putString("camera", cameraFile?.path)
+        // pictures are too big for the bundle
+        val dir = java.io.File(cacheDir, "photos").apply { mkdirs() }
+        val kept = attachments.mapNotNull { a ->
+            try {
+                val f = a.file ?: java.io.File.createTempFile("draft-", ".jpg", dir).also { it.writeBytes(a.jpeg); a.file = it }
+                JSONObject().put("file", f.path).put("drawing", a.drawing).put("parts", JSONArray(a.parts))
+            } catch (e: IOException) {
+                null
+            }
+        }
+        out.putString("pictures", JSONArray(kept).toString())
+    }
+
+    private fun restoreDraft(from: Bundle) {
+        input.setText(from.getString("draft").orEmpty())
+        cameraFile = from.getString("camera")?.let { java.io.File(it) }
+        for (o in objs(JSONArray(from.getString("pictures") ?: "[]"))) {
+            val f = java.io.File(o.getString("file"))
+            val jpeg = try { f.readBytes() } catch (e: IOException) { continue }
+            val thumb = Photos.thumb(jpeg, Ui.dp(this, 120)) ?: continue
+            val parts = o.optJSONArray("parts")
+            attachments += Attachment(jpeg, thumb, o.optBoolean("drawing"), (0 until (parts?.length() ?: 0)).map { parts!!.getString(it) }).also { it.file = f }
+        }
+        showAttachments()
     }
 
     override fun onDestroy() {
@@ -462,7 +503,7 @@ class DocActivity : Activity() {
         if (remote != null) m.menu.add(0, 4, 3, "Sync with GitHub ($remote)")
         m.setOnMenuItemClickListener {
             when (it.itemId) {
-                1 -> { load(); reloadViewer() }
+                1 -> { pages.drop(docId, selection()); load(); reloadViewer() }
                 2 -> pickModel()
                 3 -> { showPane(1, expand = true); pickChat() }
                 4 -> syncGitHub()
@@ -1034,6 +1075,7 @@ class DocActivity : Activity() {
                 val a = api ?: Api.connect(prefs).also { api = it }
                 val d = a.get("/api/doc/${Api.enc(docId)}")
                 runOnUiThread {
+                    if (destroyed) return@runOnUiThread
                     detail = d
                     // opened from GitHub or an old link: say where it is from what netdash says
                     val where = Listing.place(d.optString("folder").let { if (it == "null") "" else it }, d.optString("project"), d.optString("name"))
@@ -1046,8 +1088,10 @@ class DocActivity : Activity() {
                         kind = "studio"; index = 0; page = ""; studio = 0
                     }
                     buildTree()
+                    if (!first) pushPins()
                     if (first) {
-                        reloadViewer()
+                        // the phone's copy may be up already (onCreate): only its tree is missing then
+                        if (openedWith == a.base to selection()) loadBuiltTree() else reloadViewer()
                         val running = d.optString("job").takeIf { d.has("job") && !d.isNull("job") && it.isNotEmpty() }
                         val known = chatId?.let { id -> chats().any { it.optString("id") == id } } == true
                         if (!known) chatId = null
@@ -1056,7 +1100,8 @@ class DocActivity : Activity() {
                 }
             } catch (e: IOException) {
                 runOnUiThread {
-                    showWebNote(e.message ?: "Can't reach netdash")
+                    // (over a copy, the page itself says netdash can't be reached)
+                    if (openedWith == null) showWebNote(e.message ?: "Can't reach netdash")
                     if (first) notice(e.message ?: "Can't reach netdash", true)
                 }
             }
@@ -1086,11 +1131,61 @@ class DocActivity : Activity() {
             if (gen != timing.gen) return@evaluateJavascript
             timing.page = json
             Log.i("rcad-view", timing.report())
+            if (!fallback) keepPage()
         }
     }
 
-    private fun reloadViewer() {
+    /** A newer page took the place of an old one, in the page itself. */
+    private fun pageSwapped() {
+        Log.i("rcad-view", "newer page shown: ${selection()}")
+        pushPins()
+        keepPage()
+    }
+
+    /**
+     * The page from this phone's copy, when there is one. A page asking for a newer one ("have", see
+     * rcad_pages.py) gets it from netdash, and the copy with it. Null: the web view asks netdash itself.
+     * Called on one of the web view's own threads.
+     */
+    private fun keptPage(request: WebResourceRequest?): WebResourceResponse? {
+        val url = request?.url ?: return null
+        if (!request.isForMainFrame || request.method != "GET" || url.path?.endsWith("/view") != true) return null
+        val sel = pageSel(url)
+        val copy = try {
+            if (url.getQueryParameter("have") == null) pages.open(docId, sel)
+            else pages.fetch(Api("${url.scheme}://${url.encodedAuthority}", prefs.token), docId, sel)
+        } catch (e: IOException) {
+            pages.open(docId, sel)
+        } ?: return null
+        runOnUiThread { timing.mark("copy") }
+        return WebResourceResponse("text/html", "utf-8", copy.html).apply {
+            responseHeaders = mapOf("Cache-Control" to "no-store")
+        }
+    }
+
+    /** The tab a viewer address shows, as [selection] writes it. */
+    private fun pageSel(url: Uri): String =
+        (url.encodedQuery ?: "").split('&').filter { p -> p.substringBefore('=') !in setOf("t", "app", "have") }.joinToString("&")
+
+    /** Bring this phone's copy of the page on screen up to date, for the next time. */
+    private fun keepPage() {
         val a = api ?: return
+        val sel = selection()
+        Thread {
+            try {
+                pages.fetch(a, docId, sel)?.html?.close()
+            } catch (e: IOException) {
+                Log.i("rcad-view", "no copy kept: ${e.message}")
+            }
+        }.start()
+    }
+
+    private fun reloadViewer() {
+        openPage(api ?: return)
+    }
+
+    private fun openPage(a: Api) {
+        openedWith = a.base to selection()
         showWebNote(when (kind) {
             "cam" -> "Simulating the toolpaths on netdash… (this can take a minute)"
             "drawing" -> "Drawing the sheet on netdash…"
@@ -1201,7 +1296,8 @@ class DocActivity : Activity() {
     // ---------------------------------------------------------------- a request
 
     private fun sendPrompt() {
-        var text = input.text.toString().trim()
+        val typed = input.text.toString().trim()
+        var text = typed
         if (text.isEmpty()) {
             if (attachments.isNotEmpty()) toast("Say what Claude should do with the pictures")
             return
@@ -1234,6 +1330,13 @@ class DocActivity : Activity() {
                 runOnUiThread {
                     notice(e.message ?: "Couldn't send", true)
                     setBusy(false, null)
+                    // it wasn't sent: back in the box, unless something new is there by now
+                    if (input.text.isBlank() && attachments.isEmpty()) {
+                        input.setText(typed)
+                        input.setSelection(typed.length)
+                        attachments += sent
+                        showAttachments()
+                    }
                 }
             }
         }.start()
@@ -1575,6 +1678,7 @@ class DocActivity : Activity() {
     private fun endMode() {
         modeBar.visibility = View.GONE
         tools.visibility = View.VISIBLE
+        if (pencil.visibility == View.VISIBLE) holdPage(false)
         pencil.visibility = View.GONE
         pencil.clear()
         if (placingNote) {
@@ -1588,9 +1692,13 @@ class DocActivity : Activity() {
         if (placingNote) endMode()
         pencil.clear()
         pencil.visibility = View.VISIBLE
+        holdPage(true)
         sheetBehavior.state = BottomSheetBehavior.STATE_COLLAPSED
         showMode("Draw on the model", "Clear" to { pencil.clear() }, "Cancel" to { endMode() }, "Add to chat" to { attachDrawing() })
     }
+
+    /** Keep the page from swapping a newer model in under what is being drawn on this one. */
+    private fun holdPage(on: Boolean) = web.evaluateJavascript("window.rcadPage && rcadPage.hold($on)", null)
 
     private fun attachDrawing() {
         if (pencil.strokes.isEmpty()) return toast("Draw something first")
@@ -1651,13 +1759,22 @@ class DocActivity : Activity() {
         if (!placingNote) return
         endMode()
         val hit = try { JSONObject(json) } catch (e: Exception) { return }
+        // which model the spot is on: netdash refuses it for another one
+        web.evaluateJavascript("(window.rcadPage || {}).key || ''") { k ->
+            val key = try { JSONArray("[$k]").optString(0) } catch (e: Exception) { "" }
+            if (!destroyed) askNote(hit, key)
+        }
+    }
+
+    private fun askNote(hit: JSONObject, key: String) {
         val field = EditText(this).apply { hint = "What should be done here?"; minLines = 2 }
         AlertDialog.Builder(this)
             .setTitle("Note on ${hit.optString("part").ifEmpty { "the model" }}")
             .setView(Ui.column(this, 20, field))
             .setPositiveButton("Save") { _, _ ->
                 val t = field.text.toString().trim()
-                if (t.isNotEmpty()) postNote(JSONObject().put("action", "add").put("studio", index).put("at", hit.optJSONArray("at")).put("normal", hit.optJSONArray("normal")).put("text", t))
+                if (t.isNotEmpty()) postNote(JSONObject().put("action", "add").put("studio", index).put("at", hit.optJSONArray("at")).put("normal", hit.optJSONArray("normal")).put("text", t)
+                    .apply { if (key.isNotEmpty()) put("view", key) })
             }
             .setNegativeButton("Cancel", null)
             .show()

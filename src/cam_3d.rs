@@ -2626,10 +2626,12 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
     };
     let mut narrowed = f64::INFINITY;
     let mut any = false;
-    // how high the part (with its allowance) and the stock left stand under the tool along a move; above the
-    // level before, this op has taken everything else
+    // how high the part (with its allowance) and the stock left stand under the tool along a move. `done`: the
+    // levels already cut and where their centres could go, from the top. Where the part slopes, a level leaves a
+    // terrace as high as the level before it: over a centre the last levels had to keep off, what stands is the
+    // lowest level that could go there, not the part
     let part_drop = Dropper::new(ctx.geo.part, t, op.leave.max(0.0));
-    let hop = |a: DVec2, b: DVec2| -> f64 {
+    let hop = |done: &[(f64, Shapes)], a: DVec2, b: DVec2| -> f64 {
         let n = ((a.distance(b) / (0.5 * r).max(0.2)).ceil() as usize).max(1);
         let mut sc = Scratch::default();
         let mut h = f64::NEG_INFINITY;
@@ -2639,9 +2641,10 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
             if z.is_finite() {
                 h = h.max(z);
             }
-            if let Some(m) = stock {
-                h = h.max(m.top_near(p.x, p.y, r) as f64);
-            }
+            h = h.max(match stock {
+                Some(m) => m.top_near(p.x, p.y, r) as f64,
+                None => done.iter().rev().find(|(_, a)| inside(a, p.to_array())).map(|d| d.0).unwrap_or(top),
+            });
         }
         h
     };
@@ -2681,14 +2684,16 @@ pub(crate) fn adaptive(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath
         let plan = Planner { r, step: level_step, helix, climb: op.climb }.clear(&a, &material, &vec![]);
         Some((z, z_prev, level_step, a, plan))
     });
+    let mut done: Vec<(f64, Shapes)> = vec![];
     for (z, z_from, level_step, a, plan) in planned.into_iter().flatten() {
         any = true;
         if op.power_target.is_none() && level_step < step - 1e-3 {
             narrowed = narrowed.min(level_step);
         }
         let slack = stock.map(|m| 2.5 * m.cell).unwrap_or(0.0);
-        let mut lv = Level { pb: &mut *pb, z, z_from, r, step: level_step, feed, fast, climb: op.climb, helix, slack, blocking: Default::default(), hop: Some(&hop) };
+        let mut lv = Level { pb: &mut *pb, z, z_from, r, step: level_step, feed, fast, climb: op.climb, helix, slack, blocking: Default::default(), hop: Some(&|p, q| hop(&done, p, q)) };
         lv.cut(plan, &a);
+        done.push((z, a));
     }
     if !any {
         tp.warnings.push("nothing to clear".into());
@@ -2871,6 +2876,38 @@ mod tests {
         let mv = &paths[1].moves;
         let first = mv.iter().position(|m| matches!(m, Move::Feed(..))).unwrap();
         assert!(matches!(mv[first - 1], Move::Rapid(p) if p[2] >= top - 1e-6), "{:?}", mv[first - 1]);
+    }
+
+    /// A block whose top edge is rounded (R6) all round, roughed at its corners: each level leaves a terrace on
+    /// the rounding a level higher than the part, and the moves between passes go over the terraces.
+    #[test]
+    fn hops_between_passes_clear_the_terraces_on_a_slope() {
+        let h = |x: f64, y: f64| {
+            // how far inside the 80 x 60 outline with R12 corners
+            let q = DVec2::new((x - 40.0).abs() - 28.0, (y - 30.0).abs() - 18.0);
+            let d = 12.0 - q.max(DVec2::ZERO).length() - q.x.max(q.y).min(0.0);
+            if d <= 0.0 { 0.0 } else { 10.0 + (36.0 - (6.0 - d.min(6.0)).powi(2)).sqrt() }
+        };
+        let mut tris = vec![];
+        let s = 0.5;
+        for j in 0..120 {
+            for i in 0..160 {
+                let (x, y) = (i as f64 * s, j as f64 * s);
+                let p = |dx: f64, dy: f64| DVec3::new(x + dx, y + dy, h(x + dx, y + dy));
+                tris.push([p(0.0, 0.0), p(s, 0.0), p(s, s)]);
+                tris.push([p(0.0, 0.0), p(s, s), p(0.0, s)]);
+            }
+        }
+        let part = Part::new(&tris, &[], "top");
+        let mut c = Cam::default();
+        c.stock.side = 4.0;
+        c.stock.top = 1.0;
+        let flat = tool(&mut c, ToolKind::Flat, 8.0);
+        c.add_op(OpKind::Adaptive, flat);
+        let (s, _) = sim(&c, &part);
+        assert!(s.removed > 1000.0);
+        let bad: Vec<_> = s.events.iter().filter(|e| e.kind == EventKind::Rapid).collect();
+        assert!(bad.is_empty(), "{} rapids into the stock: {:?}", bad.len(), bad.iter().take(3).collect::<Vec<_>>());
     }
 
     #[test]
@@ -3286,7 +3323,7 @@ mod tests {
         let mut c = Cam::default();
         let t = tool(&mut c, ToolKind::Flat, 6.0);
         let r = 3.175;
-        let mut pb = Pb { tool: c.tool(t).unwrap(), moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 0.05, feed: 2400.0, plunge: 300.0 };
+        let mut pb = Pb { tool: c.tool(t).unwrap(), moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 0.05, feed: 2400.0, plunge: 300.0, tabs_at: vec![] };
         let mut lv = Level { pb: &mut pb, z: 0.0, z_from: 3.0, r, step: 1.2, feed: 2400.0, fast: 3000.0, climb: true, helix: 2.5, slack: 0.0, blocking: Default::default(), hop: None };
         lv.clear(a, material, &vec![]);
         let e = crate::cam_contour::check(&pb.moves, None, material, 3.0, r, 0.05).unwrap();

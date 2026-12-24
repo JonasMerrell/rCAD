@@ -105,7 +105,8 @@ class MainActivity : ComponentActivity() {
         session = Store.all(this).lastOrNull { !it.finished }
 
         setupControls()
-        handlePairing(intent)
+        // not again when the screen is made anew: the settings may have changed since
+        if (savedInstanceState == null) handlePairing(intent)
         refreshUi()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
@@ -225,8 +226,7 @@ class MainActivity : ComponentActivity() {
                 .put("iso", curIso ?: JSONObject.NULL)
                 .put("exposure_ns", curExposure ?: JSONObject.NULL)
                 .put("focal_length_mm", curFocal?.toDouble() ?: JSONObject.NULL)
-            s.meta.put("camera", cam2)
-            s.save()
+            s.put("camera", cam2)
         }
         refreshUi()
     }
@@ -499,7 +499,7 @@ class MainActivity : ComponentActivity() {
                     when (p.kind) { "ruler" -> "ruler (${dims[0]} mm)"; "sphere" -> "ball Ø${dims[0]} mm"; else -> "box" }
                 }
                 setReference(s, p.kind, name, dims)
-                if (p.kind == "ruler") { s.meta.put("ruler_mm", dims[0]); s.save() }
+                if (p.kind == "ruler") s.put("ruler_mm", dims[0])
                 then()
             }
             .setNegativeButton("Cancel", null)

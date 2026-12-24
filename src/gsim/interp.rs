@@ -615,6 +615,18 @@ impl<'m> Interp<'m> {
             }
             "G2" | "G3" => {
                 self.note_cmd(cmd, "arc");
+                // what Klipper stops the print on
+                let p = lp();
+                let zero = |k: char| p.get(&k).is_none_or(|v| *v == 0.0);
+                if !self.m.arcs {
+                    self.issue("unsupported", format!("{cmd} without a [gcode_arcs] section: Klipper doesn't know arcs and leaves the move out"));
+                } else if !self.abs {
+                    self.issue("unsupported", format!("{cmd} in relative mode (G91): Klipper refuses it"));
+                } else if p.contains_key(&'R') {
+                    self.issue("unsupported", format!("{cmd} with a radius (R): Klipper only takes a centre (I, J)"));
+                } else if zero('I') && zero('J') && zero('K') {
+                    self.issue("unsupported", format!("{cmd} without a centre (I, J): Klipper refuses it"));
+                }
                 self.arc(cmd == "G2", &lp());
             }
             "G4" => {
@@ -1152,6 +1164,23 @@ mod tests {
         assert!((last[4].e - 0.5).abs() < 1e-9);
         assert!(it.issues.iter().any(|i| i.kind == "out_of_range"), "{:?}", it.issues);
         assert_eq!(it.srcs[last[0].src as usize].via.as_ref(), "START");
+    }
+
+    #[test]
+    fn arcs_klipper_refuses_are_issues() {
+        let mut m = machine();
+        let issues = |m: &Machine, g: &str| {
+            let mut it = Interp::new(m);
+            it.assume_homed([10.0, 10.0, 1.0]);
+            it.run_file(g);
+            it.issues.iter().map(|i| i.message.clone()).collect::<Vec<_>>()
+        };
+        assert!(issues(&m, "G2 X10 Y30 I0 J10\n")[0].contains("[gcode_arcs]"));
+        m.arcs = true;
+        assert_eq!(issues(&m, "G2 X10 Y30 I0 J10\n"), Vec::<String>::new());
+        assert!(issues(&m, "G2 X10 Y30 R10\n")[0].contains("radius"));
+        assert!(issues(&m, "G91\nG3 X0 Y20 I0 J10\n")[0].contains("relative"));
+        assert!(issues(&m, "G2 X10 Y30\n")[0].contains("centre"));
     }
 
     #[test]

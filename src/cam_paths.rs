@@ -589,9 +589,29 @@ pub(crate) struct Pb<'a> {
     pub ramp: f64,
     pub feed: f64,
     pub plunge: f64,
+    /// Where loops with holding tabs start, from the first level that has tabs: the tabs are placed from there, so
+    /// every level leaves the same ones.
+    pub tabs_at: Vec<DVec2>,
 }
 
 impl<'a> Pb<'a> {
+    /// Where the loop `c` started on the level above, if it is one with tabs: its side and the point on it.
+    fn tab_start(&self, c: &[P2]) -> Option<(usize, DVec2)> {
+        let mut best: Option<(f64, usize, DVec2)> = None;
+        for at in &self.tabs_at {
+            for i in 0..c.len() {
+                let (a, b) = (DVec2::from(c[i]), DVec2::from(c[(i + 1) % c.len()]));
+                let l = (b - a).length_squared();
+                let q = if l > 0.0 { a + (b - a) * ((*at - a).dot(b - a) / l).clamp(0.0, 1.0) } else { a };
+                let d = q.distance(*at);
+                if d < self.tool.radius() && best.is_none_or(|b| d < b.0 - 1e-9) {
+                    best = Some((d, i, q));
+                }
+            }
+        }
+        best.map(|b| (b.1, b.2))
+    }
+
     pub(crate) fn rapid(&mut self, p: DVec3) {
         if self.pos.map(|q| q.distance(p) > 1e-6).unwrap_or(true) {
             self.moves.push(Move::Rapid(p.to_array()));
@@ -629,13 +649,25 @@ impl<'a> Pb<'a> {
         if c.len() < 2 {
             return;
         }
+        // with tabs, start where the level above did (the tabs are placed from there)
+        let mut from_tabs: Vec<P2> = vec![];
+        if let (Some(_), Some((i, q))) = (tabs, self.tab_start(c)) {
+            let n = c.len();
+            from_tabs.push([q.x, q.y]);
+            from_tabs.extend((1..=n).map(|k| c[(i + k) % n]).filter(|p| DVec2::from(*p).distance(q) > 1e-3));
+        }
+        let c = if from_tabs.len() > 2 { &from_tabs[..] } else { c };
         let n = c.len();
         // start nearest the tool; with tabs, start in the middle of a gap (tabs are placed from there)
         let start = match self.pos {
+            _ if !from_tabs.is_empty() => 0,
             Some(p) => (0..n).min_by(|a, b| DVec2::from(c[*a]).distance_squared(p.truncate()).partial_cmp(&DVec2::from(c[*b]).distance_squared(p.truncate())).unwrap()).unwrap(),
             None => 0,
         };
         let pts: Vec<P2> = (0..n).map(|i| c[(start + i) % n]).collect();
+        if tabs.is_some() && from_tabs.is_empty() {
+            self.tabs_at.push(DVec2::from(pts[0]));
+        }
         let per = perimeter(&pts);
         let s0 = DVec3::new(pts[0][0], pts[0][1], z_from);
         let linked = match self.pos {
@@ -1020,7 +1052,7 @@ pub fn forget_paths() {
 fn disk_key(what: &str, key: u64) -> u64 {
     use std::hash::Hasher;
     let mut h = crate::cam_build_cache::Fnv::default();
-    h.write(format!("rcad {} cam op {what} 1\n", env!("CARGO_PKG_VERSION")).as_bytes());
+    h.write(format!("rcad {} cam op {what} 2\n", env!("CARGO_PKG_VERSION")).as_bytes());
     h.write_u64(key);
     h.finish()
 }
@@ -1042,7 +1074,7 @@ fn memo_path(key: u64) -> Option<Toolpath> {
         })
     });
     got.or_else(|| {
-        let (mut p, _) = crate::cam_build_cache::load(&disk_dirs(), disk_key("path", key))?;
+        let (mut p, _) = crate::cam_build_cache::load(&disk_dirs(), disk_key("path 2", key))?;
         let tp = (p.len() == 1).then(|| p.remove(0))?;
         memo(|m| {
             m.paths.insert(key, (m.tick, tp.clone()));
@@ -1061,7 +1093,7 @@ fn memo_stock(key: u64) -> Option<StockMap> {
         })
     });
     got.or_else(|| {
-        let (p, s) = crate::cam_build_cache::load(&disk_dirs(), disk_key("stock", key))?;
+        let (p, s) = crate::cam_build_cache::load(&disk_dirs(), disk_key("stock 2", key))?;
         (p.is_empty() && s.nx > 0).then_some(())?;
         memo(|m| {
             m.stocks.insert(key, (m.tick, s.clone()));
@@ -1083,7 +1115,7 @@ fn keep_path(key: u64, tp: &Toolpath) {
         m.paths.insert(key, (m.tick, tp.clone()));
         evict(&mut m.paths, MEMO_PATHS);
     });
-    crate::cam_build_cache::store(&disk_dirs(), disk_key("path", key), std::slice::from_ref(tp), &no_stock());
+    crate::cam_build_cache::store(&disk_dirs(), disk_key("path 2", key), std::slice::from_ref(tp), &no_stock());
 }
 
 fn keep_stock(key: u64, s: &StockMap) {
@@ -1091,7 +1123,7 @@ fn keep_stock(key: u64, s: &StockMap) {
         m.stocks.insert(key, (m.tick, s.clone()));
         evict(&mut m.stocks, MEMO_STOCKS);
     });
-    crate::cam_build_cache::store(&disk_dirs(), disk_key("stock", key), &[], s);
+    crate::cam_build_cache::store(&disk_dirs(), disk_key("stock 2", key), &[], s);
 }
 
 fn hash_of(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
@@ -1514,6 +1546,7 @@ pub fn op_path(ctx: &Ctx, op: &Operation) -> Toolpath {
         ramp: op.ramp_angle.clamp(0.5, 90.0).to_radians(),
         feed: (tool.feed * slow).max(1.0),
         plunge: (tool.plunge_feed * slow).max(1.0),
+        tabs_at: vec![],
     };
     if matches!(op.kind, OpKind::Clear | OpKind::Pocket | OpKind::Bore | OpKind::Adaptive) && matches!(tool.kind, ToolKind::Ball) {
         tp.warnings.push("ball end mill: floors will have scallops; use a flat end mill to finish them".into());
@@ -1809,6 +1842,9 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
     let mut any = false;
     let mut worst: Option<(crate::cam_contour::Engagement, f64)> = None;
     let mut too_far: Option<f64> = None;
+    // the extra passes of the level before cleared the stock beside the wall
+    let mut beside = false;
+    let stock_bottom = ctx.stock.0.z;
     for z in lv {
         let sh = ctx.geo.shadow(back.as_ref().map(|b| b.edge).unwrap_or(z));
         let path = offset(&sh, off);
@@ -1854,6 +1890,11 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
         }
         // what is left for the wall pass: what the extra passes didn't take
         let wall_left = if outer_ok { crate::cam_3d::intersect(&material, &offset(&sh, op.leave + step)) } else { material.clone() };
+        // cutting through, below the stock's bottom: what stands above that level is still there, for the lead-in to
+        // come down through, unless the level before cleared it
+        let through = z < stock_bottom - 1e-6 && z_prev > stock_bottom + 1e-6;
+        let wall_left = if through && !slot && !beside { crate::cam_contour::material(ctx, &sh, stock_bottom + 1e-3, op.leave) } else { wall_left };
+        beside = outer_ok;
         // the laps round the wall: the light last one after one `lap` outside it, then the spring pass
         let mut laps = vec![];
         if lap > 1e-6 {
@@ -1997,6 +2038,10 @@ fn lead_loop(pb: &mut Pb, l: &[P2], z: f64, z_from: f64, keep_out: &Shapes, seam
     let side_len = |i: usize| DVec2::from(l[i]).distance(DVec2::from(l[(i + 1) % n]));
     let mid = |i: usize| (DVec2::from(l[i]) + DVec2::from(l[(i + 1) % n])) / 2.0;
     let mut starts: Vec<usize> = (0..n).filter(|i| side_len(*i) > 1e-3).collect();
+    // with tabs only where the level above started, or the tabs would move along and hold nothing
+    if let (Some(_), Some((_, q))) = (tabs, pb.tab_start(l)) {
+        starts.retain(|i| mid(*i).distance(q) < 0.1);
+    }
     match seam.at {
         Some(p) => starts.sort_by(|a, b| mid(*a).distance_squared(p).total_cmp(&mid(*b).distance_squared(p))),
         // the longest straight sides first; ties (a regular polygon, an arc's chords) nearest the tool
@@ -2603,8 +2648,9 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
     let keys: Option<Vec<u64>> = sim.saves.as_ref().map(|s| s.path_keys.clone());
     let fixtures: Vec<(DVec3, DVec3)> = fixture_boxes(cam, part, work_origin(cam, part)).into_iter().map(|f| (f.1, f.2)).collect();
     let fix_clear = if cam.fixture_clearance > 0.0 { cam.fixture_clearance } else { cam.retract.max(1.0) };
-    // the highest stock (or fixture) within `r` of (x, y)
-    let high = |sim: &crate::cam_sim::Sim, x: f64, y: f64, r: f64| -> f64 {
+    // the highest stock within `r` of (x, y), or what the fixtures ask for under the tool, its shank and holder
+    // (`body`: `cam_sim::tool_body`)
+    let high = |sim: &crate::cam_sim::Sim, x: f64, y: f64, r: f64, body: &[(f64, f64)]| -> f64 {
         let mut h = f64::NEG_INFINITY;
         let reach = r + 0.5 + sim.cell;
         let (i0, i1) = (((x - reach - sim.x0) / sim.cell).floor().max(0.0) as usize, ((x + reach - sim.x0) / sim.cell).ceil().max(0.0) as usize);
@@ -2623,8 +2669,10 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
         for (lo, hi) in &fixtures {
             let dx = (lo.x - x).max(x - hi.x).max(0.0);
             let dy = (lo.y - y).max(y - hi.y).max(0.0);
-            if dx.hypot(dy) < reach {
-                h = h.max(hi.z + fix_clear - LINK_MARGIN);
+            for (br, z0) in body {
+                if dx.hypot(dy) < br + 0.5 + sim.cell {
+                    h = h.max(hi.z - z0 + fix_clear - LINK_MARGIN);
+                }
             }
         }
         h
@@ -2648,6 +2696,7 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
             continue;
         }
         let r = cam.tool(paths[k].tool).map(|t| t.diameter / 2.0).unwrap_or(3.0);
+        let body = cam.path_tool(paths[k].op, paths[k].tool).map(|t| crate::cam_sim::tool_body(&t)).unwrap_or(vec![(r, 0.0)]);
         let mut out: Vec<Move> = Vec::with_capacity(n);
         let mut pos: Option<DVec3> = None;
         let mut i = 0usize;
@@ -2693,16 +2742,18 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
                         let mut h_path = f64::NEG_INFINITY;
                         for s in 0..=steps {
                             let q = a.truncate().lerp(b.truncate(), s as f64 / steps as f64);
-                            h_path = h_path.max(high(&sim, q.x, q.y, r));
+                            h_path = h_path.max(high(&sim, q.x, q.y, r, &body));
                         }
-                        let travel = (h_path + LINK_MARGIN).max(a.z);
+                        // never under where the next cut starts: it runs on from there (a pass going up and
+                        // over a clamp starts at the height it crosses the clamp at)
+                        let travel = (h_path + LINK_MARGIN).max(a.z).max(plunge.map_or(b.z, |(z, _)| z));
                         if travel > a.z + 1e-6 {
                             out.push(Move::Rapid([a.x, a.y, travel]));
                         }
                         out.push(Move::Rapid([b.x, b.y, travel]));
                         match plunge {
                             Some((z, f)) => {
-                                let h_b = high(&sim, b.x, b.y, r);
+                                let h_b = high(&sim, b.x, b.y, r, &body);
                                 let down = (h_b + LINK_MARGIN).max(z).min(travel);
                                 if down < travel - 1e-6 {
                                     out.push(Move::Rapid([b.x, b.y, down]));
@@ -2717,7 +2768,7 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
                                 // to here leaves that column clear, go straight down instead
                                 if let Some((m, z_end, f_ramp)) = ramp_back_to(&paths[k].moves, i, DVec3::new(b.x, b.y, z), 2.0 * r + 2.0) {
                                     sim.run_to(base + i, usize::MAX);
-                                    let h = high(&sim, b.x, b.y, r);
+                                    let h = high(&sim, b.x, b.y, r, &body);
                                     if h < z_end + 0.02 {
                                         let down = (h + LINK_MARGIN).max(z_end);
                                         if down < z - 1e-6 {
@@ -2733,7 +2784,7 @@ pub fn tighten_links(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, mut pa
                             }
                             None => {
                                 // down to the entry: rapid only to over the stock there, feed the rest
-                                let h_b = high(&sim, b.x, b.y, r);
+                                let h_b = high(&sim, b.x, b.y, r, &body);
                                 let down = (h_b + LINK_MARGIN).max(b.z).min(travel);
                                 if down < travel - 1e-6 {
                                     out.push(Move::Rapid([b.x, b.y, down]));
@@ -2942,7 +2993,7 @@ mod tests {
     #[test]
     fn bore_laps_continue_from_the_helix_and_go_all_round() {
         let tool = Tool { kind: ToolKind::Flat, diameter: 6.35, ..Default::default() };
-        let mut pb = Pb { tool: &tool, moves: vec![], pos: Some(DVec3::new(0.75, 0.0, 0.0)), safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0 };
+        let mut pb = Pb { tool: &tool, moves: vec![], pos: Some(DVec3::new(0.75, 0.0, 0.0)), safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, tabs_at: vec![] };
         let (r, rr) = (0.85, 0.75);
         let a = helix(&mut pb, 0.0, 0.0, rr, 0.0, -3.15, -1.4, 1.0, 0.0);
         let start_lap = pb.moves.len();
@@ -3280,6 +3331,46 @@ mod tests {
         assert!(smaller.iter().all(|p| wall(p) > 3.0 - 0.02));
     }
 
+    /// Cut out of a bigger blank with holding tabs: every level leaves the same tabs, and the last lap comes down
+    /// where the laps above cut, not beside them through the stock.
+    #[test]
+    fn a_cut_out_keeps_its_tabs_and_never_rapids_into_the_blank() {
+        let part = plate();
+        let (mut c, t) = setup();
+        c.stock.side = 10.0;
+        for (side, tabs) in [(Side::Outside, 4), (Side::Inside, 1)] {
+            for (stepdown, tab_height, lead) in [(1.5, 2.0, 3.0), (3.0, 4.0, 3.0), (6.0, 7.0, 3.0), (1.5, 4.0, 0.0)] {
+                c.ops.clear();
+                let id = c.add_op(OpKind::Contour, t);
+                let op = c.op_mut(id).unwrap();
+                op.side = side;
+                (op.stepdown, op.tabs, op.tab_height, op.lead) = (Some(stepdown), tabs, tab_height, lead);
+                let part = if side == Side::Inside { holed_plate(10.0) } else { part.clone() };
+                let paths = generate(&c, &part);
+                let what = format!("{side:?} {stepdown} {tab_height} {lead}");
+                // where the tool stands up on a tab, by the depth it cuts at round them
+                let mut ups: Vec<(i64, DVec2)> = vec![];
+                let mut p = DVec3::ZERO;
+                for m in &paths[0].moves {
+                    let q = m.end(p);
+                    if matches!(m, Move::Feed(..)) && q.z > p.z + 0.1 && (q - p).truncate().length() < 1e-9 {
+                        ups.push(((p.z * 100.0).round() as i64, q.truncate()));
+                    }
+                    p = q;
+                }
+                let deepest = ups.iter().map(|u| u.0).min().expect(&what);
+                let last: Vec<DVec2> = ups.iter().filter(|u| u.0 == deepest).map(|u| u.1).collect();
+                assert!(last.len() >= tabs as usize, "{what}: {ups:?}");
+                for (z, u) in &ups {
+                    assert!(last.iter().any(|l| l.distance(*u) < 0.5), "{what}: a tab at {u} on level {z} isn't one on the last: {last:?}");
+                }
+                let sim = sim_of(&c, &part, &paths);
+                let bad: Vec<_> = sim.events.iter().filter(|e| e.kind == crate::cam_sim::EventKind::Rapid).collect();
+                assert!(bad.is_empty(), "{what}: {bad:?}");
+            }
+        }
+    }
+
     /// The plate's outline from outside, cut to size: the seam is in the middle of a long side, the tool comes
     /// down clear of the wall, runs on past the start, and rises as it leads off; a seam point moves the start;
     /// a spring pass goes round once more.
@@ -3459,6 +3550,29 @@ mod tests {
         c.op_mut(id).unwrap().angle = 90.0;
         let (dx, dy) = along(&c);
         assert!(dy > 3.0 * dx, "along Y at 90: {dx} {dy}");
+    }
+
+    /// With `stay_down` the lift at a clamp was cut down to the stock's height there and the move over the clamp
+    /// started from below its top, straight into its side.
+    #[test]
+    fn staying_down_still_lifts_over_fixtures() {
+        let part = plate();
+        for kind in [OpKind::Contour, OpKind::Adaptive] {
+            let (mut c, t) = setup();
+            c.stay_down = true;
+            c.add_op(kind, t);
+            let (stock, o) = (stock_box(&c, &part), work_origin(&c, &part));
+            // a clamp over the left edge of the stock, reaching down beside it
+            let mid = (stock.0.y + stock.1.y) / 2.0;
+            let (min, max) = (DVec3::new(stock.0.x - 15.0, mid - 6.0, stock.0.z) - o, DVec3::new(stock.0.x + 1.0, mid + 6.0, stock.1.z + 6.0) - o);
+            c.fixtures.push(crate::cam::Fixture { name: "clamp".into(), min: min.to_array(), max: max.to_array() });
+            let paths = generate(&c, &part);
+            assert!(paths[0].warnings.iter().any(|w| w.contains("fixture")), "{kind:?}: {:?}", paths[0].warnings);
+            let mut sim = crate::cam_sim::Sim::new(&c, &part, stock, &paths, 300);
+            sim.run_to(usize::MAX, usize::MAX);
+            let hits = sim.events.iter().filter(|e| e.kind == crate::cam_sim::EventKind::Fixture).count();
+            assert_eq!(hits, 0, "{kind:?}: {:?}", sim.events.iter().find(|e| e.kind == crate::cam_sim::EventKind::Fixture));
+        }
     }
 
     #[test]
@@ -3829,7 +3943,7 @@ mod tests {
     #[test]
     fn tight_loops_spiral_in_instead_of_plunging() {
         let tool = crate::cam::presets().into_iter().find(|t| t.kind == ToolKind::Flat && t.diameter == 6.0).unwrap();
-        let mut pb = Pb { tool: &tool, moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0 };
+        let mut pb = Pb { tool: &tool, moves: vec![], pos: None, safe: 10.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, tabs_at: vec![] };
         // a loop 0.8 across: far too short to ramp along
         let l: Contour = (0..16).map(|k| std::f64::consts::TAU * k as f64 / 16.0).map(|a| [20.0 + 0.4 * a.cos(), 20.0 + 0.4 * a.sin()]).collect();
         pb.cut_loop(&l, -3.0, 0.0, 0.0, None, None);
@@ -3926,7 +4040,7 @@ mod tests {
     #[test]
     fn helix_stays_inside_thin_loops() {
         let t = Tool { diameter: 6.0, ..Default::default() };
-        let mut pb = Pb { tool: &t, moves: vec![], pos: None, safe: 20.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0 };
+        let mut pb = Pb { tool: &t, moves: vec![], pos: None, safe: 20.0, retract: 2.0, ramp: 3f64.to_radians(), feed: 1000.0, plunge: 300.0, tabs_at: vec![] };
         // a 1.2 × 0.1 tool-centre region: its corners are 0.6 from the middle, its sides 0.05
         let l = vec![[0.0, 0.0], [1.2, 0.0], [1.2, 0.1], [0.0, 0.1]];
         if pb.helix_in(&l, 0.0, -3.0) {
@@ -4068,7 +4182,7 @@ mod tests {
         // as verify_gcode reads the posted program back: the problem is on the line that makes that move
         let origin = work_origin(&c, &part);
         let g = crate::cam_post::gcode(&c, &paths, origin, part.hi.z + c.clearance);
-        let (read, lines) = crate::cam_verify::parse_lines(&g, &c, origin, part.hi.z + c.clearance + 25.0).unwrap();
+        let crate::cam_verify::Read { paths: read, lines, .. } = crate::cam_verify::parse_lines(&g, &c, origin, part.hi.z + c.clearance + 25.0).unwrap();
         assert_eq!(lines.len(), read.iter().map(|p| p.moves.len()).sum::<usize>());
         let mut sim = crate::cam_sim::Sim::new(&c, &part, stock_box(&c, &part), &read, 400);
         sim.run_to(usize::MAX, usize::MAX);

@@ -59,13 +59,43 @@ impl Field {
 
 type JobResult = (u64, Result<Outcome, String>);
 
+/// Tells a solve to stop when dropped, so none runs on unseen (the document closed, its tab deleted).
+struct Cancel(Arc<AtomicBool>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A solve running in the background.
+struct Job {
+    key: u64,
+    /// The study it solves.
+    of: Option<usize>,
+    rx: Receiver<JobResult>,
+    _cancel: Cancel,
+}
+
+/// The last result of a study whose tab isn't the one shown.
+struct Kept {
+    key: u64,
+    outcome: Option<Arc<Outcome>>,
+    error: Option<String>,
+    frame: usize,
+    mode: usize,
+    pins: Vec<u32>,
+}
+
 pub struct FeaUi {
     pub scene_dirty: bool,
     /// The study and parts the shown result was solved from.
     pub key: u64,
     pub outcome: Option<Arc<Outcome>>,
     pub error: Option<String>,
-    job: Option<(u64, Receiver<JobResult>, Arc<AtomicBool>)>,
+    job: Option<Job>,
+    /// Results of the other studies, by study.
+    kept: std::collections::HashMap<usize, Kept>,
     progress: Arc<Mutex<(String, f32)>>,
     pub computing: bool,
     /// Start simulation was pressed: solve the open study on the next frame.
@@ -96,7 +126,7 @@ pub struct FeaUi {
     phase: f64,
     last_tick: Option<Instant>,
     stress_cache: Option<((usize, usize), Arc<Vec<[f32; 6]>>)>,
-    /// Factor of safety at each node of printed parts, by (outcome, frame).
+    /// Factor of safety at each node of printed parts and of parts of several materials, by (outcome, frame).
     safety_cache: Option<((usize, usize), Arc<Vec<f32>>)>,
     /// Largest stress seen in the frames shown so far, so colours stay put while a time history plays.
     stress_hi: f32,
@@ -132,6 +162,7 @@ impl Default for FeaUi {
             outcome: Default::default(),
             error: Default::default(),
             job: Default::default(),
+            kept: Default::default(),
             progress: Default::default(),
             computing: Default::default(),
             start: Default::default(),
@@ -288,7 +319,8 @@ fn hash_input(input: &Input, h: &mut impl std::hash::Hasher) {
     input.materials.hash(h);
 }
 
-fn study_key(s: &Study, input: &Input) -> u64 {
+/// What a study's result depends on: its settings and the parts' shape and materials.
+pub fn study_key(s: &Study, input: &Input) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut c = s.clone();
@@ -309,41 +341,84 @@ fn mesh_key(s: &Study, input: &Input, size: f64) -> u64 {
     h.finish()
 }
 
+/// Another study's result is not shown on this one: when a study's tab opens, put the shown result away
+/// under its own study and bring back this one's last.
+fn show_study(app: &mut App) {
+    let (now, was) = (index(app), app.fea.solved_of);
+    if was == now || now.is_none() {
+        return;
+    }
+    let f = &mut app.fea;
+    let (outcome, error, pins) = (f.outcome.take(), f.error.take(), std::mem::take(&mut f.pins));
+    if let Some(i) = was.filter(|_| outcome.is_some() || error.is_some()) {
+        f.kept.insert(i, Kept { key: f.key, outcome, error, frame: f.frame, mode: f.mode, pins });
+    }
+    let back = now.and_then(|i| f.kept.remove(&i)).unwrap_or(Kept { key: 0, outcome: None, error: None, frame: 0, mode: 0, pins: vec![] });
+    (f.key, f.outcome, f.error, f.frame, f.mode, f.pins) = (back.key, back.outcome, back.error, back.frame, back.mode, back.pins);
+    f.solved_of = now;
+    f.playing = false;
+    f.stress_cache = None;
+    f.safety_cache = None;
+    f.stress_hi = 0.0;
+    f.scene_dirty = true;
+    // the selected and open items were the other study's
+    if was.is_some() {
+        f.sel = None;
+        f.open = None;
+        f.point_pick = None;
+    }
+}
+
 /// Take finished results, and solve the open study in the background when Start simulation is pressed.
 fn refresh(app: &mut App, ctx: &egui::Context) {
-    if let Some((k, rx, _)) = &app.fea.job {
-        if let Ok((key, res)) = rx.try_recv() {
-            if key == *k {
+    show_study(app);
+    if let Some(job) = &app.fea.job {
+        let res = match job.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            // the solve died without an answer: say so rather than wait for ever
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((job.key, Err("The solve stopped unexpectedly. Try a bigger element size".into()))),
+        };
+        let of = job.of;
+        if let Some((key, res)) = res {
+            // what the run took against its estimate tunes the next estimates to this computer
+            if let Some((t0, est)) = app.fea.job_clock.take().filter(|c| res.is_ok() && c.1 > 2.0) {
+                let k = (t0.elapsed().as_secs_f64() / est).clamp(0.05, 20.0);
+                // `est` already carries the current speed: the measured speed is speed × k, and
+                // the new one is the geometric mean of the old and the measured
+                app.fea.speed = (app.fea.speed * k.sqrt()).clamp(0.05, 20.0);
+            }
+            let (outcome, error) = match res {
+                Ok(o) => (Some(Arc::new(o)), None),
+                Err(e) => (None, Some(e)),
+            };
+            // a time history opens at its largest displacement
+            let first = match outcome.as_deref().map(|o| &o.solution) {
+                Some(Solution::Transient(t)) => t.frames.iter().enumerate().max_by(|a, b| fea::max_mag(&a.1.1).total_cmp(&fea::max_mag(&b.1.1))).map(|x| x.0),
+                _ => None,
+            };
+            if of != app.fea.solved_of {
+                // solved while another study is open: kept for when its tab is shown again
+                if let Some(i) = of {
+                    app.fea.kept.insert(i, Kept { key, outcome, error, frame: first.unwrap_or(0), mode: 0, pins: vec![] });
+                }
+            } else {
                 app.fea.key = key;
-                match res {
-                    Ok(o) => {
-                        // a time history opens at its largest displacement
-                        if let Solution::Transient(t) = &o.solution {
-                            app.fea.frame = t.frames.iter().enumerate().max_by(|a, b| fea::max_mag(&a.1.1).total_cmp(&fea::max_mag(&b.1.1))).map(|x| x.0).unwrap_or(0);
-                        }
-                        if app.fea.outcome.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.mesh, &o.mesh) && p.mesh.nodes != o.mesh.nodes) {
-                            app.fea.pins.clear();
-                        }
-                        app.fea.outcome = Some(Arc::new(o));
-                        app.fea.stress_hi = 0.0;
-                        // not while a BC's card is open or its faces or point are being picked
-                        if app.fea.sel.is_none() && app.fea.open.is_none() && app.fea.point_pick.is_none() {
-                            app.fea.show_results = true;
-                        }
-                        app.fea.error = None;
-                        // what the run took against its estimate tunes the next estimates to this computer
-                        if let Some((t0, est)) = app.fea.job_clock.take().filter(|c| c.1 > 2.0) {
-                            let k = (t0.elapsed().as_secs_f64() / est).clamp(0.05, 20.0);
-                            // `est` already carries the current speed: the measured speed is speed × k, and
-                            // the new one is the geometric mean of the old and the measured
-                            app.fea.speed = (app.fea.speed * k.sqrt()).clamp(0.05, 20.0);
-                        }
+                if let Some(o) = &outcome {
+                    if let Some(f) = first {
+                        app.fea.frame = f;
                     }
-                    Err(e) => {
-                        app.fea.outcome = None;
-                        app.fea.error = Some(e);
+                    if app.fea.outcome.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.mesh, &o.mesh) && p.mesh.nodes != o.mesh.nodes) {
+                        app.fea.pins.clear();
+                    }
+                    app.fea.stress_hi = 0.0;
+                    // not while a BC's card is open or its faces or point are being picked
+                    if app.fea.sel.is_none() && app.fea.open.is_none() && app.fea.point_pick.is_none() {
+                        app.fea.show_results = true;
                     }
                 }
+                app.fea.outcome = outcome;
+                app.fea.error = error;
                 app.fea.stress_cache = None;
                 app.fea.safety_cache = None;
                 app.fea.frame = app.fea.frame.min(frames(app).saturating_sub(1));
@@ -360,25 +435,13 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
     let input = study_input(app, &s);
     let key = study_key(&s, &input);
     app.fea.now_key = key;
-    // another study's result is not shown on this one
-    if app.fea.solved_of != index(app) && app.fea.job.is_none() {
-        if app.fea.outcome.is_some() || app.fea.error.is_some() {
-            app.fea.outcome = None;
-            app.fea.error = None;
-            app.fea.scene_dirty = true;
-        }
-        app.fea.key = 0;
-        app.fea.solved_of = index(app);
-    }
     // nothing runs until the user presses Start simulation
     if !std::mem::take(&mut app.fea.start) {
         return;
     }
-    if let Some((_, _, cancel)) = app.fea.job.take() {
-        cancel.store(true, Ordering::Relaxed);
+    if app.fea.job.take().is_some() {
         app.fea.computing = false;
     }
-    app.fea.solved_of = index(app);
     if input.tris.is_empty() {
         app.fea.key = key;
         app.fea.outcome = None;
@@ -396,7 +459,7 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
     app.fea.job_clock = Some((Instant::now(), estimate(app, &s, &input).secs));
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    app.fea.job = Some((key, rx, cancel.clone()));
+    app.fea.job = Some(Job { key, of: index(app), rx, _cancel: Cancel(cancel.clone()) });
     app.fea.computing = true;
     let progress = app.fea.progress.clone();
     *progress.lock().unwrap() = ("Starting".into(), 0.0);
@@ -472,9 +535,7 @@ fn estimate(app: &mut App, s: &Study, input: &Input) -> fea::Cost {
 
 /// Stop the running solve; the shown results stay.
 fn stop(app: &mut App) {
-    if let Some((_, _, cancel)) = app.fea.job.take() {
-        cancel.store(true, Ordering::Relaxed);
-    }
+    app.fea.job = None;
     app.fea.computing = false;
     app.fea.job_clock = None;
     app.fea.scene_dirty = true;
@@ -1554,7 +1615,7 @@ fn field_values(app: &mut App, o: &Outcome, disp: &[DVec3]) -> (Vec<f32>, f32, f
                         Solution::Modal { .. } => &[],
                     };
                     let key = (o as *const Outcome as usize, app.fea.frame);
-                    if !o.printed {
+                    if !o.printed && o.body_mats.len() < 2 {
                         fea::node_safety(o, u, &s).into_iter().map(|v| (v as f32).min(10.0)).collect()
                     } else if let Some(v) = app.fea.safety_cache.as_ref().filter(|c| c.0 == key && c.1.len() == o.mesh.nodes.len()) {
                         v.1.to_vec()

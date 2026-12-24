@@ -374,6 +374,7 @@ fn finish(app: &mut App, job: Job) {
                             let grew = ws.studios.len() > app.ws.studios.len();
                             app.ws_checkpoint(format!("plugin command {what}"), None, grew);
                             app.ws = ws;
+                            app.asm.carried = None;
                             app.doc = app.ws.studios.get(app.cur_studio).map(|s| s.doc.clone()).unwrap_or_default();
                             app.changed();
                             app.ws_mark();

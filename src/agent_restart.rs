@@ -55,6 +55,9 @@ pub struct Handoff {
     pub studio: usize,
     /// Build-cache keys of the Part Studios as opened or last saved.
     pub saved_keys: Vec<u64>,
+    /// What the session holds of a remote document's working copy.
+    #[serde(default)]
+    pub seen: Option<crate::remote::Seen>,
     /// A hash of the tool list, to tell the client when it changed.
     pub tools_hash: u64,
 }
@@ -405,7 +408,7 @@ impl Session {
     }
 
     /// Carry on with the document the previous program had open. Returns what to tell the agent.
-    pub(super) fn restore(&mut self, document: &str, path: Option<String>, studio: usize, saved_keys: &[u64]) -> Result<String, String> {
+    pub(super) fn restore(&mut self, document: &str, path: Option<String>, studio: usize, saved_keys: &[u64], seen: Option<crate::remote::Seen>) -> Result<String, String> {
         let ws = crate::workspace::Workspace::from_json(document).map_err(|e| e.to_string())?;
         let cur = studio.min(ws.studios.len().saturating_sub(1));
         self.doc = ws.studios.get(cur).map(|s| s.doc.clone()).unwrap_or_default();
@@ -417,6 +420,8 @@ impl Session {
         crate::cam_sim_saves::set_doc(p);
         self.saved_keys = saved_keys.iter().copied().collect();
         self.path = path.clone();
+        // (a handoff from before this was kept: as the link on disk says)
+        self.seen = seen.or_else(|| p.and_then(crate::remote::Seen::of));
         let built = self.rebuild();
         let empty = self.ws.studios.len() <= 1 && self.doc.features.is_empty() && self.ws.assemblies.is_empty() && self.ws.drawings.is_empty() && self.ws.cams.is_empty();
         let mut what = match &path {

@@ -1794,7 +1794,7 @@ fn tool_click(app: &mut App, tool: Tool, p: DVec2, snp: Option<Snap>, h: Option<
         Tool::Trim => {
             if let Some(Sel::Curve(c)) = h {
                 app.sk_checkpoint();
-                trim(app, c, raw);
+                trim(app.sk_mut(), c, raw);
                 app.after_sketch_edit();
             }
         }
@@ -1813,7 +1813,7 @@ fn tool_click(app: &mut App, tool: Tool, p: DVec2, snp: Option<Snap>, h: Option<
             if let Some(pid) = pid {
                 app.sk_checkpoint();
                 let r = app.sketch.as_ref().unwrap().fillet_radius * app.doc.units.scale();
-                if let Err(e) = fillet_corner(app, pid, r) {
+                if let Err(e) = fillet_corner(app.sk_mut(), pid, r) {
                     app.sketch.as_mut().unwrap().undo.pop();
                     app.flash(e, ToastKind::Error);
                 }
@@ -1823,7 +1823,9 @@ fn tool_click(app: &mut App, tool: Tool, p: DVec2, snp: Option<Snap>, h: Option<
         Tool::Offset => {
             let d = app.sketch.as_ref().unwrap().offset_dist * app.doc.units.scale();
             app.sk_checkpoint();
-            offset_selection(app, raw, d);
+            if !offset_selection(app, raw, d) {
+                app.sketch.as_mut().unwrap().undo.pop();
+            }
             app.after_sketch_edit();
         }
         Tool::Project => project_at(app, raw),
@@ -2020,6 +2022,12 @@ fn make_tangent_arc(app: &mut App, start: Id, end: DVec2, snp: Option<Snap>, con
     Ok(())
 }
 
+/// Degrees between the copies of a circular pattern over `total` degrees (either way round): a full
+/// turn has no copy on top of the original.
+fn pattern_step(total: f64, count: u32) -> f64 {
+    if (total.abs() - 360.0).abs() < 1e-9 { total / count.max(1) as f64 } else { total / (count.max(2) - 1) as f64 }
+}
+
 fn apply_pattern(app: &mut App, circular: bool, count: u32, a: f64, b: f64) {
     let sel: Vec<Sel> = app.sketch.as_ref().unwrap().sel.iter().copied().collect();
     let sk = app.sk().0.clone();
@@ -2033,8 +2041,7 @@ fn apply_pattern(app: &mut App, circular: bool, count: u32, a: f64, b: f64) {
     }
     let mut out = sk.clone();
     for k in 1..count.max(1) {
-        let step = if (a - 360.0).abs() < 1e-9 { a / count as f64 } else { a / (count.max(2) - 1) as f64 };
-        let deg = step * k as f64;
+        let deg = pattern_step(a, count) * k as f64;
         let off = DVec2::new(a, b) * units * k as f64;
         let xf = |p: DVec2| -> DVec2 {
             if circular {
@@ -2100,33 +2107,31 @@ fn create_text(app: &mut App, at: DVec2, text: &str) {
 
 // ---------------------------------------------------------------- editing tools
 
-fn trim(app: &mut App, cid: Id, at: DVec2) {
-    let (sk, _) = app.sk();
+fn trim(sk: &mut Sketch, cid: Id, at: DVec2) {
     let Some(c) = sk.curve(cid).cloned() else { return };
     let splits = regions::split_params(sk, cid);
     let Some(u) = regions::param_at(sk, cid, at) else { return };
     let is_circle = matches!(c.geom, Geom::Circle { .. });
-    let (u0, u1) = trim_range(&splits, u, is_circle);
+    // the seam of a closed curve ends a piece only when something crosses it there
+    let seam = regions::cut_at_seam(sk, cid);
+    let (u0, u1) = trim_range(&splits, u, is_circle && !seam);
     let at_start = u0 <= 1e-9;
     let at_end = u1 >= 1.0 - 1e-9;
     let p0 = regions::point_at(sk, cid, u0);
     let p1 = regions::point_at(sk, cid, u1);
-    let sk = app.sk_mut();
-    if (at_start && at_end && !is_circle) || (is_circle && splits.len() <= 3) {
+    if (at_start && at_end && !is_circle) || (is_circle && splits.len() - 2 + seam as usize <= 1) {
         sk.delete(&[cid].into(), &HashSet::new());
         return;
     }
     // a trimmed pattern original or copy no longer matches the others: it stops following them
     sk.unlink_pattern(cid);
     if !matches!(c.geom, Geom::Line { .. } | Geom::Circle { .. } | Geom::Arc { .. }) {
-        trim_freeform(sk, &c, &splits, u0, u1);
+        trim_freeform(sk, &c, &splits, seam, u0, u1);
         return;
     }
     let mut old_points = Sketch::curve_points(&c.geom);
-    // a trimmed line is a different length: its length and midpoint constraints no longer apply
-    if matches!(c.geom, Geom::Line { .. }) {
-        sk.constraints.retain(|k| !matches!(k, Constraint::Length { l, .. } | Constraint::Midpoint { l, .. } if *l == cid));
-    }
+    // a trimmed line is a different length: its length, midpoint and equal constraints no longer apply
+    sk.free_length(cid);
     let set = |sk: &mut Sketch, g: Geom| {
         if let Some(x) = sk.curves.iter_mut().find(|x| x.id == cid) {
             x.geom = g;
@@ -2173,7 +2178,7 @@ fn trim(app: &mut App, cid: Id, at: DVec2) {
     let used: HashSet<Id> = sk.curves.iter().flat_map(|c| Sketch::curve_points(&c.geom)).chain(sk.constraints.iter().flat_map(|k| k.refs())).collect();
     old_points.retain(|p| !used.contains(p));
     sk.points.retain(|p| !old_points.contains(&p.id));
-    merge_close_points(app);
+    merge_close_points(sk);
 }
 
 /// The parameter range of the piece around `u` between neighbouring cuts in `splits` (sorted, 0 and 1
@@ -2190,14 +2195,14 @@ fn trim_range(splits: &[f64], u: f64, closed: bool) -> (f64, f64) {
 
 /// Trim a piece out of an ellipse, elliptical arc, spline or outline. Ellipses stay
 /// elliptical arcs; splines and outlines become fixed outlines.
-fn trim_freeform(sk: &mut Sketch, c: &Curve, splits: &[f64], u0: f64, u1: f64) {
+fn trim_freeform(sk: &mut Sketch, c: &Curve, splits: &[f64], seam: bool, u0: f64, u1: f64) {
     let closed = matches!(c.geom, Geom::Ellipse { .. } | Geom::Spline { closed: true, .. } | Geom::Poly { closed: true, .. });
     let inner: Vec<f64> = splits.iter().copied().filter(|s| *s > 1e-9 && *s < 1.0 - 1e-9).collect();
     // pieces to keep, as parameter ranges (may run past 1 for closed curves)
     let keep: Vec<(f64, f64)> = if closed {
-        if inner.is_empty() {
+        if inner.len() + seam as usize <= 1 {
             vec![]
-        } else if u0 <= 1e-9 || u1 >= 1.0 - 1e-9 {
+        } else if !seam && (u0 <= 1e-9 || u1 >= 1.0 - 1e-9) {
             vec![(inner[0], *inner.last().unwrap())]
         } else {
             vec![(u1, u0 + 1.0)]
@@ -2215,6 +2220,8 @@ fn trim_freeform(sk: &mut Sketch, c: &Curve, splits: &[f64], u0: f64, u1: f64) {
     let id = c.id;
     let pts = sk.tessellate(c, 0.5);
     sk.curves.retain(|x| x.id != id);
+    // what is left of an ellipse is still that ellipse: points held on it stay on it
+    let mut keep_id = matches!(c.geom, Geom::Ellipse { .. } | Geom::EllipticalArc { .. });
     for (a, b) in keep {
         if b - a < 1e-9 {
             continue;
@@ -2236,8 +2243,18 @@ fn trim_freeform(sk: &mut Sketch, c: &Curve, splits: &[f64], u0: f64, u1: f64) {
                 Geom::Poly { pts: out, closed: false }
             }
         };
-        sk.add_curve(g, c.construction);
+        let new = sk.add_curve(g, c.construction);
+        if std::mem::take(&mut keep_id) {
+            sk.curves.last_mut().filter(|x| x.id == new).unwrap().id = id;
+        }
     }
+    // a spline turned outline leaves its points (and anything that named the curve) behind
+    let used: HashSet<Id> = sk.curves.iter().flat_map(|c| Sketch::curve_points(&c.geom)).collect();
+    let gone = sk.curve(id).is_none();
+    sk.constraints.retain(|k| !gone || !k.refs().contains(&id));
+    let named: HashSet<Id> = sk.constraints.iter().flat_map(|k| k.refs()).chain(sk.texts.iter().map(|t| t.anchor)).collect();
+    let old = Sketch::curve_points(&c.geom);
+    sk.points.retain(|p| !old.contains(&p.id) || used.contains(&p.id) || named.contains(&p.id));
     // text pieces are no longer editable text
     if let Some(i) = sk.text_of(id) {
         sk.texts.remove(i);
@@ -2245,8 +2262,7 @@ fn trim_freeform(sk: &mut Sketch, c: &Curve, splits: &[f64], u0: f64, u1: f64) {
 }
 
 /// Merge coincident points created by trimming so the result stays connected.
-fn merge_close_points(app: &mut App) {
-    let sk = app.sk_mut();
+fn merge_close_points(sk: &mut Sketch) {
     let pts: Vec<(Id, DVec2)> = sk.points.iter().map(|p| (p.id, p.v())).collect();
     for i in 0..pts.len() {
         for j in 0..i {
@@ -2271,8 +2287,11 @@ fn extend(app: &mut App, cid: Id, at: DVec2) {
     let next = hits.into_iter().filter(|t| *t > len + 1e-6).fold(f64::INFINITY, f64::min);
     if next.is_finite() {
         // an extended pattern copy would be pulled back to the original's length
-        app.sk_mut().unlink_pattern(cid);
-        if let Some(p) = app.sk_mut().point_mut(moving) {
+        let sk = app.sk_mut();
+        sk.unlink_pattern(cid);
+        // and a dimensioned (or equal) one to the length it had
+        sk.free_length(cid);
+        if let Some(p) = sk.point_mut(moving) {
             let q = fixed + d * next;
             p.x = q.x;
             p.y = q.y;
@@ -2282,8 +2301,7 @@ fn extend(app: &mut App, cid: Id, at: DVec2) {
     }
 }
 
-fn fillet_corner(app: &mut App, pid: Id, r: f64) -> Result<(), String> {
-    let (sk, _) = app.sk();
+fn fillet_corner(sk: &mut Sketch, pid: Id, r: f64) -> Result<(), String> {
     let lines: Vec<(Id, Id)> = sk
         .curves
         .iter()
@@ -2317,7 +2335,6 @@ fn fillet_corner(app: &mut App, pid: Id, r: f64) -> Result<(), String> {
     let bis = (u + v).normalize();
     let c = p + bis * (r / half.sin());
     let (q1, q2) = (p + u * t, p + v * t);
-    let sk = app.sk_mut();
     // rounded off on their own, the lines no longer match their pattern
     sk.unlink_pattern(l1);
     sk.unlink_pattern(l2);
@@ -2337,8 +2354,10 @@ fn fillet_corner(app: &mut App, pid: Id, r: f64) -> Result<(), String> {
             }
         }
     }
-    // shortened lines: their length and midpoint constraints no longer apply (as in trim)
-    sk.constraints.retain(|k| !k.refs().contains(&pid) && !matches!(k, Constraint::Length { l, .. } | Constraint::Midpoint { l, .. } if *l == l1 || *l == l2));
+    // shortened lines: their length, midpoint and equal constraints no longer apply (as in trim)
+    sk.constraints.retain(|k| !k.refs().contains(&pid));
+    sk.free_length(l1);
+    sk.free_length(l2);
     sk.points.retain(|x| x.id != pid);
     let ccw = (q1 - c).perp_dot(q2 - c) > 0.0;
     let arc = if ccw { sk.add_curve(Geom::Arc { c: cid, a: n1, b: n2 }, false) } else { sk.add_curve(Geom::Arc { c: cid, a: n2, b: n1 }, false) };
@@ -2348,17 +2367,21 @@ fn fillet_corner(app: &mut App, pid: Id, r: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn offset_selection(app: &mut App, side: DVec2, d: f64) {
+fn offset_selection(app: &mut App, side: DVec2, d: f64) -> bool {
     let ids: Vec<Id> = app.sketch.as_ref().unwrap().sel.iter().filter_map(|s| if let Sel::Curve(c) = s { Some(*c) } else { None }).collect();
     if ids.is_empty() {
         app.flash("Select the curves to offset first", ToastKind::Info);
-        return;
+        return false;
     }
     let label = expr::trim(d / app.doc.units.scale(), 4);
     match offset_curves(app.sk().0, &ids, side, d, &label) {
         Ok(out) => *app.sk_mut() = out,
-        Err(e) => app.flash(e, ToastKind::Error),
+        Err(e) => {
+            app.flash(e, ToastKind::Error);
+            return false;
+        }
     }
+    true
 }
 
 /// One piece of an offset chain, in travel order.
@@ -2571,6 +2594,19 @@ fn offset_curves(sk: &Sketch, ids: &[Id], side: DVec2, d: f64, label: &str) -> R
                 }
             }
         }
+        // a piece shorter than its corners take away comes out back to front: the copy would cross itself
+        let sweep = |ctr: DVec2, s: DVec2, e: DVec2, ccw: bool| {
+            let (a0, a1) = if ccw { arc_angles(ctr, s, e) } else { arc_angles(ctr, e, s) };
+            a1 - a0
+        };
+        let turned = els.iter().zip(&new).any(|(old, new)| match (*old, *new) {
+            (OffEl::Line { s, e }, OffEl::Line { s: s2, e: e2 }) => (e - s).dot(e2 - s2) <= 0.0,
+            (OffEl::Arc { ctr, s, e, ccw, .. }, OffEl::Arc { s: s2, e: e2, .. }) => sweep(ctr, s2, e2, ccw) > sweep(ctr, s, e, ccw) + std::f64::consts::PI,
+            _ => false,
+        });
+        if turned {
+            return Err("The offset is too large for those curves: a side would vanish".into());
+        }
         // points: shared at trimmed corners
         let mut start_id: Vec<Option<Id>> = vec![None; n];
         let mut end_id: Vec<Option<Id>> = vec![None; n];
@@ -2655,7 +2691,10 @@ fn offset_curves(sk: &Sketch, ids: &[Id], side: DVec2, d: f64, label: &str) -> R
         match c.geom {
             Geom::Circle { c: cc, r } => {
                 let s = if (side - sk.pv(cc)).length() > r { 1.0 } else { -1.0 };
-                out.add_curve(Geom::Circle { c: cc, r: (r + d * s).max(1e-3) }, c.construction);
+                if r + d * s <= 1e-6 {
+                    return Err("The offset is larger than a circle's radius".into());
+                }
+                out.add_curve(Geom::Circle { c: cc, r: r + d * s }, c.construction);
             }
             _ => {
                 // free-form: offset the polyline along its normals, to the clicked side
@@ -4433,6 +4472,91 @@ mod tests {
                 assert!((line_dist(&out, l[i], out.pv(p)) - 4.0).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn an_offset_that_swallows_a_side_is_refused() {
+        let (sk, _, l) = fixed_triangle();
+        // the triangle's incircle is about 10.7 mm: nothing is left 15 mm in
+        assert!(offset_curves(&sk, &l, DVec2::new(20.0, 10.0), 15.0, "15").is_err());
+        assert!(offset_curves(&sk, &l, DVec2::new(20.0, 10.0), 10.0, "10").is_ok());
+        let mut sk = Sketch::default();
+        let c = sk.add_point(DVec2::ZERO);
+        let ci = sk.add_curve(Geom::Circle { c, r: 5.0 }, false);
+        assert!(offset_curves(&sk, &[ci], DVec2::ZERO, 6.0, "6").is_err());
+        assert!(offset_curves(&sk, &[ci], DVec2::ZERO, 3.0, "3").is_ok());
+    }
+
+    /// A square of equal sides (as the Polygon tool draws them), its base fixed: (points, lines).
+    fn equal_square() -> (Sketch, Vec<Id>, Vec<Id>) {
+        let mut sk = Sketch::default();
+        let p: Vec<Id> = [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)].iter().map(|&(x, y)| sk.add_point(DVec2::new(x, y))).collect();
+        let l: Vec<Id> = (0..4).map(|i| sk.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false)).collect();
+        for i in 1..4 {
+            sk.constraints.push(Constraint::Equal { a: l[0], b: l[i] });
+        }
+        (sk, p, l)
+    }
+
+    #[test]
+    fn trimming_or_rounding_an_equal_side_leaves_the_others_alone() {
+        // cut the first side in half, or round its corner: nothing else moves, and the untouched sides
+        // stay equal to each other
+        let (mut sk, p, l) = equal_square();
+        let (a, b) = (sk.add_point(DVec2::new(20.0, -10.0)), sk.add_point(DVec2::new(20.0, 10.0)));
+        sk.add_curve(Geom::Line { a, b }, false);
+        trim(&mut sk, l[0], DVec2::new(30.0, 0.0));
+        let before: Vec<DVec2> = sk.points.iter().map(|q| q.v()).collect();
+        assert!(env_solve(&mut sk).ok);
+        for (q, v) in sk.points.iter().zip(&before) {
+            assert!((q.v() - *v).length() < 1e-6, "{} was {v}", q.v());
+        }
+        assert_eq!(sk.constraints.iter().filter(|k| matches!(k, Constraint::Equal { .. })).count(), 2);
+
+        let (mut sk, _, _) = equal_square();
+        fillet_corner(&mut sk, p[1], 5.0).unwrap();
+        assert!(env_solve(&mut sk).ok);
+        for (q, v) in [(p[0], DVec2::ZERO), (p[2], DVec2::new(40.0, 40.0)), (p[3], DVec2::new(0.0, 40.0))] {
+            assert!((sk.pv(q) - v).length() < 1e-6, "{} was {v}", sk.pv(q));
+        }
+        assert!(sk.constraints.iter().any(|k| matches!(k, Constraint::Equal { .. })));
+    }
+
+    #[test]
+    fn a_trimmed_ellipse_keeps_the_points_on_it() {
+        let mut sk = Sketch::default();
+        let (c, a) = (sk.add_point(DVec2::ZERO), sk.add_point(DVec2::new(20.0, 0.0)));
+        let e = sk.add_curve(Geom::Ellipse { c, a, rmin: 10.0 }, false);
+        let p = sk.add_point(DVec2::new(0.0, 10.0));
+        sk.constraints.push(Constraint::PointOnCircle { p, c: e });
+        let (x, y) = (sk.add_point(DVec2::new(-30.0, 0.0)), sk.add_point(DVec2::new(30.0, 0.0)));
+        sk.add_curve(Geom::Line { a: x, b: y }, false);
+        trim(&mut sk, e, DVec2::new(0.0, -10.0));
+        assert!(matches!(sk.curve(e).map(|c| &c.geom), Some(Geom::EllipticalArc { .. })));
+        let st = env_solve(&mut sk);
+        assert!(st.ok && st.unsupported.is_empty(), "{st:?}");
+    }
+
+    #[test]
+    fn a_circle_cut_through_its_seam_trims_to_a_half() {
+        // a level line through the centre crosses the circle at its seam (angle 0) and opposite it
+        for (at, keep_up) in [(DVec2::new(0.0, -10.0), true), (DVec2::new(0.0, 10.0), false)] {
+            let mut sk = Sketch::default();
+            let c = sk.add_point(DVec2::ZERO);
+            let ci = sk.add_curve(Geom::Circle { c, r: 10.0 }, false);
+            let (x, y) = (sk.add_point(DVec2::new(-30.0, 0.0)), sk.add_point(DVec2::new(30.0, 0.0)));
+            sk.add_curve(Geom::Line { a: x, b: y }, false);
+            trim(&mut sk, ci, at);
+            let Some(Geom::Arc { a, b, .. }) = sk.curve(ci).map(|c| c.geom.clone()) else { panic!("the whole circle went") };
+            assert_eq!(sk.pv(a).x > sk.pv(b).x, keep_up);
+        }
+    }
+
+    #[test]
+    fn a_full_turn_either_way_has_no_copy_on_the_original() {
+        assert_eq!(pattern_step(360.0, 6), 60.0);
+        assert_eq!(pattern_step(-360.0, 6), -60.0);
+        assert_eq!(pattern_step(90.0, 4), 30.0);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -52,6 +53,50 @@ class ReceiverTest(unittest.TestCase):
         r2 = c.getresponse()
         r2.read()
         self.assertEqual(r2.status, 401)
+
+    def raw(self, data, wait=5):
+        """What the receiver answers to these bytes, until it closes the connection or `wait` is over."""
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=wait)
+        self.addCleanup(s.close)
+        s.sendall(data)
+        out = b""
+        try:
+            while chunk := s.recv(65536):
+                out += chunk
+        except TimeoutError:
+            return out, False
+        return out, True
+
+    def test_a_connection_that_went_quiet_is_closed(self):
+        self.assertGreater(r.Handler.timeout, 300)
+        old, r.Handler.timeout = r.Handler.timeout, 0.5
+        self.addCleanup(setattr, r.Handler, "timeout", old)
+        for data in (b"", b"GET /api/ping HTTP/1.1\r\nHost: x\r\n",
+                     b"POST /api/sessions HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 50\r\n\r\n{"):
+            self.assertTrue(self.raw(data)[1], data)
+        # a photo that stops halfway leaves nothing behind
+        _, s = self.req("POST", "/api/sessions", {"name": "x"})
+        self.raw(b"PUT /api/sessions/%s/photos/IMG_0001.jpg HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 50\r\n\r\nabc" % s["id"].encode())
+        self.assertEqual(os.listdir(os.path.join(self.tmp, s["id"])), ["session.json"])
+
+    def test_a_body_that_is_too_big_isnt_read_as_requests(self):
+        inner = b"GET /favicon.ico HTTP/1.1\r\nHost: x\r\n\r\n"
+        body = inner + b" " * (2 << 20)
+        out, _ = self.raw(b"POST /api/sessions HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: %d\r\n\r\n" % len(body) + body, wait=2)
+        self.assertEqual(out.count(b"HTTP/1.1 "), 1, out)
+        self.assertIn(b"bad length", out)
+
+    def test_a_token_that_isnt_ascii_is_refused(self):
+        self.assertEqual(self.req("GET", "/api/ping", token="t\u00f6k")[0], 401)
+        self.assertEqual(self.req("GET", "/api/ping?t=t%C3%B6k", token=None)[0], 401)
+
+    def test_a_failure_is_answered(self):
+        _, s = self.req("POST", "/api/sessions", {"name": "x"})
+        with open(os.path.join(self.tmp, s["id"], "session.json"), "w") as f:
+            f.write("{")
+        st, res = self.req("GET", "/api/sessions/" + s["id"])
+        self.assertEqual(st, 500)
+        self.assertIn("log", res["error"])
 
     def test_favicon_needs_no_token(self):
         # a 401 here made the app's web view ask again on every redraw

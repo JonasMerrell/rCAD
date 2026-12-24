@@ -18,6 +18,8 @@ use crate::regions::{Region, Seg, find_regions};
 use crate::sketch::Frame;
 
 pub mod job;
+#[cfg(test)]
+mod edge_cases;
 mod naming;
 pub mod prof;
 
@@ -321,6 +323,22 @@ thread_local! {
 /// too long (rather than crashing), with the time limit in seconds (set by the worker).
 pub static SLOW: std::sync::Mutex<(Vec<FeatId>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Features that crashed the kernel or never finished, with the `worker::fingerprint` they did so with (set
+/// by the worker). Exports, queries, drawings and interference checks build the parts too, and skip them as
+/// the rebuild does.
+pub static KNOWN_BAD: std::sync::Mutex<Vec<(FeatId, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn known_bad(doc: &Document) -> Vec<FeatId> {
+    let list = KNOWN_BAD.lock().map(|l| l.clone()).unwrap_or_default();
+    let mut skip: Vec<FeatId> = vec![];
+    for (f, h) in list {
+        if !skip.contains(&f) && crate::worker::fingerprint(doc, f) == Some(h) {
+            skip.push(f);
+        }
+    }
+    skip
+}
+
 thread_local! {
     static DERIVE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -619,7 +637,8 @@ impl<'a> Model<'a> {
                 let mut keep = vec![];
                 let mut first_id = None;
                 for b in self.bodies.drain(..) {
-                    if overlaps(&b.shape, &merged) {
+                    // (a surface body isn't part of the solid it touches)
+                    if !solids_of(&b.shape).is_empty() && overlaps(&b.shape, &merged) {
                         first_id.get_or_insert(b.id);
                         merged = occ::fuse(&merged, &b.shape)?;
                     } else {
@@ -637,12 +656,20 @@ impl<'a> Model<'a> {
                 if self.bodies.is_empty() {
                     return Err("there is no body to cut".into());
                 }
+                if self.bodies.iter().all(|b| solids_of(&b.shape).is_empty()) {
+                    return Err("there is no solid part to cut (surface bodies are not cut)".into());
+                }
                 let mut out: Vec<Body> = vec![];
                 let before: Vec<BodyId> = self.bodies.iter().map(|b| b.id).collect();
                 for b in std::mem::take(&mut self.bodies) {
                     // a cut that misses leaves the body as it was (checked by the cut itself:
                     // a separate overlap test costs as much as the cut on large parts)
                     if op == BoolOp::Remove && bbox_apart(&b.shape, &tool) {
+                        out.push(b);
+                        continue;
+                    }
+                    // surface bodies have no solid to keep a piece of: they stay as they are
+                    if solids_of(&b.shape).is_empty() {
                         out.push(b);
                         continue;
                     }
@@ -672,6 +699,21 @@ impl<'a> Model<'a> {
     }
 
     // ------------------------------------------------------------ features
+
+    /// `run`, and when the feature fails with a part gone, or leaves a part with nothing of it (which can't be
+    /// meshed), the parts are put back as they were. (A fillet that did some of its edges keeps those.)
+    fn run_or_keep(&mut self, fid: FeatId) -> R<()> {
+        let before: Vec<Body> = self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect();
+        let mut r = self.run(fid);
+        let changed = |b: &Body| !before.iter().any(|o| o.id == b.id && occ::is_same(&o.shape, &b.shape));
+        if r.is_ok() && self.bodies.iter().any(|b| changed(b) && occ::count(&b.shape, occ::FACE) == 0) {
+            r = Err("this would leave nothing of the part".into());
+            self.bodies = before;
+        } else if r.is_err() && before.iter().any(|b| !self.bodies.iter().any(|n| n.id == b.id)) {
+            self.bodies = before;
+        }
+        r
+    }
 
     pub fn run(&mut self, fid: FeatId) -> R<()> {
         let f = self.doc.feature(fid).ok_or("missing feature")?;
@@ -782,7 +824,9 @@ impl<'a> Model<'a> {
                 let named = self.named.len();
                 self.name_extruded(fid, &tools, &faces, &sketches, sign);
                 self.apply(fid, tools, *op)?;
-                if (vol(&self.bodies) - v0).abs() <= 1e-9 * v0.abs().max(1.0) && self.bodies.len() == before.len() {
+                // (an intersect pointing away from the material leaves nothing at all)
+                let nothing_left = *op == BoolOp::Intersect && self.bodies.iter().all(|b| solids_of(&b.shape).is_empty());
+                if nothing_left || ((vol(&self.bodies) - v0).abs() <= 1e-9 * v0.abs().max(1.0) && self.bodies.len() == before.len()) {
                     self.bodies = before;
                     self.named.truncate(named);
                     self.name_extruded(fid, &flipped, &faces, &sketches, -sign);
@@ -794,7 +838,8 @@ impl<'a> Model<'a> {
                 let faces = self.profile_faces(profiles)?;
                 let axis = axis.as_ref().ok_or("select an axis")?;
                 let (o, dir) = self.axis_of(axis)?;
-                let a = if mode == "full" { 360.0 } else { self.ang(angle)? };
+                // more than a turn is a full turn
+                let a = if mode == "full" { 360.0 } else { self.ang(angle)?.clamp(-360.0, 360.0) };
                 let start = if mode == "symmetric" { -(a / 2.0).to_radians() } else { 0.0 };
                 let mut tools = vec![];
                 for ((face, _), r) in faces.iter().zip(profiles) {
@@ -962,7 +1007,14 @@ impl<'a> Model<'a> {
                 if faces.is_empty() {
                     return Err("select faces to remove".into());
                 }
-                self.face_op(faces, |shape, fs| occ::shell(shape, fs, -t))
+                self.face_op(faces, |shape, fs| {
+                    let s = occ::shell(shape, fs, -t)?;
+                    // too thick for the part: OpenCascade gives it back as it was
+                    if unique_faces(&s).len() == unique_faces(shape).len() && (volume(&s) - volume(shape)).abs() <= 1e-9 * volume(shape).abs() {
+                        return Err(format!("the shell changed nothing (is {:.3} mm too thick for the part?)", t.abs()));
+                    }
+                    Ok(s)
+                })
             }
             Op::Draft { faces, neutral, angle } => {
                 let a = self.ang(angle)?.to_radians();
@@ -970,7 +1022,13 @@ impl<'a> Model<'a> {
                 let (p, n) = (v3(fr.origin), fr.normal());
                 self.face_op(faces, |shape, fs| occ::draft(shape, fs, n, a, p, n))
             }
-            Op::DeleteFace { faces } => self.face_op(faces, occ::delete_faces),
+            Op::DeleteFace { faces } => self.face_op(faces, |shape, fs| {
+                let s = occ::delete_faces(shape, fs)?;
+                if unique_faces(&s).len() == unique_faces(shape).len() && (volume(&s) - volume(shape)).abs() <= 1e-9 * volume(shape).abs() {
+                    return Err("the face could not be deleted: the faces around it don't meet to close the part without it".into());
+                }
+                Ok(s)
+            }),
             Op::SurfaceExtrude { curves, depth, symmetric, opposite } => {
                 let d = self.len(depth)?;
                 let n = self.curves_normal(curves)? * if *opposite { -1.0 } else { 1.0 };
@@ -1102,6 +1160,10 @@ impl<'a> Model<'a> {
                 }
                 if by_body.is_empty() {
                     return Err("select faces".into());
+                }
+                // nowhere to move (fusing a flat, empty block would take the kernel forever)
+                if d.abs() < 1e-6 {
+                    return Ok(());
                 }
                 for (bi, fs) in by_body {
                     let mut shape = dup(&self.bodies[bi].shape);
@@ -1261,7 +1323,14 @@ impl<'a> Model<'a> {
                 let mut tools = vec![];
                 for (face, fr) in &faces {
                     // thickness from the sheet metal part the tab touches
-                    let info = self.sheet.values().next().copied().ok_or("there is no sheet metal part")?;
+                    let fs = Shape::from(face);
+                    let info = self
+                        .bodies
+                        .iter()
+                        .filter_map(|b| self.sheet.get(&b.id).map(|i| (occ::distance(&b.shape, &fs).map_or(f64::INFINITY, |d| d.0), *i)))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .ok_or("there is no sheet metal part")?
+                        .1;
                     let s = occ::prism(&Shape::from(face), -fr.normal() * info.t)?;
                     let s2 = occ::prism(&Shape::from(face), fr.normal() * info.t)?;
                     // go into the material: whichever side overlaps the part more
@@ -1426,7 +1495,9 @@ impl<'a> Model<'a> {
                 let (o, d) = self.axis_of(axis.as_ref().ok_or("select an axis")?)?;
                 let n = self.count(count)?;
                 let total = self.ang(angle)?;
-                let step = if (total - 360.0).abs() < 1e-9 { total / n as f64 } else { total / (n.max(2) - 1) as f64 };
+                // whole turns, either way round, come back to the original: spread over one turn
+                let round = total.abs() > 1e-9 && (total / 360.0 - (total / 360.0).round()).abs() < 1e-9;
+                let step = if round { 360.0 * total.signum() / n as f64 } else { total / (n.max(2) - 1) as f64 };
                 let xf: Vec<(DMat3, DVec3)> = (1..n)
                     .map(|i| {
                         let m = DMat3::from_axis_angle(d.normalize(), (step * i as f64).to_radians());
@@ -1476,6 +1547,7 @@ impl<'a> Model<'a> {
                         self.bodies.push(Body { id: (fid, k), shape: moved });
                         k += 1;
                     } else {
+                        self.name_moved(bi, &moved);
                         self.bodies[bi].shape = moved;
                     }
                 }
@@ -1535,11 +1607,14 @@ impl<'a> Model<'a> {
                 let fr = self.frame_of(plane.as_ref().ok_or("select a split plane")?)?;
                 let size = self.model_size() * 4.0;
                 let half = half_space(v3(fr.origin), fr.normal(), size)?;
+                let a = occ::cut(&self.bodies[t].shape, &half)?;
+                let c = occ::common(&self.bodies[t].shape, &half)?;
+                // a surface body splits into the surface on each side
+                let surface = solids_of(&self.bodies[t].shape).is_empty();
+                let pieces = |s: Shape| if !surface { solids_of(&s) } else if unique_faces(&s).is_empty() { vec![] } else { vec![s] };
                 let b = self.bodies.remove(t);
-                let a = occ::cut(&b.shape, &half)?;
-                let c = occ::common(&b.shape, &half)?;
                 let mut k = 0;
-                for s in solids_of(&a).into_iter().chain(solids_of(&c)) {
+                for s in pieces(a).into_iter().chain(pieces(c)) {
                     let id = if k == 0 { b.id } else { (fid, k) };
                     self.bodies.push(Body { id, shape: s });
                     k += 1;
@@ -1880,7 +1955,19 @@ impl<'a> Model<'a> {
                     continue;
                 }
                 let lo = tris.iter().cloned().fold(f64::INFINITY, f64::min);
-                let hi = tris.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                // cutting, up to where the first run of material ends: the pieces ahead that overlap along
+                // the way are one run, those after a gap are not reached
+                let mut runs: Vec<(f64, f64)> = solids_of(&c)
+                    .iter()
+                    .map(|s| {
+                        let at = unique_faces(s).iter().flat_map(face_tris).flat_map(|t| t.map(|p| (p - o).dot(n))).collect::<Vec<f64>>();
+                        (at.iter().cloned().fold(f64::INFINITY, f64::min), at.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+                    })
+                    .filter(|r| r.1 > 1e-6)
+                    .collect();
+                runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let Some(first) = runs.first().copied() else { continue };
+                let hi = runs.iter().skip(1).fold(first.1, |end, r| if r.0 <= end + 1e-6 { end.max(r.1) } else { end });
                 let d = if matches!(op, BoolOp::Remove | BoolOp::Intersect) { hi } else { lo };
                 if d > 1e-6 && best.map(|x| d < x).unwrap_or(true) {
                     best = Some(d);
@@ -2118,7 +2205,7 @@ fn derived_from(doc: &Document) -> Vec<usize> {
 /// `doc` with the frames and references its build `out` found stored back in it, as the editor and the
 /// agent interface do after every rebuild: the same geometry, so what was built is kept under this
 /// document's hashes too (the next step, export or check is asked for with it).
-fn stored_back(doc: &Document, out: &RebuildResult) -> Document {
+pub(crate) fn stored_back(doc: &Document, out: &RebuildResult) -> Document {
     let mut d = doc.clone();
     for f in &mut d.features {
         if let (Op::Sketch { frame, .. }, Some(fr)) = (&mut f.op, out.frames.get(&f.id)) {
@@ -2323,7 +2410,7 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
             let e = {
                 let _p = prof::scope("other");
                 ffi::extra::ex_merge_harder(m.at_once);
-                let e = m.run(f.id).err();
+                let e = m.run_or_keep(f.id).err();
                 ffi::extra::ex_merge_harder(false);
                 e
             };
@@ -2364,6 +2451,10 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     // bodies that are the same shapes as in the last rebuild (a resumed rebuild keeps them) keep their meshes
     // the features are done: what follows (meshing, checking) is not any one feature's
     progress(0);
+    // tests of a crash there
+    if std::env::var_os("RCAD_TEST_CRASH_MESHING").is_some() && !m.bodies.is_empty() {
+        std::process::abort();
+    }
     let mut last = if resume { take_meshes(&hashes) } else { Meshes::default() };
     // the faces named the same in both rebuilds: those of the features they have in common
     let common = last.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count().min(last.named_after.len()).min(named_after.len());
@@ -2482,12 +2573,13 @@ fn build_model(doc: &Document) -> (Vec<Body>, Vec<FeatureStatus>, HashMap<FeatId
     // a studio derived from another that itself derives from others can come out differently by how deep
     // that goes (see Op::Derived), so what is built for it there isn't kept
     let nested = DERIVE_DEPTH.with(|d| d.get()) > 0 && crate::build_cache::derives(doc);
+    let skip = known_bad(doc);
     if !resume_enabled() || nested {
-        let (m, _) = run_features(doc, &[], None, &mut out, &mut |_| ());
+        let (m, _) = run_features(doc, &skip, None, &mut out, &mut |_| ());
         return (m.bodies, out.features, m.frames);
     }
-    let hashes = feature_hashes(doc, &[]);
-    let (m, steps) = run_features(doc, &[], Some(&hashes), &mut out, &mut |_| ());
+    let hashes = feature_hashes(doc, &skip);
+    let (m, steps) = run_features(doc, &skip, Some(&hashes), &mut out, &mut |_| ());
     keep_steps(steps);
     let own = |s: &Shape| {
         // (faceted imports are shared between builds as it is, with their exact triangles)
@@ -2597,7 +2689,11 @@ fn imported_named(step: &str, format: &str, data: &str, scale: f64, merge: bool)
                     .or_else(|_| Shape::read_step(&path).map_err(|e| format!("could not read the STEP file: {e:?}")))
             };
             let _ = std::fs::remove_file(&path);
-            let s = s?;
+            let mut s = s?;
+            // IGES files often hold only the faces: those that close a volume are a solid
+            if format == "iges" && solids_of(&s).is_empty() {
+                s = occ::solids_from_faces(&s)?;
+            }
             if (scale - 1.0).abs() > 1e-12 { occ::transform(&s, DMat3::from_diagonal(DVec3::splat(scale)), DVec3::ZERO)? } else { s }
         }
         "stl" | "obj" => {
@@ -3115,10 +3211,14 @@ fn overlaps(a: &Shape, b: &Shape) -> bool {
 }
 
 fn shares_face(a: &Shape, b: &Shape) -> bool {
-    let fa: Vec<(DVec3, DVec3)> = unique_faces(a).iter().map(face_geom).filter(|g| g.planar).map(|g| (g.center, g.normal)).collect();
-    unique_faces(b).iter().map(face_geom).filter(|g| g.planar).any(|g| {
-        let (c, n) = (g.center, g.normal);
-        fa.iter().any(|(c2, n2)| n.dot(*n2) < -0.999 && (c - *c2).dot(n).abs() < 1e-6)
+    let planar = |s: &Shape| -> Vec<(Shape, DVec3, DVec3)> {
+        unique_faces(s).iter().map(|f| (f, face_geom(f))).filter(|(_, g)| g.planar).map(|(f, g)| (Shape::from(f), g.center, g.normal)).collect()
+    };
+    let fa = planar(a);
+    planar(b).iter().any(|(f, c, n)| {
+        // on one plane, facing each other, and with an area in common: two parts standing side by side on a
+        // third have faces on one plane too
+        fa.iter().any(|(f2, c2, n2)| n.dot(*n2) < -0.999 && (*c - *c2).dot(*n).abs() < 1e-6 && !bbox_apart(f, f2) && occ::common(f, f2).map_or(true, |c| surface_area(&c) > 1e-9))
     })
 }
 
@@ -3601,6 +3701,15 @@ fn mesh_body_level(shape: &Shape, level: i32, bb: Option<(DVec3, DVec3)>) -> R<B
         out.volume = vol;
         out.area = area;
         out.centroid = if vol.abs() > 1e-12 { (c / vol).into() } else { [0.0; 3] };
+        // the integral of x·xᵀ about the centre, tetrahedron by tetrahedron, and the inertia tensor from it
+        let at = DVec3::from(out.centroid);
+        let outer = |v: DVec3| DMat3::from_cols(v * v.x, v * v.y, v * v.z);
+        let mut m = DMat3::ZERO;
+        for t in out.indices.chunks(3) {
+            let (a, b, cc) = (p(t[0]) - at, p(t[1]) - at, p(t[2]) - at);
+            m += (outer(a + b + cc) + outer(a) + outer(b) + outer(cc)) * (a.dot(b.cross(cc)) / 120.0);
+        }
+        out.inertia = (DMat3::from_diagonal(DVec3::splat(m.x_axis.x + m.y_axis.y + m.z_axis.z)) - m).to_cols_array();
     }
     for e in shown {
         // straight edges need just their ends (fast for faceted shapes with many edges)
@@ -3742,6 +3851,74 @@ mod feature_tests {
         assert!((r.bodies[0].volume - want).abs() < 1.0, "volume {} want {want}", r.bodies[0].volume);
         // the hole wall is one cylindrical face (no seam split)
         assert_eq!(r.bodies[0].faces.len(), 7);
+    }
+
+    fn block(doc: &mut Document, lo: [f64; 2], hi: [f64; 2], depth: &str, op: BoolOp) -> FeatId {
+        let mut s = Sketch::default();
+        let p: Vec<_> = [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
+        for i in 0..4 {
+            s.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false);
+        }
+        let sk = doc.insert("Sketch".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
+        extrude(doc, sk, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], depth, EndType::Blind, op)
+    }
+
+    /// A block added in the opening of a U without touching it, in line with the end of its short arm: both
+    /// stay parts of their own. (They counted as touching, and traded ids: the U's name, colour and place in
+    /// an assembly went to the little block.) One that does touch still joins.
+    #[test]
+    fn an_added_block_in_line_with_a_part_is_not_joined_to_it() {
+        let l = |lo: [f64; 2], hi: [f64; 2]| {
+            let mut doc = Document::default();
+            block(&mut doc, [0.0, 0.0], [40.0, 10.0], "10", BoolOp::New);
+            block(&mut doc, [0.0, 10.0], [10.0, 40.0], "10", BoolOp::Add);
+            block(&mut doc, lo, hi, "10", BoolOp::Add);
+            let r = rebuild(&doc, &[], |_| {});
+            ok(&r);
+            let mut parts: Vec<(BodyId, i64)> = r.bodies.iter().map(|b| (b.id, b.volume.round() as i64)).collect();
+            parts.sort();
+            parts
+        };
+        // the U's short arm ends at y = 40, where the block between its arms starts
+        let mut doc = Document::default();
+        block(&mut doc, [0.0, 0.0], [60.0, 10.0], "10", BoolOp::New);
+        block(&mut doc, [0.0, 10.0], [10.0, 40.0], "10", BoolOp::Add);
+        block(&mut doc, [50.0, 10.0], [60.0, 60.0], "10", BoolOp::Add);
+        block(&mut doc, [20.0, 40.0], [30.0, 50.0], "10", BoolOp::Add);
+        let r = rebuild(&doc, &[], |_| {});
+        ok(&r);
+        let mut parts: Vec<(BodyId, i64)> = r.bodies.iter().map(|b| (b.id, b.volume.round() as i64)).collect();
+        parts.sort();
+        assert_eq!(parts, [((2, 0), 14000), ((8, 0), 1000)]);
+        // against the arm it joins
+        assert_eq!(l([10.0, 20.0], [20.0, 30.0]), [((2, 0), 8000)]);
+        // meeting at a corner line only: no joint
+        assert_eq!(l([10.0, 40.0], [20.0, 50.0]), [((2, 0), 7000), ((6, 0), 1000)]);
+    }
+
+    /// A cut up to next goes through the first wall ahead of it, not all of them.
+    #[test]
+    fn a_cut_up_to_next_stops_after_the_first_wall() {
+        let mut doc = Document::default();
+        for y in [0.0, 30.0] {
+            block(&mut doc, [0.0, y], [40.0, y + 5.0], "30", BoolOp::New);
+        }
+        block(&mut doc, [35.0, 0.0], [40.0, 35.0], "30", BoolOp::Add);
+        let mut s = Sketch::default();
+        let c = s.add_point(DVec2::new(15.0, 15.0));
+        s.add_curve(Geom::Circle { c, r: 3.0 }, false);
+        let plane = Ref::OriginPlane { plane: OriginPlane::Front };
+        let sk = doc.insert("Sketch".into(), Op::Sketch { plane, sketch: s, frame: Frame::TOP });
+        let e = extrude(&mut doc, sk, [15.0, 15.0], "1", EndType::UpToNext, BoolOp::Remove);
+        // into the walls, which stand at y = 0 to 5 and 30 to 35
+        if let Some(Op::Extrude { opposite, .. }) = doc.features.iter_mut().find(|f| f.id == e).map(|f| &mut f.op) {
+            *opposite = OriginPlane::Front.frame().normal().y < 0.0;
+        }
+        let r = rebuild(&doc, &[], |_| {});
+        ok(&r);
+        let whole = 2.0 * 40.0 * 5.0 * 30.0 + 5.0 * 25.0 * 30.0;
+        let cut = whole - r.bodies.iter().map(|b| b.volume).sum::<f64>();
+        assert!((cut - std::f64::consts::PI * 9.0 * 5.0).abs() < 0.01, "took {cut}");
     }
 
     /// Forget what earlier rebuilds on this thread left to carry on from (a rebuild from scratch).
@@ -5214,6 +5391,8 @@ fn filleted_path(pts: &[DVec2], radii: &[f64]) -> R<(Vec<Seg>, Vec<f64>)> {
     let mut segs = vec![];
     let mut cur = pts[0];
     let mut angles = vec![];
+    // how much of the segment coming up the last bend has taken
+    let mut taken = 0.0;
     for i in 1..n - 1 {
         let (p, a, b) = (pts[i], pts[i - 1], pts[i + 1]);
         let u = (p - a).normalize();
@@ -5224,6 +5403,11 @@ fn filleted_path(pts: &[DVec2], radii: &[f64]) -> R<(Vec<Seg>, Vec<f64>)> {
         if d > (p - a).length() * 0.999 || d > (b - p).length() * 0.999 {
             return Err("a segment is too short for its bend".into());
         }
+        // (two bends may meet with nothing straight between them)
+        if taken + d > (p - a).length() + 1e-7 {
+            return Err(format!("a segment ({:.2} mm) is too short for the bends at both its ends, which take {:.2} mm of it", (p - a).length(), taken + d));
+        }
+        taken = d;
         let t1 = p - u * d;
         let t2 = p + v * d;
         segs.push(Seg::Line { a: cur, b: t1 });
@@ -5292,9 +5476,9 @@ impl Model<'_> {
             let faces = self.profile_faces(profile)?;
             let mut tools = vec![];
             let mut flat = FlatPattern { feature: fid, ..Default::default() };
-            for (f, fr) in &faces {
+            for ((f, fr), of) in faces.iter().zip(profile) {
                 tools.push(occ::prism(&Shape::from(f), fr.normal() * if flip { -t } else { t })?);
-                if let Ref::Region { sketch, point, .. } = &profile[0] {
+                if let Ref::Region { sketch, point, .. } = of {
                     let (sk, _) = self.sketch(*sketch)?;
                     if let Some(reg) = find_regions(sk).into_iter().find(|g| g.contains(DVec2::from(*point))) {
                         flat.outline.push(reg.outer.poly.iter().map(|p| [p.x, p.y]).collect());

@@ -229,8 +229,8 @@ fn apply(s: &mut Study, a: &Value) -> R<()> {
             if let Some(v) = x.get("value").and_then(|v| v.as_f64()) {
                 l.value = v;
             }
-            if let Some(d) = dir_arg(x) {
-                l.direction = d;
+            if x.get("direction").is_some() {
+                l.direction = dir_arg(x).ok_or_else(|| format!("{}: direction [0, 0, 0] points nowhere: give a direction such as \"-z\" or [0, 0, -1]", l.name))?;
             }
             if let Some(n) = x.get("normal").and_then(|v| v.as_bool()) {
                 l.normal = n;
@@ -511,22 +511,17 @@ impl Session {
         self.sync();
         let s = self.ws.sims[si].clone();
         self.ensure_built(s.studio)?;
-        // the same study on the same Part Studio solved before in this session: the same result
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            serde_json::to_string(&s).unwrap_or_default().hash(&mut h);
-            self.studio_doc(s.studio).map(|d| serde_json::to_string(d).unwrap_or_default()).hash(&mut h);
-            h.finish()
-        };
-        if let Some((k, st, o)) = &self.fea_cache {
-            if *k == key {
-                return Ok((st.clone(), o.clone()));
-            }
-        }
         let input = fea::input(self.bodies(s.studio), self.studio_doc(s.studio), &s.bodies);
         if input.tris.is_empty() {
             return Err(format!("Part Studio {} has no parts to analyse", s.studio));
+        }
+        // the same study on the same parts solved before in this session: the same result. The parts
+        // themselves count, not the Part Studio's features: one derived from another changes with it
+        let key = crate::fea_ui::study_key(&s, &input);
+        if let Some((k, st, o)) = &self.fea_cache {
+            if *k == key {
+                return Ok((Study { name: s.name, ..st.clone() }, o.clone()));
+            }
         }
         let mut st = s.clone();
         st.mesh_size = Some(s.element_size(&input));
@@ -584,11 +579,15 @@ impl Session {
         let cancel = self.cancel.clone();
         let stopped = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         let r = crate::cfd::study::run(&s.flow, &input, &progress, &stopped)?;
-        if r.warnings.iter().all(|w| !w.starts_with("stopped")) {
+        // a run that was stopped shows what it has, but the next solve runs in full
+        let whole = r.warnings.iter().all(|w| !w.starts_with("stopped"));
+        if whole {
             crate::cfd::cache::store(&dirs, key, &r);
         }
         let r = std::sync::Arc::new(r);
-        self.flow_cache = Some((key, r.clone()));
+        if whole {
+            self.flow_cache = Some((key, r.clone()));
+        }
         Ok((s, r))
     }
 

@@ -277,6 +277,8 @@ pub struct Machine {
     pub mesh: Option<Mesh>,
     pub macros: BTreeMap<String, Macro>,
     pub arc_resolution: f64,
+    /// Has a `[gcode_arcs]` section: without one Klipper doesn't know G2 and G3.
+    pub arcs: bool,
     pub tr_pre_unload: Option<jinja::Template>,
     pub tr_post_load: Option<jinja::Template>,
     pub tr_lanes: usize,
@@ -304,6 +306,7 @@ impl Default for Machine {
             mesh: None,
             macros: BTreeMap::new(),
             arc_resolution: 1.0,
+            arcs: false,
             tr_pre_unload: None,
             tr_post_load: None,
             tr_lanes: 0,
@@ -392,6 +395,7 @@ impl Machine {
                 main_y: m.probe.as_ref().and_then(|p| c.get(&p.section, "mesh_main_direction")).map(|d| d.trim() == "y").unwrap_or(false),
             });
         }
+        m.arcs = c.has("gcode_arcs");
         m.arc_resolution = c.f("gcode_arcs", "resolution").unwrap_or(1.0);
         if c.has("trad_rack") {
             let parse = |k: &str, m: &mut Machine| -> Option<jinja::Template> {

@@ -1,6 +1,7 @@
 package org.rcad.capture
 
 import android.content.Context
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -15,19 +16,39 @@ import java.util.UUID
  *   files/sessions/<localId>/meta.json
  *   files/sessions/<localId>/IMG_0001.jpg   (a finished capture, waiting to upload)
  *   files/sessions/<localId>/.IMG_0002.jpg.part (still being written by the camera)
+ *
+ * There is one LocalSession per folder in the process ([Store.open]): the camera screen and the
+ * uploader both change meta.json, and two copies of it would undo each other's changes.
  */
-class LocalSession(val dir: File) {
+class LocalSession internal constructor(val dir: File) {
     val metaFile = File(dir, "meta.json")
-    var meta: JSONObject = if (metaFile.exists()) JSONObject(metaFile.readText()) else JSONObject()
+    val meta: JSONObject = try {
+        if (metaFile.exists()) JSONObject(metaFile.readText()) else JSONObject()
+    } catch (e: JSONException) {
+        recovered()
+    }
+
+    /**
+     * For a meta.json that can't be read: the photos must still reach netdash. The client id is the
+     * folder's name, so they go to the netdash session they belong to; it is finished because the
+     * next free photo number isn't known any more.
+     */
+    private fun recovered(): JSONObject = JSONObject()
+        .put("name", "scan").put("client_id", dir.name).put("shots", lastNumber()).put("finished", true)
+
+    /** The highest number of a photo still in the folder. */
+    private fun lastNumber(): Int = (dir.list() ?: emptyArray()).maxOfOrNull { n ->
+        Regex("""\.?(?:IMG|CAL)_(\d+)\.jpg(?:\.part)?""").matchEntire(n)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    } ?: 0
 
     val localId: String get() = dir.name
     val name: String get() = meta.optString("name", "scan")
     var serverId: String?
         get() = meta.optString("serverId", "").ifEmpty { null }
-        set(v) { meta.put("serverId", v ?: ""); save() }
+        set(v) = put("serverId", v ?: "")
     var finished: Boolean
         get() = meta.optBoolean("finished", false)
-        set(v) { meta.put("finished", v); save() }
+        set(v) = put("finished", v)
     /** Photos taken in this session (also the next file number). */
     val shots: Int get() = meta.optInt("shots", 0)
     val uploaded: Int get() = meta.optInt("uploaded", 0)
@@ -35,14 +56,21 @@ class LocalSession(val dir: File) {
     /** The known-size reference object for calibration photos, or null. */
     var reference: JSONObject?
         get() = meta.optJSONObject("reference")
-        set(v) { meta.put("reference", v ?: JSONObject.NULL); save() }
+        set(v) = put("reference", v ?: JSONObject.NULL)
+
+    /** Change one value and write meta.json. */
+    @Synchronized
+    fun put(key: String, value: Any) {
+        meta.put(key, value)
+        save()
+    }
 
     val calibrationShots: Int get() = meta.optInt("cal_shots", 0)
 
     /** Photos share one numbering; calibration photos (reference in view) are CAL_nnnn.jpg. */
     @Synchronized
     fun nextFile(calibration: Boolean): Pair<File, File> {
-        val n = shots + 1
+        val n = maxOf(shots, lastNumber()) + 1
         meta.put("shots", n)
         if (calibration) meta.put("cal_shots", calibrationShots + 1)
         save()
@@ -73,9 +101,20 @@ class LocalSession(val dir: File) {
 object Store {
     fun root(context: Context): File = File(context.noBackupFilesDir, "sessions").apply { mkdirs() }
 
-    fun all(context: Context): List<LocalSession> =
-        (root(context).listFiles() ?: emptyArray()).filter { it.isDirectory && File(it, "meta.json").exists() }
-            .sortedBy { it.name }.map { LocalSession(it) }
+    private val opened = HashMap<File, LocalSession>()
+
+    /** The one LocalSession of a folder. */
+    @Synchronized
+    fun open(dir: File): LocalSession = opened.getOrPut(dir.absoluteFile) { LocalSession(dir) }
+
+    fun all(context: Context): List<LocalSession> = all(root(context))
+
+    @Synchronized
+    fun all(root: File): List<LocalSession> {
+        opened.keys.removeAll { !it.isDirectory }
+        return (root.listFiles() ?: emptyArray()).filter { it.isDirectory && File(it, "meta.json").exists() }
+            .sortedBy { it.name }.map { open(it) }
+    }
 
     fun create(context: Context, name: String, notes: String, rulerMm: Double?): LocalSession {
         val now = Date()
@@ -83,7 +122,7 @@ object Store {
         val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(now)
         val id = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now) + "-" + UUID.randomUUID().toString().take(6)
         val dir = File(root(context), id).apply { mkdirs() }
-        val s = LocalSession(dir)
+        val s = open(dir)
         s.meta.put("name", name.ifBlank { "scan" })
         s.meta.put("notes", notes)
         s.meta.put("ruler_mm", rulerMm ?: JSONObject.NULL)

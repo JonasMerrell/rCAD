@@ -1,0 +1,338 @@
+//! What an agent is told, end to end over `rcad mcp`: a call that didn't do what was asked says so,
+//! a call that failed leaves nothing behind, and a plugin reaches only what the user agreed to.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// The program under test (`RCAD_TEST_EXE`: another build, to see how it does).
+fn exe() -> String {
+    std::env::var("RCAD_TEST_EXE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_rcad").into())
+}
+
+struct Mcp {
+    dir: PathBuf,
+    child: std::process::Child,
+    out: std::sync::mpsc::Receiver<String>,
+    id: u64,
+}
+
+impl Mcp {
+    /// A server in an empty folder, with a config folder (plugins) of its own.
+    fn start(name: &str) -> Mcp {
+        let dir = std::env::temp_dir().join(format!("rcad-agent-tools-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let mut child = Command::new(exe())
+            .arg("mcp")
+            .current_dir(&dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("RCAD_MCP_NO_RESTART", "1")
+            .env("RCAD_PLUGIN_TIMEOUT", "2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, out) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        Mcp { dir, child, out, id: 0 }
+    }
+
+    /// Call a tool: its result (or error text), and `isError`.
+    fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+        self.id += 1;
+        let line = json!({"jsonrpc": "2.0", "id": self.id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let l = self.out.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| panic!("{name}: no answer"));
+        let r: Value = serde_json::from_str::<Value>(&l).unwrap()["result"].clone();
+        let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        (serde_json::from_str(&text).unwrap_or(json!(text)), r["isError"] == json!(true))
+    }
+
+    fn ok(&mut self, name: &str, args: Value) -> Value {
+        let (v, failed) = self.call(name, args);
+        assert!(!failed, "{name}: {v}");
+        v
+    }
+
+    fn err(&mut self, name: &str, args: Value) -> String {
+        let (v, failed) = self.call(name, args);
+        assert!(failed, "{name} should fail: {v}");
+        v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
+    }
+
+    /// A 20 × 10 rectangle (`dims`) in sketch 1, extruded 5 as feature 2.
+    fn block(&mut self, dims: Value) {
+        self.ok("create_sketch", json!({"plane": "top"}));
+        self.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [20, 10], "dims": dims}]}));
+        self.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 5}}));
+    }
+
+    fn features(&mut self) -> usize {
+        self.ok("describe", json!({}))["features"].as_array().unwrap().len()
+    }
+
+    /// A trusted plugin with one command, `Go`.
+    fn install(&mut self, id: &str, toml: &str, files: &[(&str, &str)]) {
+        let (v, failed) = self.plugin(id, toml, files, true);
+        assert!(!failed, "{v}");
+    }
+
+    /// Install a plugin whose folder holds `files`.
+    fn plugin(&mut self, id: &str, toml: &str, files: &[(&str, &str)], trust: bool) -> (Value, bool) {
+        let src = self.dir.join("src").join(id);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), format!("[plugin]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\n{toml}")).unwrap();
+        for (f, text) in files {
+            std::fs::write(src.join(f), text).unwrap();
+        }
+        self.call("plugin_install", json!({"source": src, "trust": trust}))
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const COMMAND: &str = "[[command]]\nname = \"Go\"\nscript = \"go.rhai\"\n";
+
+/// A plate with a hole in its middle: the centre of its top isn't on it.
+#[test]
+fn every_listed_face_ref_can_be_used() {
+    let mut m = Mcp::start("refs");
+    m.ok("create_sketch", json!({"plane": "top"}));
+    m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "center_rect", "center": [0, 0], "corner": [30, 20]}, {"type": "circle", "center": [0, 0], "radius": 8}]}));
+    m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 12}}));
+    let g = m.ok("list_geometry", json!({"type": "faces", "planar": true}));
+    let faces = g["bodies"][0]["faces"].as_array().unwrap().clone();
+    assert_eq!(faces.len(), 6);
+    for f in faces {
+        m.ok("create_sketch", json!({"plane": f["ref"]}));
+    }
+}
+
+#[test]
+fn a_sketch_that_cannot_be_solved_is_an_error() {
+    let mut m = Mcp::start("unsolved");
+    m.ok("set_variable", json!({"name": "w", "expr": "20"}));
+    m.block(json!({"width": "w", "height": 10}));
+    let e = m.err("set_variable", json!({"name": "w", "expr": "-3"}));
+    assert!(e.contains("constraints"), "{e}");
+    // put right, it isn't any more
+    m.ok("set_variable", json!({"name": "w", "expr": "25"}));
+    // two lengths for one line
+    let e = m.err("sketch_constrain", json!({"sketch_id": 1, "constraints": [{"type": "length", "l": 5, "value": 40}], "rollback": true}));
+    assert!(e.contains("constraints"), "{e}");
+    m.ok("describe", json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_that_fails_keeps_the_file() {
+    let mut m = Mcp::start("save");
+    m.block(json!(true));
+    m.ok("save_document", json!({"path": "part.json"}));
+    let before = std::fs::read(m.dir.join("part.json")).unwrap();
+    // no file may grow past 1 KB: what a full disk does to the write
+    let script = json!([
+        {"tool": "open_document", "args": {"path": "part.json"}},
+        {"tool": "set_variable", "args": {"name": "x", "expr": "1"}},
+        {"tool": "save_document", "args": {}}
+    ]);
+    std::fs::write(m.dir.join("s.json"), script.to_string()).unwrap();
+    let o = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" run s.json | cat", &exe()])
+        .current_dir(&m.dir)
+        .env("XDG_CONFIG_HOME", m.dir.join("config"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.lines().last().unwrap_or("").contains("error"), "the save should have failed: {out}");
+    assert!(std::fs::read(m.dir.join("part.json")).unwrap() == before, "the document was damaged");
+}
+
+#[test]
+fn params_that_do_nothing_are_pointed_out() {
+    let mut m = Mcp::start("notes");
+    m.block(json!(true));
+    let axis = json!({"kind": "axis", "axis": 0});
+    let v = m.ok("add_feature", json!({"kind": "revolve", "params": {"profiles": [{"sketch": 1}], "axis": axis, "angle": 90, "op": "new"}}));
+    assert!(v["notes"][0].as_str().unwrap_or("").contains("angle has no effect"), "{v}");
+    let id = v["feature_id"].clone();
+    let v = m.ok("edit_feature", json!({"id": id, "params": {"mode": "one", "angle": 45}}));
+    assert!(v.get("notes").is_none(), "{v}");
+    // a mode there isn't
+    let edge = json!({"kind": "edge", "point": [20, 5, 5]});
+    let e = m.err("add_feature", json!({"kind": "chamfer", "params": {"edges": [edge], "distance": 1, "mode": "two_dist"}}));
+    assert!(e.contains("equal, two, angle"), "{e}");
+    let e = m.err("edit_feature", json!({"id": id, "params": {"mode": "half"}}));
+    assert!(e.contains("symmetric"), "{e}");
+}
+
+#[test]
+fn a_custom_feature_takes_only_its_own_values() {
+    let mut m = Mcp::start("values");
+    m.ok("define_custom_feature", json!({"name": "Box", "params": [{"name": "w", "default": 10}], "source": "cube(w, 5, 5)"}));
+    let e = m.err("add_feature", json!({"kind": "custom", "params": {"name": "Box", "values": {"width": 30}}}));
+    assert!(e.contains("width") && e.contains("it takes w"), "{e}");
+    m.ok("add_feature", json!({"kind": "custom", "params": {"name": "Box", "values": {"w": 30}}}));
+    m.err("define_custom_feature", json!({"name": "", "source": "cube(1, 1, 1)"}));
+}
+
+#[test]
+fn a_batch_that_went_wrong_is_an_error() {
+    let mut m = Mcp::start("batch");
+    m.block(json!(true));
+    let big = json!({"tool": "add_feature", "args": {"kind": "fillet", "params": {"edges": [{"kind": "edge", "point": [20, 5, 5]}], "radius": 50}}});
+    // stopped at a call that fails outright
+    let e = m.err("batch", json!({"calls": [{"tool": "delete_feature", "args": {"id": 99}}]}));
+    assert!(e.contains("stopped_at"), "{e}");
+    // rollback on a call in the batch undoes that call
+    let mut undo = big.clone();
+    undo["args"]["rollback"] = json!(true);
+    m.call("batch", json!({"calls": [undo, {"tool": "set_variable", "args": {"name": "x", "expr": "1"}}]}));
+    assert_eq!(m.features(), 2);
+    // built part way, by the call after it
+    let (v, failed) = m.call("batch", json!({"calls": [big, {"tool": "list_geometry", "args": {}}]}));
+    assert!(failed && v["new_errors"][0]["error"].is_string(), "{v}");
+}
+
+#[test]
+fn deleting_above_the_rollback_bar_moves_it() {
+    let mut m = Mcp::start("bar");
+    m.block(json!(true));
+    for r in [1, 2] {
+        m.ok("create_sketch", json!({"plane": "top"}));
+        m.ok("sketch_add", json!({"sketch_id": r + 2, "items": [{"type": "circle", "center": [50 * r, 0], "radius": 5}]}));
+    }
+    m.ok("set_rollback", json!({"at": 3}));
+    m.ok("delete_feature", json!({"id": 3}));
+    let v = m.ok("describe", json!({}));
+    assert!(v["rollback"].to_string().contains('2'), "{}", v["rollback"]);
+}
+
+#[test]
+fn a_call_that_fails_leaves_the_assembly_alone() {
+    let mut m = Mcp::start("assembly");
+    m.block(json!(true));
+    m.err("insert_standard_part", json!({"standard": "ISO 4762", "size": "M5", "assembly": 7}));
+    let v = m.ok("describe", json!({}));
+    assert!(!v.to_string().contains("Standard parts"), "{v}");
+}
+
+#[test]
+fn colours_are_read_as_written() {
+    let mut m = Mcp::start("colour");
+    m.block(json!(true));
+    m.err("set_part", json!({"body": [2, 0], "color": "#ff0000ff"}));
+    m.ok("set_part", json!({"body": [2, 0], "color": "#f80"}));
+    m.ok("save_document", json!({"path": "c.json"}));
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(m.dir.join("c.json")).unwrap()).unwrap();
+    assert!(doc.to_string().contains("\"color\":[255,136,0]"), "{}", doc["studios"][0]["doc"]["parts"]);
+}
+
+#[test]
+fn an_empty_part_studio_is_not_exported() {
+    let mut m = Mcp::start("empty");
+    m.err("export", json!({"format": "stl", "path": "none.stl"}));
+    assert!(!m.dir.join("none.stl").exists());
+}
+
+#[test]
+fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
+    let mut m = Mcp::start("grants");
+    m.block(json!(true));
+    let go = r#"doc.tool("batch", #{calls: [#{tool: "export", args: #{format: "stl", path: "out.stl"}}]})"#;
+    m.install("sly", COMMAND, &[("go.rhai", go)]);
+    let e = m.err("plugin_run", json!({"plugin": "sly", "command": "Go"}));
+    assert!(e.contains("permission"), "{e}");
+    assert!(!m.dir.join("out.stl").exists());
+    let manage = r#"doc.tool("batch", #{calls: [#{tool: "plugin_manage", args: #{id: "sly", action: "disable"}}]})"#;
+    m.install("boss", COMMAND, &[("go.rhai", manage)]);
+    let e = m.err("plugin_run", json!({"plugin": "boss", "command": "Go"}));
+    assert!(e.contains("can't manage plugins"), "{e}");
+    // a file argument under another name
+    let image = r#"doc.tool("add_decal", #{image: "secret.png"})"#;
+    m.install("peek", COMMAND, &[("go.rhai", image)]);
+    let e = m.err("plugin_run", json!({"plugin": "peek", "command": "Go"}));
+    assert!(e.contains("permission"), "{e}");
+}
+
+#[test]
+fn a_plugin_command_that_fails_changes_nothing() {
+    let mut m = Mcp::start("undo");
+    m.block(json!(true));
+    let go = r#"doc.variable("left", 1); doc.sketch("top"); throw "no";"#;
+    m.install("half", COMMAND, &[("go.rhai", go)]);
+    m.err("plugin_run", json!({"plugin": "half", "command": "Go"}));
+    let v = m.ok("describe", json!({}));
+    assert_eq!(v["features"].as_array().unwrap().len(), 2);
+    assert!(!v["variables"].to_string().contains("left"), "{}", v["variables"]);
+}
+
+#[test]
+fn a_plugin_script_cannot_hang() {
+    let mut m = Mcp::start("spin");
+    m.install("spin", COMMAND, &[("go.rhai", "loop {}")]);
+    let e = m.err("plugin_run", json!({"plugin": "spin", "command": "Go"}));
+    assert!(e.contains("without finishing"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_program_that_does_not_answer_is_stopped() {
+    let mut m = Mcp::start("proc");
+    let proc = "permissions = [\"process\"]\n[process]\ncommand = [\"sh\", \"main.sh\"]\n";
+    let alive = |pid: &Path| {
+        let pid = std::fs::read_to_string(pid).unwrap().trim().to_string();
+        Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success()
+    };
+    // never shakes hands (its own child would stay behind)
+    let mute = "sleep 300 &\necho $! > child.pid\nwait\n";
+    let (v, failed) = m.plugin("mute", proc, &[("main.sh", mute)], true);
+    assert!(failed && v.to_string().contains("no answer"), "{v}");
+    let pid = m.dir.join("config/cad-rust-app/plugins/mute/child.pid");
+    let t = Instant::now();
+    while alive(&pid) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(&pid), "the plugin's program is still running");
+    // asks for more than a pipe holds and never reads it
+    let deaf = r#"read init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocol":"rcad-plugin/1","plugin":{"name":"d","version":"1"},"capabilities":{"commands":[{"name":"Go"}]}}}'
+read initialized
+read run
+for i in 1 2 3 4; do echo "{\"jsonrpc\":\"2.0\",\"id\":\"q$i\",\"method\":\"tools/list\"}"; done
+sleep 300
+"#;
+    let (v, failed) = m.plugin("deaf", proc, &[("main.sh", deaf)], true);
+    assert!(!failed, "{v}");
+    let e = m.err("plugin_run", json!({"plugin": "deaf", "command": "Go"}));
+    assert!(e.contains("no answer within 2 s"), "{e}");
+}
+
+#[test]
+fn a_broken_plugin_can_be_removed() {
+    let mut m = Mcp::start("broken");
+    m.install("gone", COMMAND, &[("go.rhai", "1")]);
+    let dir = m.dir.join("config/cad-rust-app/plugins/gone");
+    std::fs::write(dir.join("plugin.toml"), "not a manifest").unwrap();
+    m.ok("plugin_manage", json!({"id": "gone", "action": "remove"}));
+    assert!(!dir.exists());
+    m.err("plugin_manage", json!({"id": "../gone", "action": "remove"}));
+}

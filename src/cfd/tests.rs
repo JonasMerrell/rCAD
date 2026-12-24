@@ -114,6 +114,19 @@ fn cpu_and_gpu_agree() {
     }
 }
 
+/// More cells than the GPU's memory holds is an error (the study then runs on the CPU), not a panic.
+/// Ignored: it asks for nearly all a small GPU's memory for a moment.
+#[test]
+#[ignore]
+fn gpu_out_of_memory_is_an_error() {
+    let n = 300;
+    let s = Setup::new([n, n, n], Model { nu: 0.1, smagorinsky: 0.0, force: [0.0; 3], bulk: BULK });
+    match Solver::new(&s, Device::Gpu) {
+        Ok(_) => eprintln!("the GPU has room for {n}³ cells"),
+        Err(e) => eprintln!("{e}"),
+    }
+}
+
 /// Plane Poiseuille flow driven by a body force between two walls: parabolic profile.
 #[test]
 fn poiseuille_channel() {

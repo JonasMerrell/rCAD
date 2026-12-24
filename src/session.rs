@@ -88,6 +88,8 @@ pub struct Session {
     /// e.g. in command search, doesn't also answer it).
     confirm_seen: bool,
     allow_close: bool,
+    /// Closing waits for a save still going to another computer, since then.
+    closing: Option<Instant>,
     /// The system has no file dialog: use the built-in prompt.
     pub no_native_dialog: bool,
     pub prompt: Option<PathPrompt>,
@@ -124,6 +126,7 @@ impl Default for Session {
             after_save: None,
             confirm_seen: false,
             allow_close: false,
+            closing: None,
             no_native_dialog: std::env::var_os("CAD_NO_FILE_DIALOG").is_some(),
             prompt: None,
             autosaved: None,
@@ -175,13 +178,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     // through a symlink to the file it points at
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // a short name of its own: the file's name may be as long as a name can be
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = path.with_file_name(format!(".rcad-{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        // the file keeps who may read and write it
+        if let Ok(m) = std::fs::metadata(&path) {
+            let _ = std::fs::set_permissions(&tmp, m.permissions());
+        }
         std::fs::rename(&tmp, &path)
     })();
     if res.is_err() {
@@ -351,8 +359,14 @@ impl App {
             if self.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.session.confirm = Some(Pending::Close);
-            } else if let Some(f) = autosave_file() {
-                remove_autosave(&f);
+            } else {
+                if let Some(f) = autosave_file() {
+                    remove_autosave(&f);
+                }
+                if crate::remote_ui::sending(self) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.session.allow_close = true;
+                }
             }
         }
     }
@@ -640,6 +654,7 @@ impl App {
         #[cfg(feature = "pcb")]
         let pcb_before = crate::pcb_ui::history_pcb(self);
         self.ws = s.ws;
+        self.asm.carried = None;
         self.studio_undo.retain(|k, _| *k < n);
         self.cur_studio = s.cur_studio.min(n - 1);
         let (u, r) = self.studio_undo.remove(&self.cur_studio).unwrap_or_default();
@@ -694,7 +709,7 @@ impl App {
 /// confirmations, and the shortcut list.
 pub fn windows(app: &mut App, ctx: &egui::Context) {
     if app.session.allow_close {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        close_when_sent(app, ctx);
     }
     if let Some(p) = app.session.confirm.clone() {
         save_prompt(app, ctx, p);
@@ -716,6 +731,36 @@ pub fn windows(app: &mut App, ctx: &egui::Context) {
     if app.session.show_shortcuts {
         shortcuts_window(app, ctx);
     }
+}
+
+/// How long closing waits for a save to reach the other computer (it is kept here either way).
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
+
+/// Close the window, once a save on its way to another computer is there. A save that turns out
+/// to need an answer (the other copy changed) keeps the window open; closing again closes it.
+fn close_when_sent(app: &mut App, ctx: &egui::Context) {
+    if crate::remote_ui::in_conflict(app) && app.session.closing.is_some() {
+        app.session.allow_close = false;
+        app.session.closing = None;
+        return;
+    }
+    let since = *app.session.closing.get_or_insert_with(Instant::now);
+    if !crate::remote_ui::sending(app) || since.elapsed() >= CLOSE_WAIT {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        return;
+    }
+    let mut now = false;
+    egui::Modal::new(egui::Id::new("closing")).show(ctx, |ui| {
+        modal_frame(ui, "Sending your last save…");
+        ui.horizontal(|ui| {
+            ui.spinner();
+            now = ui.button("Close now").on_hover_text("The save is kept here, and goes over the next time you save this document here").clicked();
+        });
+    });
+    if now {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    ctx.request_repaint_after(Duration::from_millis(100));
 }
 
 fn modal_frame(ui: &mut egui::Ui, title: &str) {
@@ -769,6 +814,10 @@ fn save_prompt(app: &mut App, ctx: &egui::Context, p: Pending) {
         }
         None => {}
     }
+}
+
+fn replaces(p: &Path) -> String {
+    format!("{} is there already: press Save again to replace it", p.display())
 }
 
 fn path_prompt(app: &mut App, ctx: &egui::Context) {
@@ -881,6 +930,9 @@ fn path_prompt(app: &mut App, ctx: &egui::Context) {
         Some(format!("There is no file {}", p.display()))
     } else if pr.save && !p.parent().map(|d| d.as_os_str().is_empty() || d.is_dir()).unwrap_or(true) {
         Some(format!("There is no folder {}", p.parent().unwrap().display()))
+    } else if pr.save && p.exists() && pr.error.as_ref() != Some(&replaces(&p)) {
+        // the system's file dialogs ask before replacing a file; so does this one
+        Some(replaces(&p))
     } else {
         None
     };
@@ -936,6 +988,10 @@ fn recover_prompt(app: &mut App, ctx: &egui::Context) {
                     #[cfg(feature = "cam")]
                     crate::cam_sim_saves::set_doc(orig.as_deref());
                     app.load_workspace(ws);
+                    let when = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+                    if let Some(p) = &orig {
+                        crate::remote_ui::document_recovered(app, p, when);
+                    }
                     app.path = orig;
                     // unsaved until the user saves it
                     app.refresh_hash();
@@ -1030,15 +1086,8 @@ pub fn delete_effects(app: &App, t: Tab) -> Vec<String> {
 
 /// Drop mates, relations and explode steps that point at instances no longer there.
 pub fn prune_orphans(a: &mut crate::assembly::Assembly) -> usize {
-    let ids: HashSet<u64> = a.instances.iter().map(|x| x.id).collect();
     let n = a.mates.len();
-    a.mates.retain(|m| [&m.a, &m.b].iter().all(|c| c.map(|c| ids.contains(&c.inst)).unwrap_or(true)));
-    let mates: HashSet<u64> = a.mates.iter().map(|m| m.id).collect();
-    a.relations.retain(|r| r.mates().all(|m| mates.contains(&m)));
-    for s in &mut a.explode_steps {
-        s.insts.retain(|i| ids.contains(i));
-    }
-    a.explode_steps.retain(|s| !s.insts.is_empty());
+    a.prune();
     n - a.mates.len()
 }
 
@@ -1262,6 +1311,16 @@ mod tests {
         // a failed write leaves the original alone
         assert!(write_atomic(&dir.join("missing").join("x.json"), b"x").is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        // a name as long as names can be (80 CJK letters and .json) saves too
+        write_atomic(&dir.join(format!("{}.json", "部".repeat(80))), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // a private file stays private
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            write_atomic(&p, b"newer").unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
