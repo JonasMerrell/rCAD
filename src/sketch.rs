@@ -676,7 +676,7 @@ impl Sketch {
 
     /// Solve with the constraints at the indices in `skip` left out.
     fn solve_without(&mut self, env: &Env, hold: &[Id], skip: &[usize]) -> SolveStatus {
-        let sys = System::build(self, env, skip);
+        let sys = System::build(self, env, skip, Some(hold.is_empty()));
         let mut st = SolveStatus { bad_dims: sys.bad_dims.clone(), unsupported: sys.unsupported.clone(), ..Default::default() };
         let mut x = sys.x0.clone();
         let mut w = vec![1.0; x.len()];
@@ -690,48 +690,43 @@ impl Sketch {
                 w[i] = 1e4;
             }
         }
-        let mut ok = false;
-        for _ in 0..60 {
-            let r = sys.residuals(&x);
-            let norm = norm2(&r);
-            if norm < 1e-10 {
-                ok = true;
-                break;
-            }
-            let j = sys.jacobian(&x);
-            let dx = min_norm_step(&j, &r, &w, x.len());
-            // backtracking
-            let mut t = 1.0;
-            let mut improved = false;
-            for _ in 0..12 {
-                let xn: Vec<f64> = x.iter().zip(&dx).map(|(a, d)| a + t * d).collect();
-                if norm2(&sys.residuals(&xn)) < norm {
-                    x = xn;
-                    improved = true;
-                    break;
+        // geometry that no constraint joins is solved apart: a drawing of a thousand arcs is a
+        // thousand small systems, not one that takes minutes
+        let mut ok = true;
+        let mut determined = vec![false; x.len()];
+        let mut either_side: Option<Vec<Part>> = None;
+        let parts = sys.parts();
+        st.dof = x.len() - parts.iter().map(|p| p.at.len()).sum::<usize>();
+        for (k, part) in parts.into_iter().enumerate() {
+            let pw: Vec<f64> = part.at.iter().map(|&i| w[i]).collect();
+            let mut part = part;
+            let (mut px, mut done) = part.sys.solve_from_here(&pw);
+            if !done {
+                // no solution with everything on the side it is on now: let it cross over
+                let other = &mut either_side.get_or_insert_with(|| System::build(self, env, skip, None).parts())[k];
+                let (ox, odone) = other.sys.newton(other.sys.x0.clone(), &pw);
+                if odone {
+                    (px, done) = (ox, true);
                 }
-                t *= 0.5;
             }
-            if !improved {
-                break;
+            ok &= done;
+            // DOF analysis at the solution
+            let j = part.sys.jacobian(&px);
+            let (rank, null) = null_space(&j, px.len());
+            st.dof += px.len() - rank;
+            for (l, &i) in part.at.iter().enumerate() {
+                determined[i] = null.iter().all(|v| v[l].abs() < 1e-7);
+                x[i] = px[l];
             }
         }
-        if !ok {
-            ok = norm2(&sys.residuals(&x)) < 1e-8;
-        }
-        // DOF analysis at the solution
-        let j = sys.jacobian(&x);
-        let (rank, null) = null_space(&j, x.len());
-        st.dof = x.len() - rank;
-        let determined = |i: usize| null.iter().all(|v| v[i].abs() < 1e-7);
         for (&id, &i) in &sys.pidx {
-            if determined(i) && determined(i + 1) {
+            if determined[i] && determined[i + 1] {
                 st.fixed_points.insert(id);
             }
         }
         for c in &self.curves {
             let pts_ok = Self::curve_points(&c.geom).iter().all(|p| st.fixed_points.contains(p));
-            let r_ok = sys.ridx.get(&c.id).map(|&i| determined(i)).unwrap_or(true);
+            let r_ok = sys.ridx.get(&c.id).map(|&i| determined[i]).unwrap_or(true);
             if pts_ok && r_ok {
                 st.fixed_curves.insert(c.id);
             }
@@ -830,7 +825,9 @@ fn norm2(r: &[f64]) -> f64 {
     r.iter().map(|v| v * v).sum::<f64>()
 }
 
-/// Residual of one constraint as a closure over parameter indices.
+/// Residual of one constraint as a closure over parameter indices. `side` is the side of a line (or
+/// of a point) that something is on: +1 or -1 keeps it there, 0 takes either.
+#[derive(Clone, Copy)]
 enum Res {
     Fix(usize, f64),
     /// cross((b-a),(p-a))/|b-a|
@@ -849,12 +846,17 @@ enum Res {
     Vert(usize, usize),
     Parallel(usize, usize, usize, usize),
     Perp(usize, usize, usize, usize),
+    /// The angle from the first line to the second less the given one (radians). Zero in one
+    /// direction only and never flat, unlike `Parallel`, `Perp` and `Angle`, which are at rest a
+    /// quarter turn off too and hold with either end of the line first.
+    Turn(usize, usize, usize, usize, f64),
     Angle(usize, usize, usize, usize, f64),
     LineCircleTangent {
         a: usize,
         b: usize,
         c: usize,
         r: RIdx,
+        side: f64,
     },
     CircleCircle {
         c1: usize,
@@ -871,12 +873,14 @@ enum Res {
         b: usize,
     },
     Dist(usize, usize, f64),
-    AxisDist(usize, usize, usize, f64),
+    /// a, b, axis, distance, side
+    AxisDist(usize, usize, usize, f64, f64),
     PointLineDist {
         p: usize,
         a: usize,
         b: usize,
         d: f64,
+        side: f64,
     },
     RadiusIs(RIdx, f64),
     /// `p` on the full ellipse with centre `c`, major-axis end `a` and minor radius param `r`:
@@ -947,13 +951,29 @@ enum RIdx {
     Pts(usize, usize),
 }
 
+/// Unknowns that only depend on each other, as a system of their own.
+#[derive(Default)]
+struct Part {
+    /// Where each of its unknowns sits in the whole sketch's.
+    at: Vec<usize>,
+    sys: System,
+}
+
+#[derive(Default)]
 struct System {
     x0: Vec<f64>,
+    /// Residuals to stop short by, on the way to the solution (empty: none).
+    short_by: Vec<f64>,
     pidx: HashMap<Id, usize>,
     ridx: HashMap<Id, usize>,
     res: Vec<Res>,
     bad_dims: Vec<usize>,
     unsupported: Vec<usize>,
+}
+
+/// The size of `v`, or how far it is to the given side.
+fn sided(v: f64, side: f64) -> f64 {
+    if side == 0.0 { v.abs() } else { v * side }
 }
 
 fn p2(x: &[f64], i: usize) -> DVec2 {
@@ -996,10 +1016,15 @@ impl Res {
                 // sin(theta - t) where theta is the angle from u to v
                 out.push((u.perp_dot(v) * t.cos() - u.dot(v) * t.sin()) * 10.0)
             }
-            Res::LineCircleTangent { a, b, c, r } => {
+            Res::Turn(a, b, c, d, t) => {
+                let u = DVec2::from_angle(t).rotate(p2(x, b) - p2(x, a));
+                let v = p2(x, d) - p2(x, c);
+                out.push(u.perp_dot(v).atan2(u.dot(v)) * 10.0)
+            }
+            Res::LineCircleTangent { a, b, c, r, side } => {
                 let d = p2(x, b) - p2(x, a);
                 let l = d.length().max(1e-9);
-                out.push((d.perp_dot(p2(x, c) - p2(x, a)) / l).abs() - rad(x, r))
+                out.push(sided(d.perp_dot(p2(x, c) - p2(x, a)) / l, side) - rad(x, r))
             }
             Res::CircleCircle { c1, r1, c2, r2, inner } => {
                 let dist = (p2(x, c2) - p2(x, c1)).length();
@@ -1014,11 +1039,11 @@ impl Res {
                 out.push(x[p + 1] - m.y);
             }
             Res::Dist(a, b, d) => out.push((p2(x, b) - p2(x, a)).length() - d),
-            Res::AxisDist(a, b, axis, d) => out.push((x[b + axis] - x[a + axis]).abs() - d),
-            Res::PointLineDist { p, a, b, d } => {
+            Res::AxisDist(a, b, axis, d, side) => out.push(sided(x[b + axis] - x[a + axis], side) - d),
+            Res::PointLineDist { p, a, b, d, side } => {
                 let dd = p2(x, b) - p2(x, a);
                 let l = dd.length().max(1e-9);
-                out.push((dd.perp_dot(p2(x, p) - p2(x, a)) / l).abs() - d)
+                out.push(sided(dd.perp_dot(p2(x, p) - p2(x, a)) / l, side) - d)
             }
             Res::RadiusIs(r, v) => out.push(rad(x, r) - v),
             Res::PointEllipse { p, c, a, r } => {
@@ -1079,9 +1104,9 @@ impl Res {
             Res::Fix(i, _) => vec![i],
             Res::PointLine { p, a, b } | Res::MidX { p, a, b } | Res::PointLineDist { p, a, b, .. } => [pt(p), pt(a), pt(b)].concat(),
             Res::PointCircle { p, c, r: rr } => [pt(p).to_vec(), pt(c).to_vec(), r(rr)].concat(),
-            Res::Horiz(a, b) | Res::Vert(a, b) | Res::Dist(a, b, _) | Res::AxisDist(a, b, _, _) => [pt(a), pt(b)].concat(),
-            Res::Parallel(a, b, c, d) | Res::Perp(a, b, c, d) | Res::Angle(a, b, c, d, _) | Res::EqualLen(a, b, c, d) => [pt(a), pt(b), pt(c), pt(d)].concat(),
-            Res::LineCircleTangent { a, b, c, r: rr } => [pt(a).to_vec(), pt(b).to_vec(), pt(c).to_vec(), r(rr)].concat(),
+            Res::Horiz(a, b) | Res::Vert(a, b) | Res::Dist(a, b, _) | Res::AxisDist(a, b, _, _, _) => [pt(a), pt(b)].concat(),
+            Res::Parallel(a, b, c, d) | Res::Perp(a, b, c, d) | Res::Turn(a, b, c, d, _) | Res::Angle(a, b, c, d, _) | Res::EqualLen(a, b, c, d) => [pt(a), pt(b), pt(c), pt(d)].concat(),
+            Res::LineCircleTangent { a, b, c, r: rr, .. } => [pt(a).to_vec(), pt(b).to_vec(), pt(c).to_vec(), r(rr)].concat(),
             Res::CircleCircle { c1, r1, c2, r2, .. } => [pt(c1).to_vec(), r(r1), pt(c2).to_vec(), r(r2)].concat(),
             Res::EqualR(a, b) | Res::RadiusGap(a, b, _) => [r(a), r(b)].concat(),
             Res::RadiusIs(rr, _) => r(rr),
@@ -1099,8 +1124,61 @@ impl Res {
     }
 }
 
+impl Res {
+    /// Its (first) value.
+    fn first(&self, x: &[f64]) -> f64 {
+        let mut v = vec![];
+        self.eval(x, &mut v);
+        v[0]
+    }
+
+    /// Refer to unknown `to[i]` instead of `i`.
+    fn renumber(&mut self, to: &[usize]) {
+        let m = |i: &mut usize| *i = to[*i];
+        let mr = |r: &mut RIdx| match r {
+            RIdx::Param(i) => m(i),
+            RIdx::Pts(c, p) => {
+                m(c);
+                m(p)
+            }
+        };
+        match self {
+            Res::Fix(i, _) => m(i),
+            Res::PointLine { p, a, b } | Res::MidX { p, a, b } | Res::PointLineDist { p, a, b, .. } => [p, a, b].into_iter().for_each(m),
+            Res::PointCircle { p, c, r } => {
+                [p, c].into_iter().for_each(m);
+                mr(r)
+            }
+            Res::Horiz(a, b) | Res::Vert(a, b) | Res::Dist(a, b, _) | Res::AxisDist(a, b, _, _, _) => [a, b].into_iter().for_each(m),
+            Res::Parallel(a, b, c, d) | Res::Perp(a, b, c, d) | Res::Turn(a, b, c, d, _) | Res::Angle(a, b, c, d, _) | Res::EqualLen(a, b, c, d) => [a, b, c, d].into_iter().for_each(m),
+            Res::LineCircleTangent { a, b, c, r, .. } => {
+                [a, b, c].into_iter().for_each(m);
+                mr(r)
+            }
+            Res::CircleCircle { c1, r1, c2, r2, .. } => {
+                [c1, c2].into_iter().for_each(m);
+                [r1, r2].into_iter().for_each(mr)
+            }
+            Res::EqualR(a, b) | Res::RadiusGap(a, b, _) => [a, b].into_iter().for_each(mr),
+            Res::RadiusIs(r, _) => mr(r),
+            Res::PointEllipse { p, c, a, r } => [p, c, a, r].into_iter().for_each(m),
+            Res::PerpAt { p, c, q, .. } => [p, c, q].into_iter().for_each(m),
+            Res::CollinearAt { p, c1, c2, .. } => [p, c1, c2].into_iter().for_each(m),
+            Res::EqualDist { p, a, b, q, c, d } => [p, a, b, q, c, d].into_iter().for_each(m),
+            Res::Symmetric { p, q, a, b } => [p, q, a, b].into_iter().for_each(m),
+            Res::Rotated { p, q, c, .. } => [p, q].into_iter().chain(c).for_each(m),
+            Res::Translated { p, q, .. } => [p, q].into_iter().for_each(m),
+        }
+    }
+}
+
 impl System {
-    fn build(s: &Sketch, env: &Env, skip: &[usize]) -> System {
+    /// `keep_sides`: hold every distance, tangency and angle to the side it is on in the sketch as it
+    /// is, so a new size never turns a line round or puts a point across the line it is measured from,
+    /// and a point starting right on that line has a way to go. Without it (None) they take either
+    /// side. Some(true) also reads an angle between the same two arms as before, however far that is;
+    /// Some(false), for a drag, whichever way is nearer.
+    fn build(s: &Sketch, env: &Env, skip: &[usize], keep_sides: Option<bool>) -> System {
         let mut x0 = vec![];
         let mut pidx = HashMap::new();
         let mut ridx = HashMap::new();
@@ -1140,6 +1218,18 @@ impl System {
                 }
             }
         }
+        let side = |v: f64| match keep_sides {
+            None => 0.0,
+            _ if v < 0.0 => -1.0,
+            _ => 1.0,
+        };
+        // a size below zero has no side to be on
+        let dist_side = |v: f64, d: f64| if d < 0.0 { 0.0 } else { side(v) };
+        let off_line = |p: usize, a: usize, b: usize| (p2(&x0, b) - p2(&x0, a)).perp_dot(p2(&x0, p) - p2(&x0, a));
+        // the angle from line p-q to line r-t now
+        let angle_now = |p: usize, q: usize, r: usize, t: usize| (p2(&x0, q) - p2(&x0, p)).angle_to(p2(&x0, t) - p2(&x0, r));
+        // that angle or its opposite, whichever is nearer
+        let nearer = |now: f64, want: f64| if (now - want).cos() < -1e-9 { want + std::f64::consts::PI } else { want };
         let mut bad_dims = vec![];
         let mut unsupported = vec![];
         for (ki, k) in s.constraints.iter().enumerate() {
@@ -1180,12 +1270,14 @@ impl System {
                     Parallel { a, b } => {
                         let (p, q) = line(*a)?;
                         let (r, t) = line(*b)?;
-                        vec![Res::Parallel(p, q, r, t)]
+                        let now = angle_now(p, q, r, t);
+                        vec![if keep_sides.is_some() && now.is_finite() { Res::Turn(p, q, r, t, nearer(now, 0.0)) } else { Res::Parallel(p, q, r, t) }]
                     }
                     Perpendicular { a, b } => {
                         let (p, q) = line(*a)?;
                         let (r, t) = line(*b)?;
-                        vec![Res::Perp(p, q, r, t)]
+                        let now = angle_now(p, q, r, t);
+                        vec![if keep_sides.is_some() && now.is_finite() { Res::Turn(p, q, r, t, nearer(now, std::f64::consts::FRAC_PI_2)) } else { Res::Perp(p, q, r, t) }]
                     }
                     Tangent { a, b, inner } => {
                         // Curves that already share an end point are tangent where they meet. Measuring that
@@ -1237,10 +1329,10 @@ impl System {
                             }
                         } else if let Some((la, lb)) = line(*a) {
                             let (c, r) = circ(*b)?;
-                            vec![Res::LineCircleTangent { a: la, b: lb, c, r }]
+                            vec![Res::LineCircleTangent { a: la, b: lb, c, r, side: side(off_line(c, la, lb)) }]
                         } else if let Some((la, lb)) = line(*b) {
                             let (c, r) = circ(*a)?;
-                            vec![Res::LineCircleTangent { a: la, b: lb, c, r }]
+                            vec![Res::LineCircleTangent { a: la, b: lb, c, r, side: side(off_line(c, la, lb)) }]
                         } else {
                             let (c1, r1) = circ(*a)?;
                             let (c2, r2) = circ(*b)?;
@@ -1267,10 +1359,14 @@ impl System {
                         vec![Res::Symmetric { p: pi(*a)?, q: pi(*b)?, a: la, b: lb }]
                     }
                     Distance { a, b, dim } => vec![Res::Dist(pi(*a)?, pi(*b)?, val(dim, Kind::Length)?)],
-                    AxisDistance { a, b, axis, dim } => vec![Res::AxisDist(pi(*a)?, pi(*b)?, *axis as usize, val(dim, Kind::Length)?)],
+                    AxisDistance { a, b, axis, dim } => {
+                        let (a, b, axis, d) = (pi(*a)?, pi(*b)?, *axis as usize, val(dim, Kind::Length)?);
+                        vec![Res::AxisDist(a, b, axis, d, dist_side(x0[b + axis] - x0[a + axis], d))]
+                    }
                     PointLineDistance { p, l, dim } => {
                         let (a, b) = line(*l)?;
-                        vec![Res::PointLineDist { p: pi(*p)?, a, b, d: val(dim, Kind::Length)? }]
+                        let (p, d) = (pi(*p)?, val(dim, Kind::Length)?);
+                        vec![Res::PointLineDist { p, a, b, d, side: dist_side(off_line(p, a, b), d) }]
                     }
                     Length { l, dim } => {
                         let (a, b) = line(*l)?;
@@ -1282,7 +1378,22 @@ impl System {
                     Angle { a, b, dim } => {
                         let (p, q) = line(*a)?;
                         let (r, t) = line(*b)?;
-                        vec![Res::Angle(p, q, r, t, val(dim, Kind::Angle)?)]
+                        let deg = val(dim, Kind::Angle)?;
+                        let now = angle_now(p, q, r, t);
+                        vec![match keep_sides {
+                            Some(same_arms) if now.is_finite() => {
+                                // solved, or close to it (0 and 180 are the same dimension), it stays put
+                                let near = nearer(now, deg.to_radians());
+                                let at_rest = (now - near).cos() > 1.0 - 1e-6;
+                                let pi = std::f64::consts::PI;
+                                // the arms swept through now, from the first line round to the second
+                                let turn = deg.to_radians().rem_euclid(pi);
+                                let eps = 1e-6;
+                                let same = if now > -eps && now < pi - eps { turn } else { turn - pi };
+                                Res::Turn(p, q, r, t, if same_arms && !at_rest { same } else { near })
+                            }
+                            _ => Res::Angle(p, q, r, t, deg),
+                        }]
                     }
                     EqualDistance { p, l, q, m } => {
                         let (a, b) = line(*l)?;
@@ -1324,13 +1435,119 @@ impl System {
                 }
             }
         }
-        System { x0, pidx, ridx, res, bad_dims, unsupported }
+        System { x0, short_by: vec![], pidx, ridx, res, bad_dims, unsupported }
+    }
+
+    /// The groups of unknowns that share residuals, each as a system of its own. Unknowns nothing
+    /// refers to are in none.
+    fn parts(&self) -> Vec<Part> {
+        fn root(up: &mut [usize], mut i: usize) -> usize {
+            while up[i] != i {
+                up[i] = up[up[i]];
+                i = up[i];
+            }
+            i
+        }
+        let mut up: Vec<usize> = (0..self.x0.len()).collect();
+        // a point's two coordinates stay together (they are read as a pair)
+        for &i in self.pidx.values() {
+            up[i + 1] = i;
+        }
+        for r in &self.res {
+            let d = r.deps();
+            for w in d.windows(2) {
+                let (a, b) = (root(&mut up, w[0]), root(&mut up, w[1]));
+                up[a] = b;
+            }
+        }
+        let mut part_of: HashMap<usize, usize> = HashMap::new();
+        let mut parts: Vec<Part> = vec![];
+        for r in &self.res {
+            let g = root(&mut up, r.deps()[0]);
+            let k = *part_of.entry(g).or_insert_with(|| {
+                parts.push(Part::default());
+                parts.len() - 1
+            });
+            parts[k].sys.res.push(*r);
+        }
+        let mut local = vec![0; self.x0.len()];
+        for i in 0..self.x0.len() {
+            if let Some(&k) = part_of.get(&root(&mut up, i)) {
+                local[i] = parts[k].at.len();
+                parts[k].at.push(i);
+                parts[k].sys.x0.push(self.x0[i]);
+            }
+        }
+        for p in &mut parts {
+            for r in &mut p.sys.res {
+                r.renumber(&local);
+            }
+        }
+        parts
+    }
+
+    /// Solve from `x0`. A line that has to swing a long way goes there in steps: one leap along
+    /// the tangent would stretch everything joined to it.
+    fn solve_from_here(&mut self, w: &[f64]) -> (Vec<f64>, bool) {
+        let mut x = self.x0.clone();
+        let swing = self.res.iter().filter(|r| matches!(r, Res::Turn(..))).map(|r| r.first(&x).abs() / 10.0).fold(0.0, f64::max);
+        let steps = (swing / 15f64.to_radians()).ceil() as usize;
+        if steps > 1 {
+            let start = self.residuals(&x);
+            for k in 1..steps {
+                self.short_by = start.iter().map(|r| r * (1.0 - k as f64 / steps as f64)).collect();
+                let (xn, ok) = self.newton(x.clone(), w);
+                if !ok {
+                    x = self.x0.clone();
+                    break;
+                }
+                x = xn;
+            }
+            self.short_by.clear();
+        }
+        self.newton(x, w)
+    }
+
+    fn newton(&self, mut x: Vec<f64>, w: &[f64]) -> (Vec<f64>, bool) {
+        let mut ok = false;
+        for _ in 0..60 {
+            let r = self.residuals(&x);
+            let norm = norm2(&r);
+            if norm < 1e-10 {
+                ok = true;
+                break;
+            }
+            let j = self.jacobian(&x);
+            let dx = min_norm_step(&j, &r, w, x.len());
+            // backtracking
+            let mut t = 1.0;
+            let mut improved = false;
+            for _ in 0..12 {
+                let xn: Vec<f64> = x.iter().zip(&dx).map(|(a, d)| a + t * d).collect();
+                if norm2(&self.residuals(&xn)) < norm {
+                    x = xn;
+                    improved = true;
+                    break;
+                }
+                t *= 0.5;
+            }
+            if !improved {
+                break;
+            }
+        }
+        if !ok {
+            ok = norm2(&self.residuals(&x)) < 1e-8;
+        }
+        (x, ok)
     }
 
     fn residuals(&self, x: &[f64]) -> Vec<f64> {
         let mut out = Vec::with_capacity(self.res.len());
         for r in &self.res {
             r.eval(x, &mut out);
+        }
+        for (r, s) in out.iter_mut().zip(&self.short_by) {
+            *r -= s;
         }
         out
     }
@@ -1647,6 +1864,134 @@ pub fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
 mod tests {
     use super::*;
     use crate::expr::Units;
+
+    fn solve_mm(s: &mut Sketch) -> SolveStatus {
+        s.solve(&Env { vars: &expr::Vars::default(), units: Units::Mm }, &[])
+    }
+
+    fn fixed(s: &mut Sketch, x: f64, y: f64) -> Id {
+        let p = s.add_point(DVec2::new(x, y));
+        s.constraints.push(Constraint::Fix { p, x, y });
+        p
+    }
+
+    /// The angle from a fixed 20 mm base line to a 20 mm arm drawn at `at` degrees and dimensioned `dim`.
+    fn arm(at: f64, dim: &str) -> (Sketch, impl Fn(&Sketch) -> (f64, f64)) {
+        let mut s = Sketch::default();
+        let (o, x) = (fixed(&mut s, 0.0, 0.0), fixed(&mut s, 20.0, 0.0));
+        let p = s.add_point(DVec2::from_angle(at.to_radians()) * 20.0);
+        let (base, l) = (s.add_curve(Geom::Line { a: o, b: x }, false), s.add_curve(Geom::Line { a: o, b: p }, false));
+        s.constraints.push(Constraint::Length { l, dim: Dim::new("20", [0.0; 2]) });
+        s.constraints.push(Constraint::Angle { a: base, b: l, dim: Dim::new(dim, [0.0; 2]) });
+        (s, move |s: &Sketch| (s.pv(p).to_angle().to_degrees(), s.pv(p).length()))
+    }
+
+    #[test]
+    fn a_new_angle_swings_the_line_and_never_turns_it_round() {
+        for at in [10.0, -170.0] {
+            let (mut s, read) = arm(at, "10");
+            assert!(solve_mm(&mut s).ok);
+            for want in ["170", "10", "100", "1", "179", "45", "135"] {
+                s.constraints.last_mut().unwrap().dim_mut().unwrap().expr = want.into();
+                let st = solve_mm(&mut s);
+                assert!(st.ok && st.dof == 0, "{want}: {st:?}");
+                let (deg, len) = read(&s);
+                // the arm drawn the other way round stays the other way round
+                let w = want.parse::<f64>().unwrap() - if at < 0.0 { 180.0 } else { 0.0 };
+                assert!((deg - w).abs() < 1e-3 && (len - 20.0).abs() < 1e-3, "from {at}, {want}: {deg} {len}");
+            }
+        }
+        // 0 and 180 hold parallel lines either way round, wherever rounding puts them
+        for (at, dim) in [(1e-9, "0"), (-1e-9, "0"), (180.0 - 1e-9, "0"), (-180.0 + 1e-9, "180"), (1e-9, "180")] {
+            let (mut s, read) = arm(at, dim);
+            assert!(solve_mm(&mut s).ok);
+            assert!((read(&s).0 - at).abs() < 1e-3, "{at} {dim}: {}", read(&s).0);
+        }
+    }
+
+    #[test]
+    fn dragging_past_an_angle_keeps_the_nearer_way() {
+        let (mut s, read) = arm(175.0, "175");
+        assert!(solve_mm(&mut s).ok);
+        let p = s.points.last().unwrap().id;
+        // dragged ten degrees on, over the half turn: it comes back rather than jumping across
+        let q = DVec2::from_angle(185f64.to_radians()) * 20.0;
+        let m = s.point_mut(p).unwrap();
+        (m.x, m.y) = (q.x, q.y);
+        assert!(s.solve(&Env { vars: &expr::Vars::default(), units: Units::Mm }, &[p]).ok);
+        assert!((read(&s).0 - 175.0).abs() < 1e-3, "{}", read(&s).0);
+    }
+
+    #[test]
+    fn constraints_apply_from_a_dead_centre() {
+        // level points take a height, a point on a line a distance from it, parallel lines a right angle:
+        // each starts where the measured size has no slope
+        let mut s = Sketch::default();
+        let (a, b) = (fixed(&mut s, 0.0, 0.0), s.add_point(DVec2::new(30.0, 0.0)));
+        s.constraints.push(Constraint::AxisDistance { a, b, axis: 1, dim: Dim::new("5", [0.0; 2]) });
+        assert!(solve_mm(&mut s).ok);
+        assert!((s.pv(b).y - 5.0).abs() < 1e-4);
+
+        let mut s = Sketch::default();
+        let (a, b) = (fixed(&mut s, 0.0, 0.0), fixed(&mut s, 20.0, 0.0));
+        let l = s.add_curve(Geom::Line { a, b }, false);
+        let p = s.add_point(DVec2::new(8.0, 0.0));
+        s.constraints.push(Constraint::PointLineDistance { p, l, dim: Dim::new("5", [0.0; 2]) });
+        assert!(solve_mm(&mut s).ok);
+        assert!((s.pv(p) - DVec2::new(8.0, 5.0)).length() < 1e-4);
+
+        for (to, perpendicular) in [(DVec2::new(15.0, 0.0), true), (DVec2::new(0.0, 15.0), false)] {
+            let mut s = Sketch::default();
+            let (a, b) = (fixed(&mut s, 0.0, 0.0), fixed(&mut s, 20.0, 0.0));
+            let base = s.add_curve(Geom::Line { a, b }, false);
+            let c = s.add_point(to);
+            let l = s.add_curve(Geom::Line { a, b: c }, false);
+            s.constraints.push(if perpendicular { Constraint::Perpendicular { a: base, b: l } } else { Constraint::Parallel { a: base, b: l } });
+            assert!(solve_mm(&mut s).ok, "{to}");
+            let v = s.pv(c);
+            assert!((if perpendicular { v.x } else { v.y }).abs() < 1e-3 && v.length() > 5.0, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_size_below_zero_is_refused_and_moves_nothing() {
+        let mut s = Sketch::default();
+        let (a, b) = (fixed(&mut s, 0.0, 0.0), s.add_point(DVec2::new(5.0, 3.0)));
+        s.constraints.push(Constraint::AxisDistance { a, b, axis: 0, dim: Dim::new("-5", [0.0; 2]) });
+        assert!(!solve_mm(&mut s).ok);
+        assert_eq!(s.pv(b), DVec2::new(5.0, 3.0));
+    }
+
+    #[test]
+    fn separate_geometry_solves_apart() {
+        // free points and arcs beside a defined rectangle: the freedoms add up, and a conflict in one
+        // place is still the sketch's
+        let (mut s, _) = defined_rectangle();
+        assert_eq!(solve_mm(&mut s).dof, 0);
+        let lone = s.add_point(DVec2::new(100.0, 0.0));
+        let c = s.add_point(DVec2::new(200.0, 0.0));
+        let (a, b) = (s.add_point(DVec2::new(210.0, 0.0)), s.add_point(DVec2::new(200.0, 10.0)));
+        let arc = s.add_curve(Geom::Arc { c, a, b }, false);
+        s.constraints.push(Constraint::Radius { c: arc, dim: Dim::new("12", [0.0; 2]) });
+        let st = solve_mm(&mut s);
+        assert!(st.ok);
+        assert_eq!(st.dof, 2 + 4);
+        assert!(!st.fixed_points.contains(&lone) && !st.fixed_curves.contains(&arc));
+        assert_eq!(st.fixed_curves.len(), 4);
+        s.constraints.push(Constraint::Radius { c: arc, dim: Dim::new("13", [0.0; 2]) });
+        assert!(!solve_mm(&mut s).ok);
+    }
+
+    #[test]
+    fn deleting_a_texts_point_deletes_its_outlines() {
+        let mut s = Sketch::default();
+        let anchor = s.add_point(DVec2::ZERO);
+        s.texts.push(TextItem { anchor, text: "Ao".into(), height: 10.0, curves: vec![] });
+        s.refresh_texts();
+        assert_eq!(s.curves.len(), 4);
+        s.delete(&[anchor].into(), &HashSet::new());
+        assert!(s.texts.is_empty() && s.curves.is_empty() && s.points.is_empty(), "{:?}", s.curves);
+    }
 
     #[test]
     fn rectangle_with_dims() {
