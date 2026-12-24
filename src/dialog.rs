@@ -196,6 +196,9 @@ pub fn seed_from_picks(op: &mut Op, picks: &[Ref], doc: &Document) {
 
 /// A viewport or tree pick while the dialog is open.
 pub fn add_pick(app: &mut App, r: Ref) {
+    // spots on a face are what a wire (and maybe a custom feature) goes by; for the rest a face is a face
+    let spots = app.dialog.as_ref().and_then(|d| app.doc.feature(d.feature)).is_some_and(|f| matches!(f.op, Op::Wire { .. } | Op::Custom { .. }));
+    let r = if spots { r } else { crate::viewport::known_pick(&app.result.bodies, &field_refs(app), r) };
     let Some(d) = &mut app.dialog else { return };
     let Some(f) = app.doc.feature_mut(d.feature) else { return };
     match put_pick(&mut f.op, d.active_field, r) {

@@ -507,6 +507,7 @@ fn ray_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
 }
 
 fn click(app: &mut App, hit: Option<Ref>, add: bool) {
+    let hit = hit.map(|r| known_pick(&app.result.bodies, app.measure.as_ref().map_or(&app.picks, |m| &m.picks), r));
     if let Some(m) = &mut app.measure {
         // clicks add to the measure (or take a pick back out); empty space starts over
         match hit {
@@ -1409,8 +1410,12 @@ fn context_menu(app: &mut App, ui: &mut Ui) {
 
 /// The body and face index a picked face point lies on.
 fn face_at_point(app: &App, p: DVec3) -> Option<(&crate::kernel::BodyMesh, usize)> {
+    face_among(&app.result.bodies, p)
+}
+
+fn face_among(bodies: &[crate::kernel::BodyMesh], p: DVec3) -> Option<(&crate::kernel::BodyMesh, usize)> {
     let mut best: (f64, Option<(&crate::kernel::BodyMesh, usize)>) = (f64::INFINITY, None);
-    for b in app.result.bodies.iter() {
+    for b in bodies {
         let (lo, hi) = (DVec3::from(b.bbox[0]), DVec3::from(b.bbox[1]));
         let pad = 1e-3 * (1.0 + p.length());
         if p.cmplt(lo - pad).any() || p.cmpgt(hi + pad).any() {
@@ -1425,6 +1430,18 @@ fn face_at_point(app: &App, p: DVec3) -> Option<(&crate::kernel::BodyMesh, usize
         }
     }
     if best.0 < 1e-3 * (1.0 + p.length()) { best.1 } else { None }
+}
+
+/// `r` as it is among `picks` already: a face clicked at another spot is still the same face, so
+/// clicking it again takes it out instead of adding it twice.
+pub fn known_pick(bodies: &[crate::kernel::BodyMesh], picks: &[Ref], r: Ref) -> Ref {
+    let Ref::Face { point, .. } = &r else { return r };
+    let face = |p: &[f64; 3]| face_among(bodies, DVec3::from(*p)).map(|(b, f)| (b.id, f));
+    if picks.contains(&r) || !picks.iter().any(|x| matches!(x, Ref::Face { .. })) {
+        return r;
+    }
+    let Some(this) = face(point) else { return r };
+    picks.iter().find(|x| matches!(x, Ref::Face { point, .. } if face(point) == Some(this))).cloned().unwrap_or(r)
 }
 
 /// The measure picks as geometry in world coordinates.
@@ -1560,6 +1577,23 @@ pub fn measure_text(_app: &App, m: &Measure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_is_one_pick_wherever_it_is_clicked() {
+        // two faces side by side, two triangles each
+        let mut b = crate::kernel::BodyMesh { bbox: [[0.0; 3], [20.0, 10.0, 0.0]], ..Default::default() };
+        for f in 0..2u32 {
+            let (x, n) = (10.0 * f as f32, 4 * f);
+            b.positions.extend([x, 0.0, 0.0, x + 10.0, 0.0, 0.0, x + 10.0, 10.0, 0.0, x, 10.0, 0.0]);
+            b.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+            b.tri_face.extend([f, f]);
+        }
+        let face = |x: f64, y: f64| Ref::Face { point: [x, y, 0.0], normal: [0.0, 0.0, 1.0], name: Default::default() };
+        let picks = [face(2.0, 3.0)];
+        assert_eq!(known_pick(&[b.clone()], &picks, face(8.0, 1.0)), picks[0]);
+        assert_eq!(known_pick(&[b.clone()], &picks, face(12.0, 1.0)), face(12.0, 1.0));
+        assert_eq!(known_pick(&[b], &[], face(8.0, 1.0)), face(8.0, 1.0));
+    }
 
     #[test]
     fn the_wheel_over_a_floating_window_is_not_the_viewports() {
