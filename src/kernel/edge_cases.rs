@@ -224,3 +224,26 @@ fn the_flat_pattern_of_two_plates() {
     assert_eq!(r.flats[0].outline.len(), 2);
     near(r.flats[0].size[0], 60.0);
 }
+
+/// What refers to a face of a moved part follows it when it is moved somewhere else.
+#[test]
+fn references_follow_a_moved_part() {
+    let mut doc = cube();
+    let t = add(&mut doc, "transform", json!({"bodies": [{"kind": "body", "body": [2, 0]}], "mode": "translate", "direction": {"kind": "axis", "axis": 2}, "distance": "5"}));
+    let s = sketch(&mut doc, face([10.0, 10.0, 25.0], [0.0, 0.0, 1.0]), &[], &[[10.0, 10.0, 3.0]]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "depth": "4", "op": "add"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    let v = volumes(&r)[0];
+    let mut doc = stored_back(&doc, &r);
+    let i = doc.index_of(t).unwrap();
+    if let Op::Transform { distance, .. } = &mut doc.features[i].op {
+        *distance = "300".into();
+    }
+    let r = build(&doc);
+    for f in &r.features {
+        assert_eq!(f.error, None, "feature {}", f.id);
+    }
+    near(volumes(&r)[0], v);
+    near(r.bodies[0].bbox[1][2], 324.0);
+}

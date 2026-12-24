@@ -1534,6 +1534,7 @@ impl<'a> Model<'a> {
                         self.bodies.push(Body { id: (fid, k), shape: moved });
                         k += 1;
                     } else {
+                        self.name_moved(bi, &moved);
                         self.bodies[bi].shape = moved;
                     }
                 }
