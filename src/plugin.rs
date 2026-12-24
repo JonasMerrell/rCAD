@@ -614,8 +614,13 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let p = self.get_or_err(id)?;
-        std::fs::remove_dir_all(&p.dir).map_err(|e| format!("can't remove {}: {e}", p.dir.display()))?;
+        // one whose plugin.toml can't be read any more goes by its folder's name
+        let broken = || self.scan().1.into_iter().map(|b| b.0).find(|d| d.file_name().is_some_and(|n| n == id));
+        let dir = match self.get_or_err(id) {
+            Ok(p) => p.dir,
+            Err(e) => broken().ok_or(e)?,
+        };
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("can't remove {}: {e}", dir.display()))?;
         let mut s = self.load_state();
         s.plugins.remove(id);
         s.caps.remove(id);
@@ -685,7 +690,7 @@ impl Store {
     pub fn install_git(&self, url: &str, sub: Option<&str>, trust: bool) -> Result<Plugin, String> {
         let tmp = temp_dir("git")?;
         let out = std::process::Command::new("git")
-            .args(["clone", "--depth", "1", "--quiet", url])
+            .args(["clone", "--depth", "1", "--quiet", "--", url])
             .arg(&tmp)
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()

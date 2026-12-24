@@ -236,6 +236,24 @@ fn a_call_that_fails_leaves_the_assembly_alone() {
 }
 
 #[test]
+fn colours_are_read_as_written() {
+    let mut m = Mcp::start("colour");
+    m.block(json!(true));
+    m.err("set_part", json!({"body": [2, 0], "color": "#ff0000ff"}));
+    m.ok("set_part", json!({"body": [2, 0], "color": "#f80"}));
+    m.ok("save_document", json!({"path": "c.json"}));
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(m.dir.join("c.json")).unwrap()).unwrap();
+    assert!(doc.to_string().contains("\"color\":[255,136,0]"), "{}", doc["studios"][0]["doc"]["parts"]);
+}
+
+#[test]
+fn an_empty_part_studio_is_not_exported() {
+    let mut m = Mcp::start("empty");
+    m.err("export", json!({"format": "stl", "path": "none.stl"}));
+    assert!(!m.dir.join("none.stl").exists());
+}
+
+#[test]
 fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
     let mut m = Mcp::start("grants");
     m.block(json!(true));
@@ -306,4 +324,15 @@ sleep 300
     assert!(!failed, "{v}");
     let e = m.err("plugin_run", json!({"plugin": "deaf", "command": "Go"}));
     assert!(e.contains("no answer within 2 s"), "{e}");
+}
+
+#[test]
+fn a_broken_plugin_can_be_removed() {
+    let mut m = Mcp::start("broken");
+    m.install("gone", COMMAND, &[("go.rhai", "1")]);
+    let dir = m.dir.join("config/cad-rust-app/plugins/gone");
+    std::fs::write(dir.join("plugin.toml"), "not a manifest").unwrap();
+    m.ok("plugin_manage", json!({"id": "gone", "action": "remove"}));
+    assert!(!dir.exists());
+    m.err("plugin_manage", json!({"id": "../gone", "action": "remove"}));
 }

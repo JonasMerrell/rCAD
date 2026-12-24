@@ -686,6 +686,7 @@ impl Session {
                 let sid = id_arg(a, "sketch_id")?;
                 let list = a.get("constraints").and_then(|i| i.as_array()).ok_or("give constraints")?.clone();
                 let mut applied = vec![];
+                let before = self.sketch(sid)?.0.constraints.len();
                 let (vars, _) = self.doc.var_values();
                 let env = crate::expr::Env { vars: &vars, units: self.doc.units };
                 for (i, c) in list.iter().enumerate() {
@@ -703,6 +704,13 @@ impl Session {
                     }
                     applied.push(format!("added {}", c.get("type").and_then(|t| t.as_str()).unwrap_or("constraint")));
                     sk.constraints.push(k);
+                }
+                // one the solver has no rule for (tangent to a spline) would sit there and hold nothing
+                let sk = self.sketch(sid)?.0;
+                let unsupported = sk.clone().solve(&env, &[]).unsupported;
+                if let Some(k) = unsupported.iter().filter(|&&k| k >= before).filter_map(|&k| sk.constraints.get(k)).next() {
+                    let ty = serde_json::to_value(k).unwrap_or_default();
+                    return Err(format!("{} can't be applied to these curves", ty["type"].as_str().unwrap_or("that constraint")));
                 }
                 self.rebuild()?;
                 json!({"applied": applied, "sketch": self.sketch_summary(sid)?})
@@ -919,11 +927,7 @@ impl Session {
                 }
                 if let Some(c) = a.get("color") {
                     p.color = match c {
-                        Value::String(h) => {
-                            let h = h.trim_start_matches('#');
-                            let v = u32::from_str_radix(h, 16).map_err(|_| "color: #rrggbb or [r,g,b]")?;
-                            Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-                        }
+                        Value::String(h) => Some(hex_color(h)?),
                         Value::Array(v) if v.len() == 3 => Some([0, 1, 2].map(|k| v[k].as_u64().unwrap_or(0).min(255) as u8)),
                         _ => None,
                     };
@@ -960,11 +964,7 @@ impl Session {
                     }
                     if let Some(c) = a.get("color") {
                         p.color = match c {
-                            Value::String(h) => {
-                                let h = h.trim_start_matches('#');
-                                let v = u32::from_str_radix(h, 16).map_err(|_| "color: #rrggbb or [r,g,b]")?;
-                                Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-                            }
+                            Value::String(h) => Some(hex_color(h)?),
                             Value::Array(v) if v.len() == 3 => Some([0, 1, 2].map(|k| v[k].as_u64().unwrap_or(0).min(255) as u8)),
                             _ => None,
                         };
@@ -1242,6 +1242,9 @@ impl Session {
                 }
                 if single {
                     return Err("single_body needs an assembly".into());
+                }
+                if self.result.bodies.is_empty() {
+                    return Err(format!("nothing was written to {path}: the active Part Studio has no parts"));
                 }
                 match format.as_str() {
                     "stl" if !ascii => write_out(&path, stl_binary(&self.result))?,
@@ -2219,6 +2222,17 @@ fn unused_params(op: &Op, params: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// `#rrggbb` (or the short `#rgb`).
+fn hex_color(text: &str) -> R<[u8; 3]> {
+    let h = text.strip_prefix('#').unwrap_or(text);
+    let bad = || format!("color {text:?}: #rrggbb or [r,g,b]");
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) || ![3, 6].contains(&h.len()) {
+        return Err(bad());
+    }
+    let v = u32::from_str_radix(h, 16).map_err(|_| bad())?;
+    Ok(if h.len() == 3 { [8, 4, 0].map(|k| (v >> k & 15) as u8 * 17) } else { [16, 8, 0].map(|k| (v >> k) as u8) })
 }
 
 fn build_op(kind: &str, params: &Value, s: &Session) -> R<Op> {
