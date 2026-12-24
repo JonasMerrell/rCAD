@@ -1779,6 +1779,17 @@ pub fn arc_angles(c: DVec2, a: DVec2, b: DVec2) -> (f64, f64) {
     (a0, a1)
 }
 
+/// The end of an elliptical arc drawn counter-clockwise from `t0`, as `arc_angles` gives a circular
+/// arc's: the parameter `t1` stands for, after `t0` and at most a full turn on (radians).
+pub fn ccw_end(t0: f64, t1: f64) -> f64 {
+    use std::f64::consts::TAU;
+    if t1 > t0 && t1 - t0 <= TAU + 1e-9 {
+        return t1;
+    }
+    let turn = (t1 - t0).rem_euclid(TAU);
+    t0 + if turn < 1e-9 { TAU } else { turn }
+}
+
 impl Sketch {
     /// Polyline approximation of a curve in sketch coordinates.
     pub fn tessellate(&self, c: &Curve, seg_len: f64) -> Vec<DVec2> {

@@ -336,3 +336,60 @@ fn a_broken_plugin_can_be_removed() {
     assert!(!dir.exists());
     m.err("plugin_manage", json!({"id": "../gone", "action": "remove"}));
 }
+
+/// The elliptical arcs of a saved document: (t0, t1).
+fn saved_arcs(path: &Path) -> Vec<(f64, f64)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut out = vec![];
+    for f in v["studios"][0]["doc"]["features"].as_array().unwrap() {
+        for c in f["op"]["sketch"]["curves"].as_array().into_iter().flatten() {
+            if c["type"] == json!("ellipticalarc") {
+                out.push((c["t0"].as_f64().unwrap(), c["t1"].as_f64().unwrap()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn elliptical_arcs_run_counter_clockwise_like_arcs() {
+    let mut m = Mcp::start("ellipse");
+    // each elliptical arc (of equal radii) closed by its chord cuts off what the same circular arc does
+    for (k, (from, to)) in [(270.0f64, 90.0f64), (90.0, 270.0), (0.0, 90.0), (90.0, 0.0), (30.0, -30.0), (-30.0, 30.0), (350.0, 370.0), (0.0, 800.0)].into_iter().enumerate() {
+        let at = |deg: f64| [10.0 * deg.to_radians().cos(), 10.0 * deg.to_radians().sin()];
+        let chord = json!({"type": "line", "from": at(from), "to": at(to)});
+        let mut area = |id: usize, arc: Value| {
+            m.ok("create_sketch", json!({"plane": "top"}));
+            let r = m.ok("sketch_add", json!({"sketch_id": id, "items": [arc, chord]}));
+            let g = &r["sketch"]["regions"];
+            assert_eq!(g.as_array().unwrap().len(), 1, "{from} to {to}: {g}");
+            (g[0]["area_mm2"].as_f64().unwrap(), g[0]["ref"]["point"][0].as_f64().unwrap())
+        };
+        let round = area(2 * k + 1, json!({"type": "arc", "center": [0, 0], "start": at(from), "end": at(to)}));
+        let ell = area(2 * k + 2, json!({"type": "elliptical_arc", "center": [0, 0], "major_end": [10, 0], "minor_radius": 10, "start_angle": from, "end_angle": to}));
+        assert!((round.0 - ell.0).abs() < 0.5, "{from} to {to}: {} and {}", round.0, ell.0);
+    }
+}
+
+/// `elliptical-arc-old.json` was saved by a build from before arcs always ran counter-clockwise: its first
+/// arc, from 270° to 90°, goes back through 180°.
+#[test]
+fn saved_elliptical_arcs_keep_their_shape() {
+    let mut m = Mcp::start("ellipse-old");
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/elliptical-arc-old.json");
+    let r = m.ok("open_document", json!({"path": old}));
+    let left = |r: &Value| {
+        let p = &r["parts"][0];
+        assert!((p["volume_mm3"].as_f64().unwrap() - 1570.6182).abs() < 1e-3, "{p}");
+        assert!((p["centroid_mm"][0].as_f64().unwrap() + 8.4872).abs() < 1e-3, "{p}");
+        assert!((r["parts"][1]["volume_mm3"].as_f64().unwrap() - 785.398).abs() < 1e-3);
+    };
+    left(&r);
+    // editing the sketch and saving leaves the parameters alone too
+    m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "point", "at": [50, 50]}]}));
+    let d = m.ok("describe", json!({}));
+    left(&d);
+    m.ok("save_document", json!({"path": "again.json"}));
+    assert_eq!(saved_arcs(&m.dir.join("again.json")), saved_arcs(&old));
+    assert!(saved_arcs(&old)[0].0 > saved_arcs(&old)[0].1);
+}
