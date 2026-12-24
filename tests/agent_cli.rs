@@ -96,6 +96,8 @@ impl Drop for Mcp {
 
 /// An interference check and an export say how far they are and stop when the client cancels them, also when
 /// the kernel doesn't notice; what was asked meanwhile is answered, and the next check works.
+// (reading stdin while a call runs, `agent_restart::peek`, is Unix-only: on Windows a call can't be cancelled yet)
+#[cfg(unix)]
 #[test]
 fn a_long_check_or_export_can_be_cancelled() {
     for how in ["slow", "stuck"] {
