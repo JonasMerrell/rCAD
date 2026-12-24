@@ -533,7 +533,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 val(ui, "Second depth", depth2, Kind::Length, &mut changed);
                             }
                         }
-                        if matches!(end, EndType::Blind | EndType::UpToNext | EndType::UpToVertex) && !*second {
+                        // (one it can't have is an error: still there to be set to 0)
+                        let can = *end != EndType::UpToFace && (!*second || *end == EndType::Symmetric);
+                        if can || crate::doc::eval(draft, Kind::Angle, &vars, units).map_or(true, |a| a != 0.0) {
                             val(ui, "Draft angle (°)", draft, Kind::Angle, &mut changed);
                         }
                     }

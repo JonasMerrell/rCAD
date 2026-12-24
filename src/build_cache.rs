@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::doc::{BoolOp, Document, Op};
+use crate::doc::{BoolOp, Document, EndType, Op};
 use crate::kernel::RebuildResult;
 
 /// Bump when the kernel's output changes in a way the app version doesn't capture.
@@ -117,6 +117,11 @@ fn revisions(doc: &Document) -> String {
     let cuts = |op: &Op| matches!(op, Op::Hole { .. }) || op.bool_op().is_some_and(|b| matches!(b, BoolOp::Remove | BoolOp::Intersect));
     if doc.features.iter().any(|f| cuts(&f.op)) {
         out += "\ncuts 1";
+    }
+    // 1: a draft angle works on symmetric and through-all extrudes, and is an error where it can't
+    let drafted = |op: &Op| matches!(op, Op::Extrude { draft, end, second, .. } if !matches!(draft.trim(), "0" | "0.0" | "") && (*second || !matches!(end, EndType::Blind | EndType::UpToNext | EndType::UpToVertex)));
+    if doc.features.iter().any(|f| drafted(&f.op)) {
+        out += "\ndraft 1";
     }
     out
 }
@@ -529,7 +534,7 @@ mod tests {
             d.insert("Feature 1".into(), serde_json::from_value(v).unwrap());
             d
         };
-        let same = [with("extrude", &[]), with("revolve", &[]), with("fillet", &[]), with("linearPattern", &[])];
+        let same = [with("extrude", &[]), with("revolve", &[]), with("extrude", &[("draft", "3".into())]), with("extrude", &[("end", "symmetric".into())]), with("fillet", &[]), with("linearPattern", &[])];
         for d in same {
             assert_eq!(key(&d, String::new), old(&d), "{:?}", d.features[0].op);
         }
@@ -537,6 +542,8 @@ mod tests {
             with("extrude", &[("op", "remove".into())]),
             with("revolve", &[("op", "intersect".into())]),
             with("hole", &[]),
+            with("extrude", &[("draft", "3".into()), ("end", "symmetric".into())]),
+            with("extrude", &[("draft", "3".into()), ("second", true.into())]),
         ];
         for d in changed {
             assert_ne!(key(&d, String::new), old(&d), "{:?}", d.features[0].op);

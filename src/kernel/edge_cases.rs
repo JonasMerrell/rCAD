@@ -353,3 +353,65 @@ fn the_largest_piece_of_a_cut_part_keeps_its_id() {
         }
     }
 }
+
+/// A draft angle was left out without a word on symmetric, through-all, up-to-face and two-direction extrudes.
+#[test]
+fn draft_on_every_extrude_that_can_have_it() {
+    let a = 5f64.to_radians().tan();
+    // a square of side `w` tapering in over `h`
+    let frustum = |w: f64, h: f64| {
+        let e = w - 2.0 * h * a;
+        h / 3.0 * (w * w + e * e + w * e)
+    };
+    let boss = |params: Value| {
+        let mut doc = Document::default();
+        let s = sketch(&mut doc, top(), &[[0.0, 0.0, 20.0, 20.0]], &[]);
+        let mut p = json!({"profiles": [region(s, 10.0, 10.0)], "op": "new", "draft": "5", "depth": "10"});
+        params.as_object().unwrap().iter().for_each(|(k, v)| p[k] = v.clone());
+        add(&mut doc, "extrude", p);
+        build(&doc)
+    };
+    // blind, as before
+    near(volumes(&boss(json!({})))[0], frustum(20.0, 10.0));
+    // symmetric: in from the sketch both ways
+    let r = boss(json!({"end": "symmetric"}));
+    assert_eq!(last_error(&r), None);
+    near(volumes(&r)[0], 2.0 * frustum(20.0, 5.0));
+    assert!(r.issues.is_empty(), "{:?}", r.issues);
+    // outwards, and not at all
+    near(volumes(&boss(json!({"end": "symmetric", "draft": "0"})))[0], 4000.0);
+    assert!(volumes(&boss(json!({"end": "symmetric", "draft": "-5"})))[0] > 4000.0);
+    // the ones that can't have it say so, and with no draft are as they were
+    let err = last_error(&boss(json!({"second": true, "depth2": "5"}))).unwrap();
+    assert!(err.contains("two directions") && err.contains("draft"), "{err}");
+    near(volumes(&boss(json!({"second": true, "depth2": "5", "draft": "0"})))[0], 6000.0);
+    let up = json!({"end": "up_to_face", "up_to": face([1.0, 1.0, 1.0], [0.0, 0.0, 1.0])});
+    let err = last_error(&boss(up)).unwrap();
+    assert!(err.contains("up to a face") && err.contains("draft"), "{err}");
+
+    // through all: a hole tapering from the top face of a 20 mm cube down, then from inside it (both ways)
+    let hole = |plane: Value, r: f64, draft: &str| {
+        let mut doc = cube();
+        let s = sketch(&mut doc, plane, &[], &[[10.0, 10.0, r]]);
+        add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "end": "through_all", "op": "remove", "draft": draft}));
+        build(&doc)
+    };
+    let cone = |r0: f64, h: f64| std::f64::consts::PI * h / 3.0 * (r0 * r0 + (r0 - h * a).powi(2) + r0 * (r0 - h * a));
+    let r = hole(face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0]), 5.0, "5");
+    assert_eq!(last_error(&r), None);
+    near(volumes(&r)[0], 8000.0 - cone(5.0, 20.0));
+    let mut doc = cube();
+    let p = add(&mut doc, "plane", json!({"base": top(), "offset": "8"}));
+    let s = sketch(&mut doc, json!({"kind": "feature_plane", "feature": p}), &[], &[[10.0, 10.0, 5.0]]);
+    add(&mut doc, "extrude", json!({"profiles": [region(s, 10.0, 10.0)], "end": "through_all", "op": "remove", "draft": "5"}));
+    let r = build(&doc);
+    assert_eq!(last_error(&r), None);
+    near(volumes(&r)[0], 8000.0 - cone(5.0 + 8.0 * a, 20.0));
+    // sides that meet on the way: an error, not a cone out of its own tip
+    for draft in ["20", "60"] {
+        let r = hole(face([10.0, 10.0, 20.0], [0.0, 0.0, 1.0]), 5.0, draft);
+        assert!(last_error(&r).unwrap().contains("sides meet"), "{:?}", r.features);
+        near(volumes(&r)[0], 8000.0);
+    }
+    assert!(last_error(&boss(json!({"end": "symmetric", "depth": "60", "draft": "45"}))).unwrap().contains("sides meet"));
+}

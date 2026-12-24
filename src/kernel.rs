@@ -607,6 +607,17 @@ impl<'a> Model<'a> {
         (hi - lo).length() + lo.abs().max(hi.abs()).length()
     }
 
+    /// How far the parts go from `o` along `n`, and a little further.
+    fn reach(&self, o: DVec3, n: DVec3) -> f64 {
+        let mut far = 0f64;
+        for b in &self.bodies {
+            let bb = opencascade::bounding_box::aabb(&b.shape);
+            let corner = DVec3::select(n.cmpge(DVec3::ZERO), bb.max(), bb.min());
+            far = far.max((corner - o).dot(n));
+        }
+        far * 1.001 + 0.1
+    }
+
     // ------------------------------------------------------------ booleans
 
     /// Combine new tool solids with the model according to `op`, remembering
@@ -764,29 +775,57 @@ impl<'a> Model<'a> {
                 }
                 let d2 = if *second { self.len(depth2)? } else { 0.0 };
                 let draft_a = self.ang(draft)?.to_radians();
+                let drafted = draft_a.abs() > 1e-9;
+                let two = *second && d2 > 0.0 && *end != EndType::Symmetric;
+                if drafted && (two || *end == EndType::UpToFace) {
+                    let what = if two { "in two directions" } else { "up to a face" };
+                    return Err(format!("an extrude {what} can't have a draft angle: set the draft to 0, or use another end type (a Draft feature can taper the sides afterwards)"));
+                }
                 // `both`: through all, in both directions
                 let build = |sign: f64, both: bool| -> R<Vec<Shape>> {
                     let mut tools = vec![];
                     for (face, fr) in &faces {
                         let n = fr.normal() * sign;
                         let fs = Shape::from(face);
+                        let o = DVec3::from(fr.origin);
+                        // `s`, made of the profile along `v`, with its sides tapered from the profile's plane on
+                        let taper = |s: &Shape, v: DVec3| -> R<Shape> {
+                            let sides: Vec<Face> = unique_faces(s).into_iter().filter(|f| face_geom(f).normal.dot(v).abs() < 1e-6).collect();
+                            occ::draft(s, &sides, v, draft_a, o, v)
+                        };
+                        // the same checked, `ahead` (and `behind`) being how far it goes: OpenCascade takes a cone past its tip and
+                        // out the other side for a good part
+                        let taper_checked = |s: &Shape, v: DVec3, ahead: f64, behind: f64| -> R<Shape> {
+                            const HINT: &str = "the sides meet before the end with this draft angle: use a smaller one, or a shorter depth";
+                            let t = draft_a.tan();
+                            if taper_closes(face, ahead * t) || (behind > 0.0 && taper_closes(face, -behind * t)) {
+                                return Err(HINT.into());
+                            }
+                            occ::checked(taper(s, v).map_err(|e| format!("{e} ({HINT}?)"))?, "the draft", " (angle too large?)")
+                        };
                         let solid = match end {
+                            // tapered from the profile both ways
+                            EndType::Symmetric if drafted => {
+                                let half = d / 2.0;
+                                occ::fuse(&taper_checked(&occ::prism(&fs, n * half)?, n, half, 0.0)?, &taper_checked(&occ::prism(&fs, -n * half)?, -n, half, 0.0)?)?
+                            }
                             EndType::Symmetric => occ::prism(&occ::translate(&fs, -n * (d / 2.0))?, n * d)?,
+                            // a cut only as far as there are parts: tapering, the sides of a much longer one would meet
+                            EndType::ThroughAll if drafted => {
+                                let cut = matches!(op, BoolOp::Remove | BoolOp::Intersect);
+                                let ahead = if cut { self.reach(o, n) } else { d };
+                                let behind = if both { self.reach(o, -n) } else { 0.0 };
+                                let base = if both { occ::translate(&fs, -n * behind)? } else { dup(&fs) };
+                                taper_checked(&occ::prism(&base, n * (ahead + behind))?, n, ahead, behind)?
+                            }
                             _ if both => occ::prism(&occ::translate(&fs, -n * d)?, n * (2.0 * d))?,
                             _ => {
                                 let mut s = occ::prism(&fs, n * d)?;
                                 if *second && d2 > 0.0 {
                                     s = occ::fuse(&s, &occ::prism(&fs, -n * d2)?)?;
                                 }
-                                s
+                                if drafted { taper(&s, n)? } else { s }
                             }
-                        };
-                        // tapered sides
-                        let solid = if draft_a.abs() > 1e-9 && matches!(end, EndType::Blind | EndType::UpToNext | EndType::UpToVertex) && !*second {
-                            let sides: Vec<Face> = unique_faces(&solid).into_iter().filter(|f| face_geom(f).normal.dot(n).abs() < 1e-6).collect();
-                            occ::draft(&solid, &sides, n, draft_a, DVec3::from(fr.origin), n)?
-                        } else {
-                            solid
                         };
                         let solid = if *end == EndType::UpToFace {
                             let r = up_to.as_ref().ok_or("select the face to extrude up to")?;
@@ -3168,6 +3207,20 @@ fn join_touching(shapes: Vec<Shape>) -> R<Vec<Shape>> {
         out.extend(solids);
     }
     Ok(out)
+}
+
+/// Whether a profile drawn in by `d` all round (out, when negative) is no longer the same shape: gone, in
+/// pieces, or with a hole closed or run into its edge. Sides tapered that far have met.
+fn taper_closes(profile: &Face, d: f64) -> bool {
+    let holes = hole_wires(profile).len();
+    match occ::offset2d(&Shape::from(profile), -d, true) {
+        Ok(s) => {
+            let f = unique_faces(&s);
+            f.len() != 1 || hole_wires(&f[0]).len() != holes
+        }
+        // (profiles it can't offset: the solid itself is checked)
+        Err(_) => false,
+    }
 }
 
 /// Pieces this close to the largest one's volume count as just as large (see `main_piece`).
