@@ -771,6 +771,10 @@ fn save_prompt(app: &mut App, ctx: &egui::Context, p: Pending) {
     }
 }
 
+fn replaces(p: &Path) -> String {
+    format!("{} is there already: press Save again to replace it", p.display())
+}
+
 fn path_prompt(app: &mut App, ctx: &egui::Context) {
     let Some(pr) = app.session.prompt.as_mut() else { return };
     let mut accept = false;
@@ -881,6 +885,9 @@ fn path_prompt(app: &mut App, ctx: &egui::Context) {
         Some(format!("There is no file {}", p.display()))
     } else if pr.save && !p.parent().map(|d| d.as_os_str().is_empty() || d.is_dir()).unwrap_or(true) {
         Some(format!("There is no folder {}", p.parent().unwrap().display()))
+    } else if pr.save && p.exists() && pr.error.as_ref() != Some(&replaces(&p)) {
+        // the system's file dialogs ask before replacing a file; so does this one
+        Some(replaces(&p))
     } else {
         None
     };
