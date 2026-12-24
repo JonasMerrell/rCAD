@@ -4068,7 +4068,7 @@ mod tests {
         // as verify_gcode reads the posted program back: the problem is on the line that makes that move
         let origin = work_origin(&c, &part);
         let g = crate::cam_post::gcode(&c, &paths, origin, part.hi.z + c.clearance);
-        let (read, lines) = crate::cam_verify::parse_lines(&g, &c, origin, part.hi.z + c.clearance + 25.0).unwrap();
+        let crate::cam_verify::Read { paths: read, lines, .. } = crate::cam_verify::parse_lines(&g, &c, origin, part.hi.z + c.clearance + 25.0).unwrap();
         assert_eq!(lines.len(), read.iter().map(|p| p.moves.len()).sum::<usize>());
         let mut sim = crate::cam_sim::Sim::new(&c, &part, stock_box(&c, &part), &read, 400);
         sim.run_to(usize::MAX, usize::MAX);
