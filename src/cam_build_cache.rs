@@ -41,7 +41,7 @@ pub struct Fnv(u64);
 impl Default for Fnv {
     fn default() -> Fnv {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
-        std::hash::Hasher::write(&mut h, format!("rcad {} cam build {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
+        std::hash::Hasher::write(&mut h, format!("rcad {} cam build, without needles {FORMAT}\n", env!("CARGO_PKG_VERSION")).as_bytes());
         h
     }
 }

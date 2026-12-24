@@ -336,7 +336,7 @@ fn clean(s: Shapes) -> Shapes {
     for sh in s {
         let mut cs: Vec<Contour> = vec![];
         for (i, c) in sh.into_iter().enumerate() {
-            let c = simplify(&c, 0.001);
+            let c = simplify(&without_needles(c), 0.001);
             if c.len() < 3 || area(&c).abs() < 1e-6 {
                 if i == 0 {
                     break;
@@ -359,6 +359,25 @@ pub fn area(c: &[P2]) -> f64 {
 
 pub fn shapes_area(s: &Shapes) -> f64 {
     s.iter().flat_map(|sh| sh.iter()).map(|c| area(c)).sum()
+}
+
+/// Without the spikes no wider than a hair that shrinking a shape can leave: at a point on a (nearly) straight side
+/// the outline runs out by the whole offset, to the edge it was shrunk from, and straight back. Grown again such a
+/// spike is a half disc sticking out of the shape, and a tool following it cuts that far into the part.
+fn without_needles(mut c: Contour) -> Contour {
+    loop {
+        let n = c.len();
+        if n < 4 {
+            return c;
+        }
+        let needle = |i: usize| {
+            let b = DVec2::from(c[i]);
+            let (u, v) = (DVec2::from(c[(i + n - 1) % n]) - b, DVec2::from(c[(i + 1) % n]) - b);
+            u.dot(v) > 0.0 && u.perp_dot(v).abs() < 1e-3 * u.length().max(v.length())
+        };
+        let Some(i) = (0..n).find(|i| needle(*i)) else { return c };
+        c.remove(i);
+    }
 }
 
 /// Remove points closer than `tol` to the line through their neighbours (closed contour).
@@ -1024,6 +1043,21 @@ pub fn fixture_boxes(cam: &Cam, part: &Part, origin: DVec3) -> Vec<(String, DVec
     v
 }
 
+/// Where the tool's centre can't be at height `z` beside the fixtures: where `avoid_fixtures` would lift it over
+/// them, and a little more.
+pub(crate) fn fixture_keep_out(ctx: &Ctx, tool: &Tool, z: f64) -> Shapes {
+    let mut v = vec![];
+    for (_, lo, hi) in fixture_boxes(ctx.cam, ctx.part(), ctx.origin) {
+        for (r, z0) in crate::cam_sim::tool_body(tool) {
+            if z < hi.z - z0 + ctx.cam.fixture_lift() {
+                let m = DVec3::splat(r + 1.05);
+                v.extend(flat(&rect(lo - m, hi + m)));
+            }
+        }
+    }
+    union_all(&v)
+}
+
 /// Lift the toolpath over the fixtures: wherever the tool (`r` plus a 1 mm margin) would pass over one lower
 /// than `retract` above its top, it goes up there, across, and back down. Returns how many times it lifts.
 fn avoid_fixtures(moves: Vec<Move>, boxes: &[(String, DVec3, DVec3)], r: f64, retract: f64, start: DVec3) -> (Vec<Move>, usize) {
@@ -1193,7 +1227,7 @@ pub fn forget_paths() {
 fn disk_key(what: &str, key: u64) -> u64 {
     use std::hash::Hasher;
     let mut h = crate::cam_build_cache::Fnv::default();
-    h.write(format!("rcad {} cam op {what} 2\n", env!("CARGO_PKG_VERSION")).as_bytes());
+    h.write(format!("rcad {} cam op {what} 3\n", env!("CARGO_PKG_VERSION")).as_bytes());
     h.write_u64(key);
     h.finish()
 }
