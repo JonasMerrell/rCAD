@@ -126,6 +126,31 @@ fn every_listed_face_ref_can_be_used() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_save_that_fails_keeps_the_file() {
+    let mut m = Mcp::start("save");
+    m.block(json!(true));
+    m.ok("save_document", json!({"path": "part.json"}));
+    let before = std::fs::read(m.dir.join("part.json")).unwrap();
+    // no file may grow past 1 KB: what a full disk does to the write
+    let script = json!([
+        {"tool": "open_document", "args": {"path": "part.json"}},
+        {"tool": "set_variable", "args": {"name": "x", "expr": "1"}},
+        {"tool": "save_document", "args": {}}
+    ]);
+    std::fs::write(m.dir.join("s.json"), script.to_string()).unwrap();
+    let o = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" run s.json | cat", &exe()])
+        .current_dir(&m.dir)
+        .env("XDG_CONFIG_HOME", m.dir.join("config"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.lines().last().unwrap_or("").contains("error"), "the save should have failed: {out}");
+    assert!(std::fs::read(m.dir.join("part.json")).unwrap() == before, "the document was damaged");
+}
+
 #[test]
 fn a_plugin_without_permissions_reaches_nothing_through_a_batch() {
     let mut m = Mcp::start("grants");

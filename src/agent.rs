@@ -503,7 +503,9 @@ impl Session {
                 self.sync();
                 #[cfg(feature = "cam")]
                 self.ws.refresh_machines();
-                write_out(&path, self.ws.to_json())?;
+                // all of it or nothing: a save that fails (a full disk) leaves the file as it was
+                make_parent(&path)?;
+                crate::session::write_atomic(std::path::Path::new(&path), self.ws.to_json().as_bytes()).map_err(|e| format!("can't write {path}: {e}"))?;
                 if self.path.as_deref() != Some(path.as_str()) {
                     self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));
                     #[cfg(feature = "cam")]
