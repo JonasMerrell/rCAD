@@ -1873,8 +1873,10 @@ pub fn fill_zones(pcb: &Pcb, nl: &Netlist, pads: &[WPad]) -> Vec<Fill> {
         for &k in &order[..oi] {
             let other = &b.zones[k];
             if other.layer == z.layer && other.net != z.net {
+                // the larger of the two pours' clearances, as between any two nets
+                let c = zc.max(if other.clearance > 0.0 { other.clearance } else { clear(&other.net) });
                 for piece in &fills[k] {
-                    let grown = crate::cam_paths::offset(&vec![piece.clone()], zc);
+                    let grown = crate::cam_paths::offset(&vec![piece.clone()], c);
                     obstacles.extend(grown.into_iter().flatten());
                 }
             }
@@ -2732,6 +2734,34 @@ pub(crate) mod tests {
         let pads = p.pads(&nl);
         let issues = drc(&p, &nl, &pads, &[]);
         assert!(!issues.iter().any(|i| i.rule == "clearance" || i.rule == "short"), "{issues:?}");
+    }
+
+    #[test]
+    fn pours_keep_the_larger_class_clearance_between_them() {
+        // a pour of a mains net inside a ground pour: 3 mm apart whichever is filled first
+        let mut p = led_board();
+        p.board.rules.classes.push(NetClass { name: "HV".into(), nets: vec!["VCC".into()], clearance: 3.0, ..Default::default() });
+        let hv = vec![[20.0, 4.0], [32.0, 4.0], [32.0, 14.0], [20.0, 14.0]];
+        // a via of each net for the pours to join
+        p.board.vias.push(Via::new([26.0, 9.0], 0.6, 0.3, "VCC"));
+        p.board.vias.push(Via::new([40.0, 28.0], 0.6, 0.3, "GND"));
+        p.board.zones.push(Zone { net: "GND".into(), layer: Layer::Bottom, outline: p.board.outline.clone(), ..Default::default() });
+        p.board.zones.push(Zone { net: "VCC".into(), layer: Layer::Bottom, outline: hv, ..Default::default() });
+        let nl = p.netlist();
+        let pads = p.pads(&nl);
+        let fills = fill_zones(&p, &nl, &pads);
+        assert!(!fills[0].is_empty() && !fills[1].is_empty(), "{fills:?}");
+        let gap = |a: &Fill, b: &Fill| {
+            let mut m = f64::INFINITY;
+            for q in a.iter().flatten().flatten() {
+                for c in b.iter().flatten() {
+                    m = m.min(outline_dist(c, *q));
+                }
+            }
+            m
+        };
+        let g = gap(&fills[0], &fills[1]).min(gap(&fills[1], &fills[0]));
+        assert!(g > 2.95, "{g}");
     }
 
     #[test]
