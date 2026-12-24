@@ -108,6 +108,8 @@ mod fea;
 #[cfg(feature = "fea")]
 mod fea_adv;
 #[cfg(feature = "fea")]
+mod fea_contact;
+#[cfg(feature = "fea")]
 mod fea_mesh;
 #[cfg(feature = "fea")]
 mod fea_print;
