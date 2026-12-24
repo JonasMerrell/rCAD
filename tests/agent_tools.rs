@@ -224,3 +224,44 @@ fn a_plugin_command_that_fails_changes_nothing() {
     assert_eq!(v["features"].as_array().unwrap().len(), 2);
     assert!(!v["variables"].to_string().contains("left"), "{}", v["variables"]);
 }
+
+#[test]
+fn a_plugin_script_cannot_hang() {
+    let mut m = Mcp::start("spin");
+    m.install("spin", COMMAND, &[("go.rhai", "loop {}")]);
+    let e = m.err("plugin_run", json!({"plugin": "spin", "command": "Go"}));
+    assert!(e.contains("without finishing"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_program_that_does_not_answer_is_stopped() {
+    let mut m = Mcp::start("proc");
+    let proc = "permissions = [\"process\"]\n[process]\ncommand = [\"sh\", \"main.sh\"]\n";
+    let alive = |pid: &Path| {
+        let pid = std::fs::read_to_string(pid).unwrap().trim().to_string();
+        Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success()
+    };
+    // never shakes hands (its own child would stay behind)
+    let mute = "sleep 300 &\necho $! > child.pid\nwait\n";
+    let (v, failed) = m.plugin("mute", proc, &[("main.sh", mute)], true);
+    assert!(failed && v.to_string().contains("no answer"), "{v}");
+    let pid = m.dir.join("config/cad-rust-app/plugins/mute/child.pid");
+    let t = Instant::now();
+    while alive(&pid) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(&pid), "the plugin's program is still running");
+    // asks for more than a pipe holds and never reads it
+    let deaf = r#"read init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocol":"rcad-plugin/1","plugin":{"name":"d","version":"1"},"capabilities":{"commands":[{"name":"Go"}]}}}'
+read initialized
+read run
+for i in 1 2 3 4; do echo "{\"jsonrpc\":\"2.0\",\"id\":\"q$i\",\"method\":\"tools/list\"}"; done
+sleep 300
+"#;
+    let (v, failed) = m.plugin("deaf", proc, &[("main.sh", deaf)], true);
+    assert!(!failed, "{v}");
+    let e = m.err("plugin_run", json!({"plugin": "deaf", "command": "Go"}));
+    assert!(e.contains("no answer within 2 s"), "{e}");
+}

@@ -1110,6 +1110,20 @@ fn command_engine(log: std::rc::Rc<std::cell::RefCell<Vec<String>>>, g: Grants) 
     }
     e.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     e.set_max_operations(0);
+    // a loop that never ends would hang the MCP server (or the editor's worker) for good. Only the
+    // script's own time counts: a tool, a download or the agent between two looks is one long gap
+    let limit = crate::plugin_proc::timeout();
+    let state = std::cell::Cell::new((std::time::Instant::now(), std::time::Duration::ZERO));
+    e.on_progress(move |n| {
+        if n % 1000 != 0 {
+            return None;
+        }
+        let (last, own) = state.get();
+        let now = std::time::Instant::now();
+        let own = own + (now - last).min(std::time::Duration::from_millis(50));
+        state.set((now, own));
+        (own > limit).then(|| format!("the script ran for {} s without finishing", limit.as_secs()).into())
+    });
     e
 }
 
@@ -1213,7 +1227,11 @@ fn run_with_doc(
     let session = doc.into_session();
     let r = match r {
         Ok(Ok(v)) => Ok((v, log.borrow().clone())),
-        Ok(Err(err)) => Err(format!("{what}: {err}")),
+        Ok(Err(err)) => Err(match err.unwrap_inner() {
+            // stopped by the time limit, which says why
+            rhai::EvalAltResult::ErrorTerminated(why, _) => format!("{what}: {why}"),
+            _ => format!("{what}: {err}"),
+        }),
         Err(_) => Err(format!("{what}: crashed (an internal error)")),
     };
     (session, r)
