@@ -48,7 +48,8 @@ use std::time::SystemTime;
 
 use base64::Engine;
 use serde_json::{Value, json};
-use tiny_http::{Header, Method, Request, Response};
+
+use crate::serve_http::{Http, Payload, Request, Response};
 
 /// Folders never searched for documents.
 const SKIP_DIRS: [&str; 4] = ["target", "node_modules", "__pycache__", "rcad-scan"];
@@ -64,8 +65,6 @@ const MOVES_FILE: &str = ".rcad-moves.json";
 const MACHINES_DIR: &str = ".rcad-machines";
 /// Biggest upload: a document carries its imported STEP and mesh files inside it.
 const MAX_UPLOAD: usize = 512 << 20;
-/// Requests handled at once (long downloads don't hold up the rest).
-const WORKERS: usize = 8;
 
 pub struct Server {
     pub roots: Vec<PathBuf>,
@@ -153,7 +152,7 @@ pub fn main(args: &[String]) -> i32 {
     let exe = git_sync.then(|| std::env::current_exe().ok()).flatten();
     let server = Arc::new(Server::new(roots, token, exe));
     let addr = format!("{bind}:{port}");
-    let http = match tiny_http::Server::http(&addr) {
+    let http = match Http::bind(&addr) {
         Ok(h) => Arc::new(h),
         Err(e) => {
             eprintln!("can't listen on {addr}: {e}");
@@ -165,21 +164,10 @@ pub fn main(args: &[String]) -> i32 {
     0
 }
 
-/// Serve requests from `http` until it is closed.
-pub fn run(server: Arc<Server>, http: Arc<tiny_http::Server>) {
-    let workers: Vec<_> = (0..WORKERS)
-        .map(|_| {
-            let (s, h) = (server.clone(), http.clone());
-            std::thread::spawn(move || {
-                while let Ok(rq) = h.recv() {
-                    s.handle(rq);
-                }
-            })
-        })
-        .collect();
-    for w in workers {
-        let _ = w.join();
-    }
+/// Serve requests from `http` until it is stopped.
+pub fn run(server: Arc<Server>, http: Arc<Http>) {
+    let s = server.clone();
+    http.run(Arc::new(move |rq| respond(server.handle(rq))), Arc::new(move |rq| s.authed(rq)));
 }
 
 fn home() -> PathBuf {
@@ -421,14 +409,6 @@ fn ok(v: Value) -> Res {
     (200, Body::Json(v))
 }
 
-fn header(k: &str, v: &str) -> Header {
-    Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header")
-}
-
-fn get_header<'a>(rq: &'a Request, name: &'static str) -> Option<&'a str> {
-    rq.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
-}
-
 /// Compare a token without stopping at the first difference.
 fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -476,27 +456,28 @@ impl Server {
         Server { roots, token, host: host_name(), exe, write_lock: Mutex::new(()), hashes: Mutex::new(HashMap::new()), moves: Mutex::new(moves) }
     }
 
-    fn handle(&self, mut rq: Request) {
-        let url = rq.url().to_string();
-        let path = url.split('?').next().unwrap_or("").to_string();
+    fn authed(&self, rq: &Request) -> bool {
+        rq.header("Authorization").and_then(|a| a.strip_prefix("Bearer ")).is_some_and(|t| same_secret(t.trim(), &self.token))
+    }
+
+    fn handle(&self, rq: &mut Request) -> Res {
+        if !self.authed(rq) {
+            return err(401, "bad or missing token");
+        }
+        let url = rq.url.clone();
+        let path = url.split('?').next().unwrap_or("");
         let parts: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(percent_decode).collect();
-        let authed = get_header(&rq, "Authorization").and_then(|a| a.strip_prefix("Bearer ")).is_some_and(|t| same_secret(t.trim(), &self.token));
-        let res = if !authed {
-            err(401, "bad or missing token")
-        } else {
-            let p: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
-            let q = query(&url);
-            match rq.method().clone() {
-                Method::Get => self.get(&rq, &p, &q),
-                Method::Post => {
-                    let body = read_body(&mut rq, 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(json!({}));
-                    self.post(&p, &body)
-                }
-                Method::Put => self.put(&mut rq, &p, &q),
-                _ => err(405, "method not allowed"),
+        let p: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+        let q = query(&url);
+        match rq.method.as_str() {
+            "GET" => self.get(rq, &p, &q),
+            "POST" => {
+                let body = rq.body(1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(json!({}));
+                self.post(&p, &body)
             }
-        };
-        respond(rq, res);
+            "PUT" => self.put(rq, &p, &q),
+            _ => err(405, "method not allowed"),
+        }
     }
 
     fn get(&self, rq: &Request, p: &[&str], _q: &HashMap<String, String>) -> Res {
@@ -574,7 +555,7 @@ impl Server {
             return err(if n > 0 { 413 } else { 411 }, "bad size");
         }
         let copy = q.get("copy").cloned();
-        let want = if get_header(rq, "If-None-Match").map(|v| v.trim()) == Some("*") { Some(String::new()) } else { get_header(rq, "If-Match").map(bare_tag) };
+        let want = if rq.header("If-None-Match").map(|v| v.trim()) == Some("*") { Some(String::new()) } else { rq.header("If-Match").map(bare_tag) };
         if want.is_none() && copy.is_none() {
             return err(428, "say which copy this replaces (If-Match) or that it is new (If-None-Match: *)");
         }
@@ -586,12 +567,12 @@ impl Server {
                 None => return err(400, "that file can't be written"),
             },
         };
-        let bytes = match read_body(rq, MAX_UPLOAD) {
+        let bytes = match rq.body(MAX_UPLOAD) {
             Ok(b) if b.len() == n => b,
             Ok(b) => return err(400, format!("short body {}/{n}", b.len())),
             Err(e) => return err(400, e),
         };
-        let who = get_header(rq, "X-Rcad-Client").unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || " ._-".contains(*c)).take(40).collect::<String>();
+        let who = rq.header("X-Rcad-Client").unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || " ._-".contains(*c)).take(40).collect::<String>();
         if let Some(name) = copy {
             if side.is_some() {
                 return err(400, "only a document can be saved as a copy");
@@ -1177,7 +1158,7 @@ impl Server {
         if !crate::cache_sync::is_entry(rel) {
             return err(400, "that file can't be written");
         }
-        if get_header(rq, "If-None-Match").map(|v| v.trim()) != Some("*") {
+        if rq.header("If-None-Match").map(|v| v.trim()) != Some("*") {
             return err(428, "cache entries are only ever added (If-None-Match: *)");
         }
         let n = rq.body_length().unwrap_or(0);
@@ -1190,7 +1171,7 @@ impl Server {
         if target.exists() {
             return (412, Body::Json(json!({"error": "that entry is here already"})));
         }
-        let bytes = match read_body(rq, n) {
+        let bytes = match rq.body(n) {
             Ok(b) if b.len() == n => b,
             Ok(b) => return err(400, format!("short body {}/{n}", b.len())),
             Err(e) => return err(400, e),
@@ -1285,13 +1266,13 @@ impl Server {
     #[cfg(feature = "cam")]
     fn put_machine(&self, rq: &mut Request, id: &str) -> Res {
         let Some(target) = self.machine_file(id) else { return err(400, "that can't be a machine id") };
-        let want = if get_header(rq, "If-None-Match").map(|v| v.trim()) == Some("*") { Some(String::new()) } else { get_header(rq, "If-Match").map(bare_tag) };
+        let want = if rq.header("If-None-Match").map(|v| v.trim()) == Some("*") { Some(String::new()) } else { rq.header("If-Match").map(bare_tag) };
         let Some(want) = want else { return err(428, "say which copy this replaces (If-Match) or that it is new (If-None-Match: *)") };
         let n = rq.body_length().unwrap_or(0);
         if n == 0 || n as u64 > crate::machine_file::MAX_PACKAGE {
             return err(if n > 0 { 413 } else { 411 }, "bad size");
         }
-        let bytes = match read_body(rq, crate::machine_file::MAX_PACKAGE as usize) {
+        let bytes = match rq.body(crate::machine_file::MAX_PACKAGE as usize) {
             Ok(b) => b,
             Err(e) => return err(400, e),
         };
@@ -1321,45 +1302,28 @@ impl Server {
     fn send_tagged(&self, rq: &Request, p: PathBuf) -> Res {
         let Some(tag) = self.etag(&p) else { return err(404, "no such file") };
         let modified = std::fs::metadata(&p).map(|m| mtime_secs(&m)).unwrap_or(0);
-        if get_header(rq, "If-None-Match").map(bare_tag).as_deref() == Some(tag.as_str()) {
+        if rq.header("If-None-Match").map(bare_tag).as_deref() == Some(tag.as_str()) {
             return (304, Body::NotModified(tag, modified));
         }
         (200, Body::File(p, tag))
     }
 }
 
-fn read_body(rq: &mut Request, max: usize) -> Result<Vec<u8>, String> {
-    let mut b = vec![];
-    rq.as_reader().take(max as u64 + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
-    if b.len() > max {
-        return Err("too big".into());
-    }
-    Ok(b)
-}
-
-fn respond(rq: Request, (code, body): Res) {
-    let r = match body {
-        Body::Json(v) => rq.respond(Response::from_string(v.to_string()).with_status_code(code).with_header(header("Content-Type", "application/json"))),
-        Body::NotModified(tag, modified) => {
-            rq.respond(Response::empty(304).with_header(header("ETag", &format!("\"{tag}\""))).with_header(header("X-Rcad-Modified", &modified.to_string())))
-        }
+fn respond((code, body): Res) -> Response {
+    let json = |code: u16, v: Value| Response { code, headers: vec![("Content-Type", "application/json".into())], body: Payload::Bytes(v.to_string().into_bytes()) };
+    let tagged = |tag: &str, modified: u64| vec![("ETag", format!("\"{tag}\"")), ("X-Rcad-Modified", modified.to_string())];
+    match body {
+        Body::Json(v) => json(code, v),
+        Body::NotModified(tag, modified) => Response { code: 304, headers: tagged(&tag, modified), body: Payload::None },
         Body::File(p, tag) => match std::fs::File::open(&p) {
             Ok(f) => {
                 let modified = f.metadata().map(|m| mtime_secs(&m)).unwrap_or(0);
-                let ctype = if p.extension().is_some_and(|e| e == "json") { "application/json" } else { "application/octet-stream" };
-                rq.respond(
-                    Response::from_file(f)
-                        .with_status_code(code)
-                        .with_header(header("Content-Type", ctype))
-                        .with_header(header("ETag", &format!("\"{tag}\"")))
-                        .with_header(header("X-Rcad-Modified", &modified.to_string())),
-                )
+                let mut headers = tagged(&tag, modified);
+                headers.push(("Content-Type", if p.extension().is_some_and(|e| e == "json") { "application/json" } else { "application/octet-stream" }.into()));
+                Response { code, headers, body: Payload::File(f) }
             }
-            Err(_) => rq.respond(Response::from_string(json!({"error": "no such file"}).to_string()).with_status_code(404)),
+            Err(_) => json(404, json!({"error": "no such file"})),
         },
-    };
-    if let Err(e) = r {
-        log::debug!("response not sent: {e}");
     }
 }
 
@@ -1371,12 +1335,12 @@ mod tests {
     struct Running {
         dir: PathBuf,
         url: String,
-        http: Arc<tiny_http::Server>,
+        http: Arc<Http>,
     }
 
     impl Drop for Running {
         fn drop(&mut self) {
-            self.http.unblock();
+            self.http.stop();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -1388,8 +1352,8 @@ mod tests {
         std::fs::create_dir_all(root.join("bracket")).unwrap();
         std::fs::write(root.join("bracket/bracket.json"), crate::workspace::Workspace::default().to_json()).unwrap();
         std::fs::write(root.join("bracket/notes.json"), "{\"not\": \"a document\"}").unwrap();
-        let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-        let url = format!("http://{}", http.server_addr().to_ip().unwrap());
+        let http = Arc::new(Http::bind("127.0.0.1:0").unwrap());
+        let url = format!("http://{}", http.addr().unwrap());
         let server = Arc::new(Server::new(vec![root], "secret".into(), None));
         let h = http.clone();
         std::thread::spawn(move || run(server, h));
@@ -1478,6 +1442,62 @@ mod tests {
         let r = start("token");
         let e = Client::connect(&Paired { urls: vec![r.url.clone()], token: "nope".into(), host: String::new() }).err().unwrap();
         assert!(e.contains("token"), "{e}");
+    }
+
+    /// Clients without the token can neither hold the server up nor bring it down.
+    #[test]
+    fn half_sent_and_oversized_requests_hold_nobody_up() {
+        use std::net::TcpStream;
+        let r = start("slow");
+        let addr = r.url.trim_start_matches("http://").to_string();
+        let ask = |text: &str| {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            s.write_all(text.as_bytes()).unwrap();
+            s
+        };
+        let status = |mut s: TcpStream| {
+            let mut b = [0u8; 12];
+            s.read_exact(&mut b).map(|_| String::from_utf8_lossy(&b[9..]).into_owned()).unwrap_or_else(|e| e.to_string())
+        };
+        // uploads that never come, heads that never end
+        let _held: Vec<TcpStream> = (0..40)
+            .flat_map(|_| [ask("PUT /api/doc/0-YQ/content HTTP/1.1\r\nContent-Length: 5000\r\n\r\nx"), ask("GET /api/ping HTTP/1.1\r\nX: "), ask("")])
+            .collect();
+        assert_eq!(client(&r).documents().unwrap().len(), 1);
+        // bodies of impossible size, refused without making room for them
+        for n in ["100000000000000", "18446744073709551615", "99999999999999999999999", "-1", "1, 2"] {
+            let s = status(ask(&format!("PUT /x HTTP/1.1\r\nContent-Length: {n}\r\n\r\nx")));
+            assert!(s == "401" || s == "400", "{n}: {s}");
+        }
+        let auth = "Authorization: Bearer secret\r\n";
+        let id = make_id(0, "bracket/bracket.json");
+        assert_eq!(status(ask(&format!("PUT /api/doc/{id}/content HTTP/1.1\r\n{auth}If-Match: *\r\nContent-Length: 100000000000000\r\n\r\nx"))), "413");
+        assert_eq!(status(ask(&format!("POST /api/folders HTTP/1.1\r\n{auth}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))), "411");
+        assert_eq!(status(ask("nonsense\r\n\r\n")), "400");
+        // two requests in one go are answered in turn, on one connection
+        let mut s = ask(&format!("GET /api/ping HTTP/1.1\r\n{auth}\r\nGET /api/nope HTTP/1.1\r\n{auth}Connection: close\r\n\r\n"));
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap();
+        assert!(all.starts_with("HTTP/1.1 200") && all.contains("HTTP/1.1 404"), "{all}");
+        assert_eq!(client(&r).documents().unwrap().len(), 1);
+    }
+
+    /// A refused upload gets its answer, however big it is: the save's 412 isn't lost to a reset.
+    #[test]
+    fn a_big_refused_upload_still_gets_the_answer() {
+        let r = start("refused");
+        let c = client(&r);
+        let id = make_id(0, "bracket/bracket.json");
+        let mut ws = crate::workspace::Workspace::default();
+        ws.studios[0].name = "x".repeat(20 << 20);
+        let big = ws.to_json();
+        let (_, tag) = c.content(&id, None).unwrap().unwrap();
+        assert!(matches!(c.put(&id, None, big.as_bytes(), "0000"), Err(SaveError::Stale(Some(t))) if t == tag));
+        // refused before its body is read
+        assert!(matches!(c.put(&make_id(0, "gone/gone.json"), None, big.as_bytes(), &tag), Err(SaveError::Other(e)) if e.contains("no such document")));
+        let now = c.put(&id, None, big.as_bytes(), &tag).unwrap();
+        assert_eq!(c.content(&id, None).unwrap().unwrap(), (big.into_bytes(), now));
     }
 
     #[test]

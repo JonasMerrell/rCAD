@@ -230,6 +230,7 @@ mod sketch;
 mod sketch_import;
 mod sketch_infer;
 mod serve;
+mod serve_http;
 mod session;
 mod sketcher;
 mod stdparts;
