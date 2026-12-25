@@ -21,6 +21,8 @@ pub enum Tool {
     Select,
     Point,
     Line,
+    /// A line drawn out from its midpoint: click the centre, then an end.
+    CenterLine,
     Rect,
     CenterRect,
     Circle,
@@ -48,6 +50,7 @@ pub const TOOLS: &[(Tool, &str, &str, Option<&str>)] = &[
     (Tool::Select, "select", "Select", Some("S")),
     (Tool::Point, "point", "Point", Some("P")),
     (Tool::Line, "line", "Line", Some("L")),
+    (Tool::CenterLine, "centerLine", "Center-point line", None),
     (Tool::Rect, "rect", "Rectangle", Some("R")),
     (Tool::CenterRect, "centerRect", "Center rectangle", None),
     (Tool::Circle, "circle", "Circle", Some("C")),
@@ -616,6 +619,7 @@ pub fn status_text(app: &App, s: &SketchSession) -> String {
         Tool::Point => "Click to place points",
         Tool::Line => "Click to place line points; Esc or right-click ends the chain. Hover a line to draw parallel or perpendicular to it; hold Shift to place freely",
         Tool::Rect => "Click two opposite corners",
+        Tool::CenterLine => "Click the midpoint, then an end; the line runs as far the other way. Hold Shift to place freely",
         Tool::CenterRect => "Click the centre, then a corner",
         Tool::Circle => "Click the centre, then a point on the circle",
         Tool::Arc => "Click the centre, the start, then the end (counter-clockwise)",
@@ -971,7 +975,7 @@ pub fn viewport_input(app: &mut App, ui: &Ui, resp: &egui::Response, rect: egui:
         }
     };
     // lines passed over can be referenced (parallel / perpendicular) by the next line drawn
-    if let (Tool::Line, Some(Sel::Curve(c))) = (tool, h) {
+    if let (Tool::Line | Tool::CenterLine, Some(Sel::Curve(c))) = (tool, h) {
         if matches!(app.sk().0.curve(c).map(|x| &x.geom), Some(Geom::Line { .. })) {
             let w = &mut app.sketch.as_mut().unwrap().woken;
             if w.first() != Some(&c) {
@@ -988,6 +992,20 @@ pub fn viewport_input(app: &mut App, ui: &Ui, resp: &egui::Response, rect: egui:
         let sess = app.sketch.as_ref().unwrap();
         let grid = sess.grid_snap.then(|| grid_step(app));
         let inf = sketch_infer::line_end(app.sk().0, a, raw, app.camera.wpp() as f64, grid, &sess.woken, &exclude);
+        snapped = inf.p;
+        guides = inf.align;
+        infer = inf.dir;
+    }
+    // a centre-point line locks the same way, about its centre
+    let centre = app.sketch.as_ref().unwrap().clicks.first().copied();
+    if let (Tool::CenterLine, Some(m), None | Some(Snap::Grid), false) = (tool, centre, snp, shift) {
+        let sess = app.sketch.as_ref().unwrap();
+        let grid = sess.grid_snap.then(|| grid_step(app));
+        let anchor = match FIRST_SNAP.with(|f| f.get()) {
+            Some(Snap::Point(id)) => Some(id),
+            _ => None,
+        };
+        let inf = sketch_infer::line_end_from(app.sk().0, m, anchor, raw, app.camera.wpp() as f64, grid, &sess.woken, &exclude);
         snapped = inf.p;
         guides = inf.align;
         infer = inf.dir;
@@ -1413,7 +1431,7 @@ fn typed_input(app: &mut App, ctx: &egui::Context) -> bool {
     let Some(sess) = app.sketch.as_ref() else { return false };
     let active = match sess.tool {
         Tool::Line => sess.chain.is_some(),
-        Tool::Rect | Tool::CenterRect | Tool::Circle => sess.clicks.len() == 1,
+        Tool::CenterLine | Tool::Rect | Tool::CenterRect | Tool::Circle => sess.clicks.len() == 1,
         _ => false,
     };
     if !active {
@@ -1521,6 +1539,26 @@ fn commit_typed(app: &mut App, text: &str) {
                 }
             } else {
                 app.sk_mut().constraints.push(length);
+            }
+            app.after_sketch_edit();
+        }
+        Tool::CenterLine => {
+            let Ok(len) = eval(text) else {
+                app.flash(format!("\"{text}\" is not a length"), ToastKind::Error);
+                return;
+            };
+            if len <= 0.0 {
+                return;
+            }
+            let m = sess.clicks[0];
+            let dir = (cursor - m).normalize_or(DVec2::X);
+            let infer = sess.infer;
+            let first = FIRST_SNAP.with(|f| f.get());
+            app.sketch.as_mut().unwrap().clicks.clear();
+            app.sk_checkpoint();
+            if let Some(l) = make_center_line(app, m, m + dir * len / 2.0, first, None, infer, construction) {
+                let n = dir.perp() * (len * 0.15).max(2.0);
+                app.sk_mut().constraints.push(Constraint::Length { l, dim: dim(text, [n.x, n.y]) });
             }
             app.after_sketch_edit();
         }
@@ -1654,6 +1692,25 @@ fn tool_click(app: &mut App, tool: Tool, p: DVec2, snp: Option<Snap>, h: Option<
                     app.after_sketch_edit();
                 }
             }
+        }
+        Tool::CenterLine => {
+            let sess = app.sketch.as_mut().unwrap();
+            if sess.clicks.is_empty() {
+                sess.clicks.push(p);
+                app.scene_dirty = true;
+                FIRST_SNAP.with(|f| f.set(snp));
+                return;
+            }
+            let m = sess.clicks[0];
+            if (p - m).length() < 1e-9 {
+                return;
+            }
+            let infer = sess.infer.filter(|_| matches!(snp, None | Some(Snap::Grid)));
+            sess.clicks.clear();
+            let first = FIRST_SNAP.with(|f| f.get());
+            app.sk_checkpoint();
+            make_center_line(app, m, p, first, snp, infer, construction);
+            app.after_sketch_edit();
         }
         Tool::Rect | Tool::CenterRect | Tool::Circle | Tool::Polygon => {
             let sess = app.sketch.as_mut().unwrap();
@@ -1838,6 +1895,29 @@ fn tool_click(app: &mut App, tool: Tool, p: DVec2, snp: Option<Snap>, h: Option<
 thread_local! {
     static FIRST_SNAP: std::cell::Cell<Option<Snap>> = const { std::cell::Cell::new(None) };
     static SECOND_SNAP: std::cell::Cell<Option<Snap>> = const { std::cell::Cell::new(None) };
+}
+
+/// A line from `p` through `m` to as far beyond it, held centred on a point at `m` (the
+/// snapped one, or a new one) and locked to `infer`'s direction. Returns the line.
+fn make_center_line(app: &mut App, m: DVec2, p: DVec2, sm: Option<Snap>, sp: Option<Snap>, infer: Option<Dir>, construction: bool) -> Option<Id> {
+    if (p - m).length() < 1e-9 {
+        return None;
+    }
+    let c = point_at(app, m, sm);
+    let b = point_at(app, p, sp);
+    Some(add_center_line(app.sk_mut(), c, b, infer, construction))
+}
+
+/// A line from `b` through the point `c` to as far beyond it, held centred on `c`.
+fn add_center_line(sk: &mut Sketch, c: Id, b: Id, infer: Option<Dir>, construction: bool) -> Id {
+    let (m, p) = (sk.pv(c), sk.pv(b));
+    let a = sk.add_point(m - (p - m));
+    let l = sk.add_curve(Geom::Line { a, b }, construction);
+    sk.constraints.push(Constraint::Midpoint { p: c, l });
+    if let Some(d) = infer {
+        sk.constraints.push(d.constraint(l));
+    }
+    l
 }
 
 fn make_rect(app: &mut App, a: DVec2, b: DVec2, sa: Option<Snap>, sb: Option<Snap>, construction: bool, centered: bool) {
@@ -3693,6 +3773,10 @@ pub fn scene(app: &App, sess: &SketchSession, s: &mut SceneData) {
                 let a = m - (c - m);
                 poly(vec![a, DVec2::new(c.x, a.y), c, DVec2::new(a.x, c.y), a]);
             }
+            Tool::CenterLine if sess.clicks.len() == 1 => {
+                let m = sess.clicks[0];
+                poly(vec![m - (c - m), c]);
+            }
             Tool::Circle if sess.clicks.len() == 1 => {
                 let m = sess.clicks[0];
                 let r = (c - m).length();
@@ -4137,6 +4221,10 @@ pub fn overlay(app: &mut App, ui: &Ui, painter: &egui::Painter, rect: egui::Rect
                     let d = c - sess.clicks[0];
                     Some(format!("{} × {}", u.fmt(2.0 * d.x.abs()), u.fmt(2.0 * d.y.abs())))
                 }
+                Tool::CenterLine if sess.clicks.len() == 1 => {
+                    let d = c - sess.clicks[0];
+                    Some(format!("{}  {}°", u.fmt(2.0 * d.length()), expr::trim(d.y.atan2(d.x).to_degrees(), 1)))
+                }
                 Tool::Circle | Tool::Polygon if sess.clicks.len() == 1 => Some(format!("Ø {}", u.fmt(2.0 * (c - sess.clicks[0]).length()))),
                 Tool::Arc if sess.clicks.len() >= 1 => {
                     Some(format!("R {}", u.fmt((sess.clicks.last().copied().unwrap_or(c) - sess.clicks[0]).length().max((c - sess.clicks[0]).length()))))
@@ -4401,6 +4489,25 @@ mod tests {
         assert_eq!(split_size("box_w, 2*h"), Some(("box_w", "2*h")));
         assert_eq!(split_size("box_w"), Some(("box_w", "box_w")));
         assert_eq!(split_size("(w+2)x(h+2)"), Some(("(w+2)", "(h+2)")));
+    }
+
+    #[test]
+    fn center_line_stays_centred_on_its_point() {
+        let mut sk = Sketch::default();
+        let c = sk.add_point(DVec2::new(5.0, 3.0));
+        sk.constraints.push(Constraint::Fix { p: c, x: 5.0, y: 3.0 });
+        let b = sk.add_point(DVec2::new(12.0, 3.2));
+        let l = add_center_line(&mut sk, c, b, Some(Dir::Horizontal), false);
+        let Some(Geom::Line { a, b }) = sk.curve(l).map(|x| x.geom.clone()) else { panic!() };
+        assert!((sk.pv(a) - DVec2::new(-2.0, 2.8)).length() < 1e-9, "drawn through the centre");
+        // dimension it: it grows both ways about the centre and stays level
+        sk.constraints.push(Constraint::Length { l, dim: Dim::new("30", [0.0, 3.0]) });
+        let st = env_solve(&mut sk);
+        assert!(st.error.is_none(), "{:?}", st.error);
+        let (pa, pb) = (sk.pv(a), sk.pv(b));
+        assert!(((pa + pb) / 2.0 - DVec2::new(5.0, 3.0)).length() < 1e-6, "midpoint {:?}", (pa + pb) / 2.0);
+        assert!(((pb - pa).length() - 30.0).abs() < 1e-6);
+        assert!((pb.y - pa.y).abs() < 1e-6, "horizontal");
     }
 
     #[test]

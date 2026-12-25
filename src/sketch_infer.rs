@@ -151,17 +151,27 @@ pub fn candidate_lines(sk: &Sketch, anchor: Id, woken: &[Id]) -> Vec<Id> {
 /// perpendicular to a candidate line when the cursor is close to that direction, then line
 /// the free end up with a point (or the weak grid) along that direction.
 pub fn line_end(sk: &Sketch, anchor: Id, raw: DVec2, wpp: f64, grid: Option<f64>, woken: &[Id], exclude: &HashSet<Id>) -> Inferred {
-    let a = sk.pv(anchor);
+    line_end_from(sk, sk.pv(anchor), Some(anchor), raw, wpp, grid, woken, exclude)
+}
+
+/// [`line_end`] from a position `a` that may not be a sketch point yet (a centre-point line's
+/// centre before it is placed); `anchor` is the point there, if there is one.
+#[allow(clippy::too_many_arguments)]
+pub fn line_end_from(sk: &Sketch, a: DVec2, anchor: Option<Id>, raw: DVec2, wpp: f64, grid: Option<f64>, woken: &[Id], exclude: &HashSet<Id>) -> Inferred {
     let d = raw - a;
     let len = d.length();
     let mut ex = exclude.clone();
-    ex.insert(anchor);
+    ex.extend(anchor);
     // too short to have a direction yet
     if len < 4.0 * DIR_PX * wpp {
         return free_point(sk, raw, wpp, grid, &ex);
     }
     let mut dirs: Vec<(Dir, DVec2)> = vec![(Dir::Horizontal, DVec2::X), (Dir::Vertical, DVec2::Y)];
-    for l in candidate_lines(sk, anchor, woken) {
+    let cands = match anchor {
+        Some(id) => candidate_lines(sk, id, woken),
+        None => woken.iter().copied().filter(|id| matches!(sk.curve(*id).map(|c| &c.geom), Some(Geom::Line { .. }))).collect(),
+    };
+    for l in cands {
         let Some(Geom::Line { a: p, b: q }) = sk.curve(l).map(|c| c.geom.clone()) else { continue };
         let u = (sk.pv(q) - sk.pv(p)).normalize_or_zero();
         if u == DVec2::ZERO {
