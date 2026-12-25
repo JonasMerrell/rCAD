@@ -172,6 +172,7 @@ impl Workspace {
     pub fn restore(&mut self, i: usize) -> Result<(), String> {
         let v = self.versions.get(i).ok_or("no such version")?;
         let mut w: Workspace = serde_json::from_str(&v.data).map_err(|e| e.to_string())?;
+        w.restore_f32_fixes();
         w.versions = std::mem::take(&mut self.versions);
         *self = w;
         Ok(())
@@ -377,12 +378,20 @@ impl Workspace {
         }
     }
 
+    /// Mend sketch positions older versions stored through f32, in every Part Studio.
+    fn restore_f32_fixes(&mut self) {
+        for st in &mut self.studios {
+            st.doc.restore_f32_fixes();
+        }
+    }
+
     /// Load a workspace, or a single Part Studio document saved by older versions.
     pub fn from_json(s: &str) -> Result<Workspace, String> {
         match serde_json::from_str::<Workspace>(s) {
-            Ok(w) if w.format.starts_with("cad-rust-app/workspace") => {
+            Ok(mut w) if w.format.starts_with("cad-rust-app/workspace") => {
                 #[cfg(feature = "cam")]
                 crate::machine_file::register(&w.machines);
+                w.restore_f32_fixes();
                 return Ok(w);
             }
             // a workspace that doesn't read isn't an old single document: say what is wrong with it

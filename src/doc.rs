@@ -1189,7 +1189,20 @@ impl Document {
     }
 
     pub fn from_json(s: &str) -> Result<Document, String> {
-        serde_json::from_str(s).map_err(|e| e.to_string())
+        let mut d: Document = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        d.restore_f32_fixes();
+        Ok(d)
+    }
+
+    /// Mend sketch positions older versions stored through f32 (see `Sketch::restore_f32_fixes`).
+    pub fn restore_f32_fixes(&mut self) -> usize {
+        self.features
+            .iter_mut()
+            .map(|f| match &mut f.op {
+                Op::Sketch { sketch, .. } => sketch.restore_f32_fixes(),
+                _ => 0,
+            })
+            .sum()
     }
 }
 
