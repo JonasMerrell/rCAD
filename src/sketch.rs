@@ -385,7 +385,55 @@ pub struct SolveStatus {
     pub unsupported: Vec<usize>,
 }
 
+/// `v` as the decimal it was before something stored it as f32: -9.800000190734863 is -9.8 after
+/// a trip through f32, and comes back as -9.8. None when `v` isn't such a value: it must be
+/// exactly an f32 whose shortest form is a short decimal (7 significant digits at most) that
+/// isn't `v` itself, so values typed or computed in f64 (0.1, 12.25, 1/3) are never touched.
+pub fn unround_f32(v: f64) -> Option<f64> {
+    if !v.is_finite() || v == 0.0 || (v as f32) as f64 != v {
+        return None;
+    }
+    let short = format!("{}", v as f32);
+    let d: f64 = short.parse().ok()?;
+    let digits = short.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    let sig = digits.trim_start_matches('0').trim_end_matches('0').len();
+    (d != v && sig <= 7).then_some(d)
+}
+
 impl Sketch {
+    /// Put back fixed positions that went through f32 on the way in (snapping to a model corner
+    /// took the corner from the mesh, in f32, up to version 0.18): -9.800000190734863 for -9.8
+    /// leaves the sketch 2e-7 mm off the model, a step the kernel keeps, and fillets across it
+    /// fail. Returns how many coordinates changed.
+    pub fn restore_f32_fixes(&mut self) -> usize {
+        let mut n = 0;
+        let mut moved = vec![];
+        for c in &mut self.constraints {
+            if let Constraint::Fix { p, x, y } = c {
+                let before = n;
+                for v in [&mut *x, &mut *y] {
+                    if let Some(d) = unround_f32(*v) {
+                        *v = d;
+                        n += 1;
+                    }
+                }
+                if n > before {
+                    moved.push((*p, *x, *y));
+                }
+            }
+        }
+        // the solver counts 2e-7 as solved and would leave the points where they are
+        for (id, x, y) in moved {
+            if let Some(q) = self.points.iter_mut().find(|q| q.id == id) {
+                if (q.x - x).abs() < 1e-5 && (q.y - y).abs() < 1e-5 {
+                    q.x = x;
+                    q.y = y;
+                }
+            }
+        }
+        n
+    }
+
     /// Regenerate text outlines at their anchors (after edits or solving).
     pub fn refresh_texts(&mut self) {
         for i in 0..self.texts.len() {
@@ -1655,12 +1703,23 @@ impl System {
 
     fn newton(&self, mut x: Vec<f64>, w: &[f64]) -> (Vec<f64>, bool) {
         let mut ok = false;
+        let mut polish = 0;
         for _ in 0..60 {
             let r = self.residuals(&x);
             let norm = norm2(&r);
-            if norm < 1e-10 {
+            // solved at a residual of 1e-5, but the kernel joins faces only within 1e-7: a couple
+            // more Newton steps take a nearly solved sketch the rest of the way (a corner 2e-7 off
+            // its neighbour leaves a step in the model that fillets can't cross)
+            if norm < 1e-24 {
                 ok = true;
                 break;
+            }
+            if norm < 1e-10 {
+                ok = true;
+                if polish == 2 {
+                    break;
+                }
+                polish += 1;
             }
             let j = self.jacobian(&x);
             let dx = min_norm_step(&j, &r, w, x.len());
@@ -2153,6 +2212,37 @@ mod tests {
         assert_eq!(s.curves.len(), 4);
         s.delete(&[anchor].into(), &HashSet::new());
         assert!(s.texts.is_empty() && s.curves.is_empty() && s.points.is_empty(), "{:?}", s.curves);
+    }
+
+    #[test]
+    fn f32_rounded_values_come_back() {
+        assert_eq!(unround_f32(-9.800000190734863), Some(-9.8));
+        assert_eq!(unround_f32(-5.559999942779541), Some(-5.56));
+        assert_eq!(unround_f32(9.800000190734863), Some(9.8));
+        // values that are exact in f64 (or not f32 at all) stay
+        for v in [0.0, 0.5, -1.5, 12.25, 0.1, 1.0 / 3.0, -9.8, -9.800000190609023, 1e-30] {
+            assert_eq!(unround_f32(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn fixes_through_f32_are_restored_and_solved_exactly() {
+        let vars = crate::expr::Vars::default();
+        let env = Env { vars: &vars, units: Units::Mm };
+        // a strip snapped to a model corner before 0.19: the corner fixed at f32 values
+        let mut s = Sketch::default();
+        let c = s.add_point(DVec2::new(-9.800000190734863, -5.559999942779541));
+        let d = s.add_point(DVec2::new(-8.800000190266433, -5.559999942779541));
+        let l = s.add_curve(Geom::Line { a: c, b: d }, false);
+        s.constraints.push(Constraint::Fix { p: c, x: -9.800000190734863, y: -5.559999942779541 });
+        s.constraints.push(Constraint::Horizontal { l });
+        s.constraints.push(Constraint::Length { l, dim: Dim::new("1", [0.0; 2]) });
+        assert_eq!(s.restore_f32_fixes(), 2);
+        assert_eq!(s.pv(c), DVec2::new(-9.8, -5.56));
+        // the solver takes the rest exactly there too, not just to within its 1e-5
+        assert!(s.solve(&env, &[]).ok);
+        assert!((s.pv(d) - DVec2::new(-8.8, -5.56)).length() < 1e-12, "{:?}", s.pv(d));
+        assert_eq!(s.restore_f32_fixes(), 0);
     }
 
     #[test]
