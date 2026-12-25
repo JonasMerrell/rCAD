@@ -1710,7 +1710,7 @@ default = false
         // one that asks for no more, from elsewhere
         let p = install(&b, false);
         assert!(!p.trusted && !p.active() && store.feature("Box").is_none());
-        let why = p.moved().unwrap();
+        let why = p.moved().unwrap().replace('\\', "/");
         assert!(why.contains("/a/boxes") && why.contains("/b/boxes"), "{why}");
         // turning it on isn't trusting it
         store.set_enabled("boxes", true).unwrap();
@@ -1742,7 +1742,7 @@ default = false
         assert!(store.get("boxes").unwrap().active(), "it works as before");
         // the files it has: that is where it came from, as far as it matters
         let p = store.install(a.to_str().unwrap(), false).unwrap();
-        assert!(p.active() && p.source.as_deref().unwrap().ends_with("/a/boxes"), "{:?}", p.source);
+        assert!(p.active() && p.source.as_deref().unwrap().replace('\\', "/").ends_with("/a/boxes"), "{:?}", p.source);
         old();
         boxes(&b);
         let p = store.install(b.to_str().unwrap(), false).unwrap();
