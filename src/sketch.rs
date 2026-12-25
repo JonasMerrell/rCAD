@@ -2120,7 +2120,9 @@ mod tests {
         for (at, dim) in [(1e-9, "0"), (-1e-9, "0"), (180.0 - 1e-9, "0"), (-180.0 + 1e-9, "180"), (1e-9, "180")] {
             let (mut s, read) = arm(at, dim);
             assert!(solve_mm(&mut s).ok);
-            assert!((read(&s).0 - at).abs() < 1e-3, "{at} {dim}: {}", read(&s).0);
+            // (-180 and 180 are one direction; turned round would be 180 off)
+            let off = (read(&s).0 - at + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(off.abs() < 1e-3, "{at} {dim}: {}", read(&s).0);
         }
     }
 
