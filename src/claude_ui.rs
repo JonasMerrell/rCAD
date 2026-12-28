@@ -856,6 +856,10 @@ fn send(app: &mut App, ctx: &egui::Context) {
         context.push_str(&crate::claude_attach::context(&attached));
     }
     let c = &mut app.claude;
+    if let Some(t) = claude_chats::left_out(&c.entries.iter().map(line_of).collect::<Vec<_>>()) {
+        context.push('\n');
+        context.push_str(&t);
+    }
     let worker = c.worker.get_or_insert_with(|| Worker::start(ctx.clone()));
     c.before = Some((ws.clone(), studio));
     c.changed = false;

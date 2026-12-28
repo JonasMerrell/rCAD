@@ -27,6 +27,8 @@ pub struct DiskFiles(Vec<Entry>);
 pub enum Replace {
     /// What this session opened or saved last. A file it never had is written over.
     Known,
+    /// As `Known`, for a remote document's working copy too: a session with no `remote::Seen` of it.
+    KnownAnywhere,
     /// The content with this fingerprint too: the user was asked about it.
     This(String),
     Anything,
@@ -126,7 +128,8 @@ impl DiskFiles {
     pub fn save(&mut self, path: &Path, bytes: &[u8], over: &Replace) -> Result<(), SaveError> {
         let new = fingerprint(bytes);
         // (a remote document's working copy has a check of its own, see `remote::Seen`)
-        let was = if *over == Replace::Anything || crate::remote::link_for(path).is_some() { None } else { self.known(path).map(String::from) };
+        let unchecked = *over == Replace::Anything || (*over != Replace::KnownAnywhere && crate::remote::link_for(path).is_some());
+        let was = if unchecked { None } else { self.known(path).map(String::from) };
         let mut theirs = None;
         let res = crate::session::write_atomic_if(path, bytes, |real| {
             let Some(was) = &was else { return Ok(()) };

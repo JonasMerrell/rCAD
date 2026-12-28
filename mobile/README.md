@@ -50,6 +50,9 @@ to the same small service the rCAD Capture app uploads photos to.
   editor saves them, so a chat started on the phone continues in rCAD on the computer and the
   other way round. Requests keep running if the phone locks or loses the network; reopen the
   document to pick the reply up again. *Stop* stops a request and keeps what it changed.
+  If something else changed the document while Claude worked (a save from a computer, a GitHub
+  sync), that version stays and Claude's goes to a new document beside it, `<name> (Claude)`;
+  the chat says so.
 - **Photos and the pencil**: the camera button by the chat box adds photos (camera or gallery,
   up to six, scaled to 1600 px) or a drawing to the next request; Claude gets them as pictures
   with a note that they're reference photos. The pencil button over the view draws on the model;

@@ -183,6 +183,20 @@ pub fn recap(lines: &[Line]) -> String {
     out
 }
 
+/// How the notice starts that says a request's changes went to a file of their own.
+pub const LEFT_OUT: &str = "Not saved in ";
+
+/// What the assistant is told with the next request when the changes of the last one didn't go into
+/// the document (it changed meanwhile, see `claude_cli`): its conversation says they are there.
+pub fn left_out(lines: &[Line]) -> Option<String> {
+    let last = lines.iter().rev().take_while(|l| !matches!(l, Line::User { .. }));
+    let note = last.into_iter().find_map(|l| match l {
+        Line::Notice { text, error: true } if text.starts_with(LEFT_OUT) => Some(text),
+        _ => None,
+    })?;
+    Some(format!("The changes you made in the previous request are not in this document. The user was told: \"{note}\" Look at the document again before you build on them."))
+}
+
 /// "5 min ago", "yesterday", "12 Nov": when a chat was last used.
 pub fn ago(t: u64) -> String {
     let d = now().saturating_sub(t);
