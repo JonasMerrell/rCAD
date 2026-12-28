@@ -12,9 +12,8 @@ use crate::cam_paths::Toolpath;
 /// rcnc's local port (rcnc `crates/app/src/link.rs`).
 pub const PORT: u16 = 7350;
 
-/// The program and the tools it uses, as rcnc's `POST /program` takes them. The caller can add the
-/// setup sheet as `setup_sheet` (an HTML page), which rcnc shows with the program.
-pub fn payload(cam: &Cam, paths: &[Toolpath], name: &str, gcode: String) -> Value {
+/// The tools a program uses, as rcnc's `POST /program` takes them.
+pub fn tools(cam: &Cam, paths: &[Toolpath]) -> Value {
     let mut tools: Vec<Value> = vec![];
     let mut seen: Vec<u64> = vec![];
     for p in paths.iter().filter(|p| !p.moves.is_empty()) {
@@ -28,12 +27,17 @@ pub fn payload(cam: &Cam, paths: &[Toolpath], name: &str, gcode: String) -> Valu
             tools.push(json!({"number": t.number, "diameter": t.diameter, "description": description}));
         }
     }
-    json!({"name": name, "gcode": gcode, "tools": tools})
+    tools.into()
 }
 
 /// Send the program; Ok carries rcnc's message.
 pub fn send(body: &Value) -> Result<String, String> {
-    let url = format!("http://127.0.0.1:{PORT}/program");
+    send_to(PORT, body)
+}
+
+/// Send to a port of this computer (the tests' stand-in for rcnc listens on its own).
+pub(crate) fn send_to(port: u16, body: &Value) -> Result<String, String> {
+    let url = format!("http://127.0.0.1:{port}/program");
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(20)).build();
     let message = |r: ureq::Response| r.into_string().ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["message"].as_str().map(String::from));
     match agent.post(&url).set("Content-Type", "application/json").send_string(&body.to_string()) {
@@ -48,34 +52,41 @@ pub fn send(body: &Value) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    #[test]
-    fn sends_program_json() {
-        // A one-shot stand-in for rcnc on its port (skipped if rcnc itself is running).
-        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", PORT)) else { return };
+    /// A one-shot stand-in for rcnc on a free port of its own (never rcnc's): the port, and the request it gets.
+    pub(crate) fn stand_in(reply: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, PORT);
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             // Headers and body can arrive separately: read until the whole body is in.
-            let mut req = String::new();
-            let mut buf = [0; 4096];
+            let mut req = vec![];
+            let mut buf = [0; 65536];
             loop {
                 let n = s.read(&mut buf).unwrap();
-                req.push_str(&String::from_utf8_lossy(&buf[..n]));
-                let Some(head) = req.find("\r\n\r\n") else { continue };
-                let len = req[..head].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let Some(head) = req.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let headers = String::from_utf8_lossy(&req[..head]).to_ascii_lowercase();
+                let len = headers.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
                 if n == 0 || req.len() >= head + 4 + len {
                     break;
                 }
             }
-            let body = r#"{"ok":true,"message":"Loaded part.nc in rcnc"}"#;
-            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            req
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+            String::from_utf8(req).unwrap()
         });
+        (port, server)
+    }
+
+    #[test]
+    fn sends_program_json() {
+        let (port, server) = stand_in(r#"{"ok":true,"message":"Loaded part.nc in rcnc"}"#);
         let body = json!({"name": "part.nc", "gcode": "G0 X1\nM30", "tools": [{"number": 1, "diameter": 6.0, "description": "6 mm flat"}]});
-        assert_eq!(send(&body).unwrap(), "Loaded part.nc in rcnc");
+        assert_eq!(send_to(port, &body).unwrap(), "Loaded part.nc in rcnc");
         let req = server.join().unwrap();
         assert!(req.starts_with("POST /program HTTP/1.1"), "{req}");
         assert!(req.contains("\"diameter\":6.0"), "{req}");
