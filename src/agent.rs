@@ -1732,7 +1732,7 @@ const FEATURE_TOOLS: &[(&str, &[&str])] = &[
         "pcb",
         &[
             "create_pcb", "pcb_add_parts", "pcb_connect", "pcb_edit", "pcb_route", "pcb_info", "check_pcb", "render_pcb", "export_pcb", "kicad_search", "digikey_search",
-            "pcb_digikey", "pcb_library", "pcb_traces", "pcb_3d", "pcb_sim_setup", "simulate_pcb",
+            "pcb_digikey", "lcsc_list", "lcsc_search", "pcb_lcsc", "lcsc_check", "pcb_library", "pcb_traces", "pcb_3d", "pcb_sim_setup", "simulate_pcb",
         ],
     ),
     ("gsim", &["simulate_gcode"]),

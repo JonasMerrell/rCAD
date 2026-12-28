@@ -15,7 +15,7 @@ default = ["cam", "fea", "pcb", "gsim", "photo", "claude"]
 cam = ["dep:i_overlay"]
 # Simulation tabs: FEA, flow (CFD), topology optimization
 fea = ["dep:crackh3d-fe", "dep:faer", "dep:rayon", "dep:pollster"]
-# PCB tabs: schematic, board, circuit simulation, KiCad libraries, DigiKey (uses CAM's polygon offsetting)
+# PCB tabs: schematic, board, circuit simulation, KiCad libraries, DigiKey, LCSC (uses CAM's polygon offsetting)
 pcb = ["cam"]
 # 3D printer G-code motion simulation (the simulate_gcode tool)
 gsim = []

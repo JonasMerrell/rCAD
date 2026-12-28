@@ -121,7 +121,7 @@ and add back the ones you need with `--features`, e.g. `--no-default-features --
 |---|---|
 | `cam` | Manufacture tabs: toolpaths, stock simulation, G-code posts, setup sheets, rCNC |
 | `fea` | Simulation tabs: FEA, flow (CFD) and topology optimization (crackh3d-fe, faer) |
-| `pcb` | PCB tabs: schematic, board, circuit simulation, KiCad libraries, DigiKey; turns on `cam` |
+| `pcb` | PCB tabs: schematic, board, circuit simulation, KiCad libraries, DigiKey, LCSC; turns on `cam` |
 | `gsim` | 3D printer G-code motion simulation (`simulate_gcode`) |
 | `photo` | Scan from photos (photogrammetry through COLMAP and OpenMVS) |
 | `claude` | The Claude chat panel and `rcad chat` |
@@ -335,7 +335,7 @@ Where to find things:
 | assemblies, drawings | `src/assembly.rs`, `src/asm_*.rs`, `src/drawing*.rs` |
 | CAM | `src/cam*.rs`, `src/rcnc.rs` |
 | FEA | `src/fea*.rs`, `crates/crackh3d-fe` |
-| PCB and circuits | `src/pcb*.rs`, `src/circuit*.rs`, `src/mcu_*.rs`, `src/kicad*.rs`, `src/digikey*.rs` |
+| PCB and circuits | `src/pcb*.rs`, `src/circuit*.rs`, `src/mcu_*.rs`, `src/kicad*.rs`, `src/digikey*.rs`, `src/lcsc*.rs` |
 | assistant and agents | `src/claude*.rs`, `src/agent*.rs` |
 | scripting | `src/script*.rs`, `python/` |
 | projects and sync | `src/serve.rs`, `src/remote*.rs`, `src/vcs*.rs`, `src/github_*.rs` |

@@ -202,6 +202,10 @@ mod pcb_ui;
 mod digikey;
 #[cfg(feature = "pcb")]
 mod digikey_ui;
+#[cfg(feature = "pcb")]
+mod lcsc;
+#[cfg(feature = "pcb")]
+mod lcsc_ui;
 mod grabcad;
 mod home;
 mod icon_paths;

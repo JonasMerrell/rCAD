@@ -1027,10 +1027,93 @@ impl Session {
                 }
                 v
             }
+            "lcsc_list" => {
+                use crate::lcsc;
+                let dir = lcsc::list_dir().ok_or("no cache folder (HOME is not set)")?;
+                match a.get("action").and_then(|v| v.as_str()).unwrap_or("status") {
+                    "download" => lcsc::download_now(&dir)?,
+                    "delete" => lcsc::delete(&dir)?,
+                    _ => {}
+                }
+                match lcsc::status(&dir) {
+                    Some(s) => json!({"downloaded": true, "date": s.date, "parts": s.parts, "bytes": s.bytes, "note": lcsc::as_of(&s.date), "source": lcsc::CREDIT}),
+                    None => json!({"downloaded": false, "download_mb": lcsc::DOWNLOAD_MB, "disk_mb": lcsc::DISK_MB, "unfinished_bytes": lcsc::partial_bytes(&dir), "source": lcsc::CREDIT}),
+                }
+            }
+            "lcsc_search" => {
+                let list = lcsc_open()?;
+                let kinds = match a.get("class").and_then(|v| v.as_array()) {
+                    Some(v) => {
+                        let mut k = [false; 3];
+                        for x in v {
+                            k[x.as_str().and_then(crate::lcsc::Kind::parse).ok_or("class is a list of basic, preferred and extended")? as usize] = true;
+                        }
+                        k
+                    }
+                    None => [true; 3],
+                };
+                let q = crate::lcsc::Query {
+                    text: a.get("query").and_then(|v| v.as_str()).ok_or("give query: an LCSC number, an MPN, or words and values")?.into(),
+                    kinds,
+                    package: a.get("package").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    min_stock: a.get("min_stock").and_then(|v| v.as_u64()).unwrap_or(1).min(u32::MAX as u64) as u32,
+                };
+                let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 100) as usize;
+                let f = list.search(&q, limit)?;
+                let mut v = json!({"total": f.total, "parts": f.entries.iter().map(crate::lcsc::entry_json).collect::<Vec<_>>(), "as_of": list.date(), "stock_note": crate::lcsc::as_of(&list.date())});
+                if !f.note.is_empty() {
+                    v["note"] = json!(f.note);
+                }
+                v
+            }
+            "pcb_lcsc" => {
+                let pi = self.pcb_idx(a)?;
+                let pn = a.get("part_number").and_then(|v| v.as_str()).ok_or("give part_number: an LCSC number like C25804, or an lcsc.com or jlcpcb.com link to a part")?;
+                let n = crate::lcsc::number_in(pn).ok_or_else(|| format!("{pn} is not an LCSC number: find it with lcsc_search"))?;
+                let list = lcsc_open()?;
+                let e = list.get(n)?.ok_or_else(|| format!("C{n} is not in the parts list of {}: out of stock then, or one of the parts it leaves out ({})", list.date(), crate::lcsc::page_url(n)))?;
+                let mut p = self.ws.pcbs[pi].clone();
+                let (i, used) = match a.get("reference").and_then(|v| v.as_str()) {
+                    Some(r) => {
+                        let i = p.part_index(r).ok_or_else(|| format!("no part {r}"))?;
+                        (i, crate::lcsc::use_on(&mut p, i, &e, a.get("set_value").and_then(|v| v.as_bool()).unwrap_or(true)))
+                    }
+                    None => {
+                        let sch = a.get("sch").and_then(pt).unwrap_or_else(|| free_sch_spot(&p, 0));
+                        crate::lcsc::add_part(&mut p, &e, a.get("symbol").and_then(|v| v.as_str()), sch)?
+                    }
+                };
+                let nl = p.netlist();
+                p.retag_copper_since(&self.ws.pcbs[pi], &nl);
+                self.ws.pcbs[pi] = p;
+                let x = &self.ws.pcbs[pi].parts[i];
+                let mut v = json!({"pcb": pi, "reference": x.reference, "symbol": x.symbol, "value": x.value, "footprint": x.footprint, "mpn": x.mpn, "manufacturer": x.manufacturer, "lcsc": e.number(), "class": e.kind, "stock": e.stock(), "as_of": list.date(), "datasheet": x.datasheet, "changed": used.changed, "pins": pins_json(&self.ws.pcbs[pi], i)});
+                if !used.footprint_note.is_empty() {
+                    v["footprint_note"] = json!(used.footprint_note);
+                }
+                v
+            }
+            "lcsc_check" => {
+                let pi = self.pcb_idx(a)?;
+                let list = lcsc_open()?;
+                let boards = a.get("boards").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 100_000) as u32;
+                let rows = crate::lcsc::check(&self.ws.pcbs[pi], &list, boards)?;
+                json!({"pcb": pi, "ok": rows.iter().all(|r| r.problems.is_empty()), "boards": boards, "summary": crate::lcsc::check_summary(&rows), "parts": rows, "as_of": list.date(), "stock_note": crate::lcsc::as_of(&list.date())})
+            }
             _ => return self.circuit_call(name, a),
         };
         Ok((v, None))
     }
+}
+
+/// The LCSC parts list, or how to get it.
+fn lcsc_open() -> Result<crate::lcsc::List, String> {
+    use crate::lcsc;
+    let dir = lcsc::list_dir().ok_or("no cache folder (HOME is not set)")?;
+    if lcsc::status(&dir).is_none() && !dir.join("parts.bin").exists() {
+        return Err(format!("the LCSC parts list isn't downloaded: ask the user, then call lcsc_list with action download (about {} MB, {} MB on disk)", lcsc::DOWNLOAD_MB, lcsc::DISK_MB));
+    }
+    lcsc::List::open(&dir)
 }
 
 /// A part's simulation model and its parameters (with any overrides).
@@ -1340,6 +1423,10 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "kicad_search", "description": "Search KiCad's official community libraries (about 23,000 symbols and 15,000 footprints, most with STEP 3D models; CC-BY-SA 4.0 with a design exception). Downloads them on first use (about 60 MB). Symbols come back as keys like \"Device:R\" or \"MCU_RaspberryPi:RP2040\" with their default footprint: give such a key as pcb_add_parts symbol (and optionally a \"Lib:Name\" footprint) to place it. Power symbols (power: true) are nets: use a power or ground label with that name instead.", "inputSchema": obj(json!({"query": {"type": "string", "description": "words to find in names, keywords and descriptions (\"opamp dual\", \"usb c receptacle\"), or Lib:Name"}, "kind": {"type": "string", "enum": ["symbol", "footprint"], "description": "what to search (default symbol)"}, "for_symbol": {"type": "string", "description": "with kind footprint: only footprints this symbol's filters and pin count accept"}, "power": {"type": "boolean", "description": "only power symbols"}, "limit": {"type": "integer", "description": "most results (default 15)"}}), &["query"])}),
         json!({"name": "digikey_search", "description": "Search Digi-Key for parts (needs the user's Digi-Key API client ID and secret in the PCB tab's Digi-Key settings), or search a CSV downloaded from digikey.com (search table, cart or list) with csv. Returns products with Digi-Key number, MPN, manufacturer, description, datasheet, package, stock, price and parameters, plus the symbol, value and footprint they would get.", "inputSchema": obj(json!({"query": {"type": "string", "description": "part number or keywords (\"10k 0805 1%\"); with csv, text to filter rows by (* for all)"}, "limit": {"type": "integer", "description": "most results (default 10)"}, "csv": {"type": "string", "description": "path of a CSV downloaded from digikey.com, instead of the API"}}), &["query"])}),
         json!({"name": "pcb_digikey", "description": "Use a Digi-Key part on a PCB: fill part reference's MPN, manufacturer, description, datasheet, Digi-Key number, package and BOM fields (and its value and footprint unless set_value is false), or with no reference add a new part from it (symbol, value and footprint from the product). Uses the API, or a CSV from digikey.com with csv.", "inputSchema": obj(json!({"pcb": pcb, "part_number": {"type": "string", "description": "Digi-Key or manufacturer part number, or a digikey.com product link"}, "reference": {"type": "string", "description": "the part to fill (default: add a new part)"}, "set_value": {"type": "boolean", "description": "also set the value and footprint from the product (default true)"}, "symbol": {"type": "string", "description": "new part: symbol key (default from the product's category)"}, "sch": xy("new part: schematic position"), "csv": {"type": "string", "description": "path of a CSV downloaded from digikey.com, instead of the API"}}), &["pcb", "part_number"])}),
+        json!({"name": "lcsc_list", "description": "The offline list of LCSC parts that JLCPCB stocks for assembly (about 500,000, from the jlcparts project), which lcsc_search, pcb_lcsc and lcsc_check read: its date and size. action download fetches or updates it (about 38 MB to download, 45 MB on disk): do that only when the user wants it, and tell them the size first. A download that broke off goes on where it was. action delete removes it.", "inputSchema": obj(json!({"action": {"type": "string", "enum": ["status", "download", "delete"], "description": "default status"}}), &[])}),
+        json!({"name": "lcsc_search", "description": "Search the downloaded LCSC/JLCPCB parts list by LCSC number (C25804), MPN, or words and values (\"100nF 50V X7R 0603\", \"10k 0402 1%\"; 4k7, 4.7k and 4700 ohm are the same). Basic parts come first, then preferred, then extended (JLCPCB charges a loading fee for each extended part type), most stock first. Returns LCSC number, MPN, manufacturer, class, package, stock, prices, datasheet and parameters, plus the symbol, value and footprint each would get (footprint null: the package names none for sure). Stock and prices are as old as the list (as_of).", "inputSchema": obj(json!({"query": {"type": "string", "description": "LCSC number or link, MPN, or words and values"}, "class": {"type": "array", "items": {"type": "string", "enum": ["basic", "preferred", "extended"]}, "description": "only these classes (default all)"}, "package": {"type": "string", "description": "only this package, by its name or the start of it (0603, SOT-23, LQFP-48)"}, "min_stock": {"type": "integer", "description": "at least this many in stock when the list was made (default 1)"}, "limit": {"type": "integer", "description": "most results (default 10)"}}), &["query"])}),
+        json!({"name": "pcb_lcsc", "description": "Use an LCSC part on a PCB: fill part reference's MPN, manufacturer, description, datasheet, package, BOM fields and LCSC field (JLCPCB's BOM column), and its value and footprint unless set_value is false; or with no reference add a new part from it. The footprint is only set when the package names one for sure (rCAD's own or a KiCad library one); otherwise footprint_note says that the part's footprint is unchecked: set the right one.", "inputSchema": obj(json!({"pcb": pcb, "part_number": {"type": "string", "description": "LCSC number (C25804), or a link to the part"}, "reference": {"type": "string", "description": "the part to fill (default: add a new part)"}, "set_value": {"type": "boolean", "description": "also set the value and footprint (default true)"}, "symbol": {"type": "string", "description": "new part: symbol key (default from the part's category)"}, "sch": xy("new part: schematic position")}), &["pcb", "part_number"])}),
+        json!({"name": "lcsc_check", "description": "Before a JLCPCB assembly order: compare the PCB's fitted parts (active variant) with the parts list. Lists parts with no LCSC number, not in the list (out of stock) or too few in stock for boards, extended part types, and LCSC numbers whose MPN or package differs from the part's. ok:true when there are no problems. As old as the list (as_of).", "inputSchema": obj(json!({"pcb": pcb, "boards": {"type": "integer", "description": "how many boards to order (default 1)"}}), &["pcb"])}),
         json!({"name": "pcb_library", "description": "The PCB's own part library. import: a KiCad footprint (.kicad_mod), symbol library (.kicad_sym), a folder (.pretty, .kicad_symdir or a download with both) or a ZIP (SnapEDA, Ultra Librarian, SamacSys and similar give KiCad ZIPs). Symbols become \"Library:Name\" keys with their pins, drawing and electrical pin types (used by the ERC); a symbol's footprint is linked when it was imported too. generate: IPC-7351B land patterns from datasheet dimensions (mm, nominal), named the IPC way (RESC2012X50N, SOIC127P600X175-8N, QFN50P400X400X90-17N): chip {family: chip, size: 0805, kind: R|C|L|D|LED} or {body: [L, W], lead, height}; sop/qfp {pins, pitch, body, span: [toe-to-toe x, y], lead (foot length), lead_w, height, ep}; son/qfn {pins, pitch, body, lead, lead_w, height, ep: [w, h] exposed pad}; bga {pitch, ball, rows, cols, height}. density M, N (default) or L. pads: set slotted holes, non-plated holes and solder paste on pads of the PCB's own footprints (imported or generated ones, not the built-in ones); every part using the footprint gets them. KiCad imports bring theirs along. A footprint named there comes back in `edited` with its pads and their indices; give only `footprint` to list them.", "inputSchema": obj(json!({"pcb": pcb, "import": {"type": "string", "description": "KiCad file, folder or ZIP to import"}, "generate": {"type": "array", "description": "IPC-7351 footprints to generate", "items": {"type": "object", "properties": {
             "family": {"type": "string", "enum": ["chip", "sop", "qfp", "son", "qfn", "bga"], "description": "package family"},
             "kind": {"type": "string", "description": "chip: R, C, L, D, LED or F"},

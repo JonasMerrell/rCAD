@@ -1169,7 +1169,7 @@ const TOOL_FILE_ARGS: &[(&str, &[&str])] = &[
 /// `cam_machine` changes the machine files with nearly every argument; without `files` it only looks.
 const MACHINE_READ_ARGS: &[&str] = &["list", "name", "cam"];
 /// Tools that ask a service on the network, as the user.
-const NETWORK_TOOLS: &[&str] = &["digikey_search", "pcb_digikey"];
+const NETWORK_TOOLS: &[&str] = &["digikey_search", "pcb_digikey", "lcsc_list"];
 
 /// Whether the running plugin (if any) may call this tool with these arguments.
 pub fn check_tool(tool: &str, args: &Value) -> Result<(), String> {
