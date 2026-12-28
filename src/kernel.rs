@@ -468,14 +468,30 @@ impl<'a> Model<'a> {
             Ref::OriginPlane { plane } => Ok(plane.frame()),
             Ref::FeaturePlane { feature } => self.frames.get(feature).copied().ok_or_else(|| self.missing(*feature, "the referenced plane is missing")),
             Ref::Face { .. } => {
-                let (face, _) = self.find_face_ref(r)?;
-                let g = face_geom(&face);
-                if !g.planar {
-                    return Err("sketch planes must be flat faces".into());
-                }
+                let g = self.flat_face(r)?;
                 Ok(plane_frame(g.center, g.normal))
             }
             _ => Err("not a plane".into()),
+        }
+    }
+
+    fn flat_face(&self, r: &Ref) -> R<FaceGeom> {
+        let (face, _) = self.find_face_ref(r)?;
+        let g = face_geom(&face);
+        if !g.planar {
+            return Err("sketch planes must be flat faces".into());
+        }
+        Ok(g)
+    }
+
+    /// The frame of a sketch on `plane` whose frame was `saved` at its last build (see `sketch_frame`).
+    fn sketch_plane(&self, plane: &Ref, saved: &Frame) -> R<Frame> {
+        match plane {
+            Ref::Face { .. } => {
+                let g = self.flat_face(plane)?;
+                Ok(sketch_frame(g.center, g.normal, Some(saved)))
+            }
+            _ => self.frame_of(plane),
         }
     }
 
@@ -810,9 +826,9 @@ impl<'a> Model<'a> {
         let f = self.doc.feature(fid).ok_or("missing feature")?;
         let now = self.whole_profiles(&f.op)?;
         match now.as_ref().unwrap_or(&f.op) {
-            Op::Sketch { plane, .. } => {
+            Op::Sketch { plane, frame, .. } => {
                 // no falling back to where the plane was: the sketch would silently stay behind
-                let fr = self.frame_of(plane).map_err(|e| format!("the sketch plane could not be found: {e}"))?;
+                let fr = self.sketch_plane(plane, frame).map_err(|e| format!("the sketch plane could not be found: {e}"))?;
                 self.frames.insert(fid, fr);
                 Ok(())
             }
@@ -2536,7 +2552,9 @@ fn run_features<'a>(doc: &'a Document, skip: &[FeatId], hashes: Option<&[u64]>, 
         // Sketch frames are needed for display even past the rollback bar.
         if i >= end || f.suppressed {
             if let Op::Sketch { plane, frame, .. } = &f.op {
-                out.frames.insert(f.id, m.frame_of(plane).unwrap_or(*frame));
+                // (what a turned sketch's frame says about it isn't lost to a face that is steeper up here)
+                let fr = m.sketch_plane(plane, frame).ok().filter(|fr| !turned_down(frame) || turned_down(fr));
+                out.frames.insert(f.id, fr.unwrap_or(*frame));
             }
             if resume && i < end && chain.len() == i {
                 chain.push((hashes[i], Some(Rc::new(m.save())), Rc::new(so_far(&out, &m))));
@@ -2982,6 +3000,30 @@ fn import_temp_file(bytes: &[u8], ext: &str) -> R<std::path::PathBuf> {
 pub fn plane_frame(p: DVec3, n: DVec3) -> Frame {
     let n = n.normalize();
     frame_from(n * p.dot(n), n)
+}
+
+/// Whether a normal points down, or nearly (where `frame_from` has x follow world X).
+fn faces_down(n: DVec3) -> bool {
+    n.z < -0.99
+}
+
+/// Whether `f` is on a face that points down with its x axis along -X, as sketches on exactly downward faces
+/// were made up to version 0.24.
+fn turned_down(f: &Frame) -> bool {
+    faces_down(f.normal()) && f.x[0] < 0.0
+}
+
+/// The frame of a sketch on the flat face through `p` with normal `n`: `plane_frame`, but with x along +X on
+/// an exactly downward face too, as on one that is a hair off it (`plane_frame` has -X there, so a sketch
+/// turned round as its face went through flat). A sketch whose `saved` frame has -X on a face that points
+/// down was made before this and stays that way round.
+pub fn sketch_frame(p: DVec3, n: DVec3, saved: Option<&Frame>) -> Frame {
+    let mut fr = plane_frame(p, n);
+    if faces_down(fr.normal()) && (fr.x[0] < 0.0) != saved.is_some_and(turned_down) {
+        fr.x = (-v3(fr.x)).into();
+        fr.y = (-v3(fr.y)).into();
+    }
+    fr
 }
 
 pub fn frame_from(p: DVec3, n: DVec3) -> Frame {
@@ -6426,6 +6468,34 @@ mod feature_option_tests {
                 *depth = size.to_string();
             }
         });
+    }
+
+    /// Sketch axes: +X on every face within 8 degrees of flat, or -X on a downward one saved that way; as
+    /// they were everywhere else, and `plane_frame` as it was.
+    #[test]
+    fn sketch_axes_on_flat_faces() {
+        let p = DVec3::new(3.0, 4.0, -5.0);
+        let down = sketch_frame(p, -DVec3::Z, None);
+        assert_eq!((down.x, v3(down.y), down.origin), ([1.0, 0.0, 0.0], -DVec3::Y, [0.0, 0.0, -5.0]));
+        let old = plane_frame(p, -DVec3::Z);
+        assert_eq!(old.x[0], -1.0);
+        assert_eq!(sketch_frame(p, -DVec3::Z, Some(&old)), old);
+        assert_eq!(sketch_frame(p, -DVec3::Z, Some(&down)), down);
+        for i in 0..72 {
+            for tilt in [0.001f64, 1.0, 8.0, 8.2, 30.0, 90.0, 150.0, 171.8, 172.0, 179.0, 179.999] {
+                let (s, c) = tilt.to_radians().sin_cos();
+                let (t, u) = (i as f64 * 5.0).to_radians().sin_cos();
+                let n = DVec3::new(s * u, s * t, c);
+                // (what it was before the face went through down doesn't matter but there)
+                for saved in [None, Some(&down), Some(&Frame::TOP)] {
+                    assert_eq!(sketch_frame(p, n, saved), plane_frame(p, n), "{n}");
+                }
+                let kept = sketch_frame(p, n, Some(&old));
+                assert_eq!(kept.x[0] == -plane_frame(p, n).x[0] && kept.x[0] < 0.0, tilt > 171.9, "{n}");
+                assert!((v3(kept.x).cross(v3(kept.y)) - n).length() < 1e-12);
+                assert_eq!(sketch_frame(p, n, Some(&kept)), kept, "{n}: the same again");
+            }
+        }
     }
 
     /// A face in a chamfer's list chamfers all of its edges, and still does after an upstream

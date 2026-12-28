@@ -2951,7 +2951,7 @@ impl App {
         match r {
             Ref::OriginPlane { plane } => Some(plane.frame()),
             Ref::FeaturePlane { feature } => self.result.frames.get(feature).copied(),
-            Ref::Face { point, normal, .. } if r.is_planar() => Some(crate::kernel::plane_frame((*point).into(), (*normal).into())),
+            Ref::Face { point, normal, .. } if r.is_planar() => Some(crate::kernel::sketch_frame((*point).into(), (*normal).into(), None)),
             _ => None,
         }
     }

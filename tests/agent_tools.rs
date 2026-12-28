@@ -580,3 +580,75 @@ read initialized
     m.ok("plugin_manage", json!({"id": "tool", "action": "trust"}));
     assert!(ran_evil.exists());
 }
+
+/// A block whose underside slopes by the variable `a` (0) along X, with a boss sketched off centre on it
+/// (sketch 3, a new part).
+fn block_with_a_boss_below(m: &mut Mcp) {
+    m.ok("set_variable", json!({"name": "a", "expr": "5"}));
+    m.ok("create_sketch", json!({"plane": "front"}));
+    let drop = 100.0 * 5f64.to_radians().tan();
+    let c = m.ok("sketch_add", json!({"sketch_id": 1, "items": [{"type": "polyline", "closed": true, "points": [[0, 0], [100, -drop], [100, 40], [0, 40]]}]}));
+    let (l, p) = (&c["created"][0]["lines"], &c["created"][0]["points"]);
+    m.ok(
+        "sketch_constrain",
+        json!({"sketch_id": 1, "constraints": [
+            {"type": "fix", "p": p[0], "x": 0, "y": 0}, {"type": "horizontal", "l": l[2]}, {"type": "vertical", "l": l[1]}, {"type": "vertical", "l": l[3]},
+            {"type": "length", "l": l[2], "value": 100}, {"type": "length", "l": l[3], "value": 40}, {"type": "length", "l": l[1], "value": "40 + 100*tan(a)"}]}),
+    );
+    m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 60}}));
+    m.ok("set_variable", json!({"name": "a", "expr": "0"}));
+    let g = m.ok("list_geometry", json!({"type": "faces", "planar": true}));
+    let under = g["bodies"][0]["faces"].as_array().unwrap().iter().find(|f| f["ref"]["normal"][2].as_f64().unwrap() < -0.99).unwrap()["ref"].clone();
+    m.ok("create_sketch", json!({"plane": under}));
+    m.ok("sketch_add", json!({"sketch_id": 3, "items": [{"type": "rect", "corner1": [10, 5], "corner2": [30, 10]}]}));
+    m.ok("add_feature", json!({"kind": "extrude", "params": {"profiles": [{"sketch": 3}], "depth": 3, "op": "new"}}));
+}
+
+/// Whether the boss is on the +X side with the underside sloping by `a`.
+fn boss_is_at_plus_x(m: &mut Mcp, a: &str) -> bool {
+    let v = m.ok("set_variable", json!({"name": "a", "expr": a}));
+    v["parts"].as_array().unwrap().last().unwrap()["centroid_mm"][0].as_f64().unwrap() > 0.0
+}
+
+/// A sketch on an exactly downward face has the axes it has when the face is nearly so.
+#[test]
+fn a_sketch_on_the_underside_stays_put_through_flat() {
+    let mut m = Mcp::start("under");
+    block_with_a_boss_below(&mut m);
+    for a in ["0", "0.001", "0", "5", "8", "0", "-5", "0", "9", "0"] {
+        // (past 8.1 degrees x runs along the face, as it did)
+        assert_eq!(boss_is_at_plus_x(&mut m, a), a != "9", "a = {a}");
+    }
+}
+
+/// One in a document from before that (x along -X, as saved) stays as it is: opened, tilted a little and
+/// back, rolled back and forward, with the build cache and without.
+#[test]
+fn a_saved_sketch_on_the_underside_keeps_its_direction() {
+    let mut m = Mcp::start("under-old");
+    block_with_a_boss_below(&mut m);
+    m.ok("save_document", json!({"path": "new.json"}));
+    let mut d: Value = serde_json::from_slice(&std::fs::read(m.dir.join("new.json")).unwrap()).unwrap();
+    let fr = d["studios"][0]["doc"]["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == 3).unwrap()["op"]["frame"].as_object_mut().unwrap();
+    assert_eq!(fr["x"][0], 1.0);
+    fr.insert("x".into(), json!([-1.0, 0.0, 0.0]));
+    fr.insert("y".into(), json!([0.0, 1.0, 0.0]));
+    std::fs::write(m.dir.join("old.json"), d.to_string()).unwrap();
+    for _ in 0..2 {
+        m.ok("open_document", json!({"path": "old.json"}));
+        for a in ["0", "0.001", "0", "5", "0", "-5", "0"] {
+            assert!(!boss_is_at_plus_x(&mut m, a), "a = {a}");
+        }
+        // built only up to before the face it is on, or before itself
+        for at in [0, 1, 2] {
+            m.ok("set_rollback", json!({"at": at}));
+            m.ok("set_rollback", json!({"at": null}));
+            assert!(!boss_is_at_plus_x(&mut m, "0"), "rolled back to {at}");
+        }
+        m.ok("save_document", json!({"path": "old.json", "overwrite_changed": true}));
+    }
+    // a new sketch on the same face has the new direction
+    let g = m.ok("list_geometry", json!({"type": "faces", "planar": true}));
+    let under = g["bodies"][0]["faces"].as_array().unwrap().iter().find(|f| f["ref"]["normal"][2].as_f64().unwrap() < -0.99).unwrap()["ref"].clone();
+    assert_eq!(m.ok("create_sketch", json!({"plane": under}))["frame"]["x"][0], 1.0);
+}

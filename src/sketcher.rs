@@ -241,10 +241,14 @@ impl App {
 
     pub fn start_sketch(&mut self) {
         let plane = self.picks.iter().find(|r| r.is_planar() || matches!(r, Ref::FeaturePlane { .. })).cloned();
+        let mut picked = None;
         let plane = match plane {
             Some(Ref::FeaturePlane { feature }) => match self.doc.feature(feature).map(|f| &f.op) {
-                // picking a sketch in the tree sketches on its plane
-                Some(Op::Sketch { plane, .. }) => plane.clone(),
+                // picking a sketch in the tree sketches on its plane, the same way round
+                Some(Op::Sketch { plane, frame, .. }) => {
+                    picked = Some(*frame);
+                    plane.clone()
+                }
                 _ => Ref::FeaturePlane { feature },
             },
             Some(p) => p,
@@ -266,7 +270,7 @@ impl App {
                     return;
                 }
             },
-            Ref::Face { point, normal, .. } => crate::kernel::plane_frame((*point).into(), (*normal).into()),
+            Ref::Face { point, normal, .. } => crate::kernel::sketch_frame((*point).into(), (*normal).into(), picked.as_ref()),
             _ => Frame::TOP,
         };
         let before = self.doc.clone();

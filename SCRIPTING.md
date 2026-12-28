@@ -65,7 +65,7 @@ doc.export_file("plate.step");
 |---|---|
 | `new_document()`, `open_document(path)`, `d.save(path)` | the document (`save` writes every tab, like `save_document`) |
 | `d.variable(name, value)` | create or change a variable (a number or an expression) |
-| `d.sketch(plane[, name])` | a new sketch; `plane` is `"top"`, `"front"`, `"right"`, a face from `d.faces()` (or its `ref`) or a plane feature's id |
+| `d.sketch(plane[, name])` | a new sketch; `plane` is `"top"`, `"front"`, `"right"`, a face from `d.faces()` (or its `ref`) or a plane feature's id. On a flat face x is world +X, facing up or down (up to 0.24 it was -X on one facing exactly down) |
 | `sk.rect(center, w, h)`, `sk.circle(center, diameter)` | dimensioned rectangle and circle; sizes are numbers or expressions such as `"w / 2"` |
 | `sk.rect_corners(a, b)`, `sk.polygon(points)`, `sk.arc(center, start, end)` | dimensioned as drawn (sides, radius) |
 | `sk.line(a, b)`, `sk.polyline(points, closed)` | undimensioned |
