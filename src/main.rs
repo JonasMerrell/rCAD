@@ -163,6 +163,8 @@ mod photo_ui;
 #[cfg(feature = "photo")]
 mod photogrammetry;
 #[cfg(feature = "pcb")]
+mod pcb_cpl;
+#[cfg(feature = "pcb")]
 mod pcb_erc;
 #[cfg(feature = "pcb")]
 mod pcb_export;

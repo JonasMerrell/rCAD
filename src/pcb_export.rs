@@ -959,7 +959,7 @@ pub fn bom_csv(p: &Pcb) -> String {
     let mut extra: Vec<String> = vec![];
     for part in &p.parts {
         for (k, _) in &part.fields {
-            if !k.trim().is_empty() && !k.eq_ignore_ascii_case("LCSC") && !extra.iter().any(|e| e.eq_ignore_ascii_case(k)) {
+            if !k.trim().is_empty() && !k.eq_ignore_ascii_case("LCSC") && !crate::pcb_cpl::is_placement_field(k) && !extra.iter().any(|e| e.eq_ignore_ascii_case(k)) {
                 extra.push(k.clone());
             }
         }
@@ -999,16 +999,9 @@ pub fn bom_csv(p: &Pcb) -> String {
     s
 }
 
-/// Pick and place: each part's centre, side and rotation.
+/// Pick and place: each part's centre, side and rotation, as JLCPCB reads them (see `pcb_cpl`).
 pub fn cpl_csv(p: &Pcb) -> String {
-    let p = &p.as_variant(&p.variant);
-    let mut s = String::from("Designator,Mid X,Mid Y,Layer,Rotation\n");
-    let mut parts: Vec<&pcb::Part> = p.parts.iter().filter(|x| !x.dnp).collect();
-    parts.sort_by(|a, b| pcb::natural(&a.reference, &b.reference));
-    for part in parts {
-        let _ = writeln!(s, "{},{:.4}mm,{:.4}mm,{},{}", part.reference, part.at[0], part.at[1], if part.bottom { "Bottom" } else { "Top" }, (part.rot.rem_euclid(360.0) * 1000.0).round() / 1000.0);
-    }
-    s
+    crate::pcb_cpl::csv(p)
 }
 
 /// A ZIP archive (deflated) of named files.

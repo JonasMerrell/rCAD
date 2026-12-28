@@ -523,7 +523,10 @@ pub(crate) fn export_fab(app: &mut App) {
     let name = format!("{}.zip", p.name.replace(['/', '\\'], "_"));
     let Some(path) = app.save_file_dialog("Gerber ZIP", &["zip"], name) else { return };
     match pcb_export::export(&p, &path) {
-        Ok(files) => app.flash_info(format!("Saved {}", files.join(", ")), Some(Duration::from_secs(5))),
+        Ok(files) => {
+            app.pcb.tools.placements = Some(crate::pcb_cpl::check(&p, false)).filter(|c| !c.is_empty());
+            app.flash_info(format!("Saved {}", files.join(", ")), Some(Duration::from_secs(5)));
+        }
         Err(e) => app.flash(format!("Could not export: {e}"), ToastKind::Error),
     }
 }
@@ -535,7 +538,10 @@ pub(crate) fn run_output_job(app: &mut App) {
     let name = format!("{}-outputs.zip", p.name.replace(['/', '\\'], "_"));
     let Some(path) = app.save_file_dialog("Output job ZIP", &["zip"], name) else { return };
     match crate::pcb_fab::run(&p, &p.outputs, &path) {
-        Ok(files) => app.flash_info(format!("Saved {}", files.join(", ")), Some(Duration::from_secs(5))),
+        Ok(files) => {
+            app.pcb.tools.placements = p.outputs.cpl.then(|| crate::pcb_cpl::check(&p, p.outputs.variants)).filter(|c| !c.is_empty());
+            app.flash_info(format!("Saved {}", files.join(", ")), Some(Duration::from_secs(5)));
+        }
         Err(e) => app.flash(format!("Could not run the output job: {e}"), ToastKind::Error),
     }
 }
@@ -1817,7 +1823,7 @@ pub(crate) fn selection_ui(app: &mut App, ui: &mut Ui, s: Sel) {
                 let (n, v) = &mut app.pcb.field_new;
                 ui.add(egui::TextEdit::singleline(n).desired_width(92.0).hint_text("New field"));
                 ui.add(egui::TextEdit::singleline(v).desired_width(100.0).hint_text("value"));
-                if ui.add_enabled(!n.trim().is_empty(), egui::Button::new("+").small()).on_hover_text("Add a BOM field (Tolerance, Voltage, LCSC …)").clicked() {
+                if ui.add_enabled(!n.trim().is_empty(), egui::Button::new("+").small()).on_hover_text("Add a BOM field (Tolerance, Voltage, LCSC …). “JLCPCB Rotation Offset” (degrees) and “JLCPCB Position Offset” (x,y in mm) correct the pick and place file and stay out of the BOM").clicked() {
                     part.fields.push((n.trim().to_string(), v.trim().to_string()));
                     n.clear();
                     v.clear();
