@@ -951,8 +951,7 @@ pub fn bom_csv(p: &Pcb) -> String {
     let lcsc = |part: &pcb::Part| {
         part.fields.iter().find(|(k, _)| k.eq_ignore_ascii_case("LCSC")).map(|f| f.1.clone()).unwrap_or_else(|| {
             let m = part.mpn.trim();
-            let is_lcsc = m.len() > 1 && m.starts_with(['C', 'c']) && m[1..].chars().all(|c| c.is_ascii_digit());
-            if is_lcsc || part.manufacturer.is_empty() && part.digikey.is_empty() { m.to_string() } else { String::new() }
+            if crate::lcsc::parse_number(m).is_some() || part.manufacturer.is_empty() && part.digikey.is_empty() { m.to_string() } else { String::new() }
         })
     };
     // extra field names, in first-seen order

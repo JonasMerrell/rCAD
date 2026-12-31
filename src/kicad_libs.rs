@@ -132,16 +132,21 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
+/// rCAD's folder in the user's cache.
+pub fn app_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| home().map(|h| h.join(".cache")))?;
+    Some(base.join("cad-rust-app"))
+}
+
 /// rCAD's cache folder for the libraries.
 pub fn cache_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("RCAD_KICAD_CACHE") {
         return Some(PathBuf::from(d));
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .or_else(|| home().map(|h| h.join(".cache")))?;
-    Some(base.join("cad-rust-app").join("kicad"))
+    app_cache_dir().map(|d| d.join("kicad"))
 }
 
 /// The downloaded release's folder.

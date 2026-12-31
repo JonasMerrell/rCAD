@@ -142,6 +142,7 @@ pub struct PcbUi {
     pin_text_for: Option<u64>,
     pub sim: crate::circuit_ui::SimUi,
     pub dk: crate::digikey_ui::DkUi,
+    pub lcsc: crate::lcsc_ui::LcUi,
     /// The new field being added to the selected part (name, value).
     field_new: (String, String),
     /// The PCB tab the history and selection belong to.
@@ -203,6 +204,7 @@ impl Default for PcbUi {
             pin_text_for: None,
             sim: Default::default(),
             dk: Default::default(),
+            lcsc: Default::default(),
             field_new: Default::default(),
             tab: None,
             trace: Default::default(),
@@ -423,6 +425,7 @@ fn set_tool(app: &mut App, t: Tool) {
     }
     app.pcb.tool = t;
     app.pcb.dk.placing = None;
+    app.pcb.lcsc.placing = None;
     app.pcb.wire.clear();
     app.pcb.route = None;
     app.pcb.zone_pts.clear();
@@ -708,6 +711,7 @@ fn sch_turn(app: &mut App, i: usize, f: impl FnOnce(&mut pcb::Part)) {
 pub fn hint(app: &App) -> String {
     match (&app.pcb.view, &app.pcb.tool) {
         (_, Tool::Place(_)) if crate::digikey_ui::placing_name(app).is_some() => format!("Click to place {} · R rotates, X mirrors · Esc when done", crate::digikey_ui::placing_name(app).unwrap_or_default()),
+        (_, Tool::Place(_)) if crate::lcsc_ui::placing_name(app).is_some() => format!("Click to place {} · R rotates, X mirrors · Esc when done", crate::lcsc_ui::placing_name(app).unwrap_or_default()),
         (_, Tool::Place(k)) => format!("Click to place {} · R rotates, X mirrors · Esc when done", pcb_lib::kind_info(k).map(|s| s.name).unwrap_or("the part".into())),
         (_, Tool::Wire) if app.pcb.wire.is_empty() => "Click a pin or wire end to start a wire · Esc stops".into(),
         (_, Tool::Wire) => "Click to add a corner, click a pin or wire to finish · / flips the corner · Esc or double-click ends".into(),
@@ -1278,6 +1282,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         section(ui, "Variants", |ui| variants_ui(app, ui));
         if app.pcb.view != View::Board || matches!(app.pcb.sel, Some(Sel::Part(_))) {
             section(ui, "Digi-Key", |ui| crate::digikey_ui::section_ui(app, ui));
+            section(ui, "LCSC", |ui| crate::lcsc_ui::section_ui(app, ui));
         }
         if app.pcb.view == View::Board {
             section(ui, "Board", |ui| board_ui(app, ui));
@@ -3135,6 +3140,8 @@ fn sch_input(app: &mut App, pi: usize, resp: &egui::Response, xf: &Xf, hover: Op
                 if let Some(h) = hover {
                     let (rot, mir) = (app.pcb.place_rot, app.pcb.place_mirror);
                     let dk = app.pcb.dk.placing.clone();
+                    let lc = app.pcb.lcsc.placing.clone();
+                    let mut used = None;
                     let mut err = None;
                     let mut new = None;
                     edit(app, |p| match p.add_part(&key, None, None, h) {
@@ -3146,6 +3153,9 @@ fn sch_input(app: &mut App, pi: usize, resp: &egui::Response, xf: &Xf, hover: Op
                                 let at = p.free_spot(&p.parts[i]);
                                 p.parts[i].at = at;
                             }
+                            if let Some(e) = &lc {
+                                used = Some(crate::lcsc_ui::fill_placed(p, i, e));
+                            }
                             new = Some(i);
                         }
                         Err(e) => err = Some(e),
@@ -3154,6 +3164,9 @@ fn sch_input(app: &mut App, pi: usize, resp: &egui::Response, xf: &Xf, hover: Op
                         app.flash(e, ToastKind::Error);
                     }
                     app.pcb.sel = new.map(Sel::Part);
+                    if let (Some(i), Some(e), Some(used)) = (new, &lc, &used) {
+                        crate::lcsc_ui::placed(app, i, e, used);
+                    }
                 }
             }
             if right {
