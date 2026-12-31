@@ -2034,6 +2034,66 @@ mod window_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// *Send to rcnc*: a clean program goes as it was checked, one with problems doesn't go (only a marked copy, when
+    /// that is asked for), and nothing goes when the setup changed meanwhile. rcnc is a stand-in on a port of its own.
+    #[test]
+    fn rcnc_gets_only_what_the_check_passed() {
+        use crate::cam_save_ui::{Extras, check, extras, send};
+        use crate::rcnc::{send_to, tests::stand_in};
+        let (mut s, dir) = session("rcnc");
+        for (tool, args) in [
+            ("create_cam", json!({"name": "Plate", "stock": {"side": 3, "top": 1, "bottom": 0, "material": "Aluminium"}, "post": "rcnc"})),
+            ("cam_tool", json!({"cam": 0, "preset": "Ø6 flat"})),
+            ("cam_tool", json!({"cam": 0, "preset": "Ø6 90° chamfer"})),
+            ("cam_op", json!({"cam": 0, "kind": "face", "tool": 1})),
+            ("cam_op", json!({"cam": 0, "kind": "contour", "tool": 1})),
+            ("cam_op", json!({"cam": 0, "kind": "chamfer", "tool": 2, "chamfer": 0.4})),
+        ] {
+            s.call(tool, &args).unwrap();
+        }
+        const REPLY: &str = r#"{"ok":true,"message":"Loaded it"}"#;
+        let never = |_: &Value| -> Result<String, String> { panic!("sent to rcnc") };
+        let got = |req: String| -> Value { serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap() };
+        let agent = dir.join("agent.nc");
+        s.call("export_gcode", &json!({"cam": 0, "path": agent})).unwrap();
+        let a = window(&s, 0);
+        let (p, e) = (check(&a, &|_, _| true).unwrap().unwrap(), extras(&a, vec![]));
+        // changed, gone or being rebuilt
+        for now in [None, Some(8)] {
+            let err = send(&p, &e, "Plate.nc", false, 7, now, &never).unwrap_err();
+            assert!(err.contains("not sent") && err.contains("changed"), "{err}");
+        }
+        let (port, rcnc) = stand_in(REPLY);
+        let (msg, ok) = send(&p, &e, "Plate.nc", false, 7, Some(7), &|b| send_to(port, b)).unwrap();
+        assert!(ok && msg == "Loaded it · the simulation found no problems", "{msg}");
+        let v = got(rcnc.join().unwrap());
+        assert_eq!(v["name"], "Plate.nc");
+        assert_eq!(v["gcode"], text(&agent), "what the check passed, byte for byte");
+        assert!(v["gcode"].as_str().unwrap().contains("(SIM OK: 0 problems"));
+        assert_eq!(v["tools"].as_array().unwrap().len(), 2);
+        assert!(v["setup_sheet"].as_str().unwrap().contains("<html"));
+        // the sheet's own simulation still has its say
+        let (msg, ok) = send(&p, &Extras { listed: 2, ..e }, "Plate.nc", false, 7, Some(7), &|_| Ok("Loaded it".into())).unwrap();
+        assert!(!ok && msg.contains("lists 2"), "{msg}");
+
+        // the chamfer without the contour before it cuts too much at once
+        let contour = s.ws.cams[0].ops[1].id;
+        s.call("cam_op", &json!({"cam": 0, "id": contour, "suppressed": true})).unwrap();
+        s.call("export_gcode", &json!({"cam": 0, "path": agent, "allow_problems": true})).unwrap();
+        let a = window(&s, 0);
+        let (p, e) = (check(&a, &|_, _| true).unwrap().unwrap(), extras(&a, vec![]));
+        assert!(send(&p, &e, "Plate.nc", false, 7, Some(7), &never).unwrap_err().contains("chamfer cut wider"));
+        assert!(send(&p, &e, "Plate.nc", true, 7, Some(8), &never).is_err(), "nor a marked copy of a setup that changed");
+        let (port, rcnc) = stand_in(REPLY);
+        let (msg, ok) = send(&p, &e, "Plate.nc", true, 7, Some(7), &|b| send_to(port, b)).unwrap();
+        assert!(!ok && msg.contains("do not run it"), "{msg}");
+        let v = got(rcnc.join().unwrap());
+        assert_eq!(v["name"], "Plate.UNSAFE.nc");
+        assert_eq!(v["gcode"], text(&dir.join("agent.UNSAFE.nc")));
+        assert!(v["gcode"].as_str().unwrap().lines().take(3).any(|l| l.starts_with("(UNSAFE:")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Op 2 starts from what op 1 left, narrower than the setup's box where the probe touches it: Find stock looks
     /// for that outline whether the window or an agent posts it.
     #[test]

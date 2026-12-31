@@ -301,6 +301,71 @@ fn input_key(cams: &[Cam], ci: usize, input: &PartInput) -> u64 {
     h.finish()
 }
 
+/// What a setup's toolpaths are made from: its parts, those of the setups it follows, what is wrong with either,
+/// and the key of it all.
+struct Inputs {
+    key: u64,
+    input: PartInput,
+    chain: std::collections::HashMap<usize, PartInput>,
+    jaws_err: Option<String>,
+    chain_err: Option<String>,
+}
+
+/// The setup `ci` as the document and the built parts have it now.
+fn inputs(app: &App, ci: usize) -> Inputs {
+    let c = &app.ws.cams[ci];
+    let input = part_input(app.studio_bodies(c.studio), app.studio_doc(c.studio), &crate::cam_jaws::input_bodies(&app.ws.cams, ci));
+    // a tab that machines soft jaws works on those jaws (a broken link shows as a warning)
+    let (input, jaws_err) = match crate::cam_jaws::input_for(&app.ws.cams, ci, input) {
+        Ok(i) => (i, None),
+        Err(e) => (PartInput::default(), Some(e)),
+    };
+    // the setups this one follows machine their own bodies
+    let mut chain = std::collections::HashMap::new();
+    let mut chain_err = None;
+    for k in cam_paths::setup_chain(&app.ws.cams, ci).unwrap_or_default() {
+        let ik = part_input(app.studio_bodies(c.studio), app.studio_doc(c.studio), &crate::cam_jaws::input_bodies(&app.ws.cams, k));
+        match crate::cam_jaws::input_for(&app.ws.cams, k, ik) {
+            Ok(ik) => {
+                chain.insert(k, ik);
+            }
+            Err(e) => chain_err = Some(e),
+        }
+    }
+    let key = input_key(&app.ws.cams, ci, &input) ^ jaws_err.is_some() as u64;
+    Inputs { key, input, chain, jaws_err, chain_err }
+}
+
+/// A hash of everything setup `ci`'s program and setup sheet are made from, as it is now. None: the setup is
+/// gone, or (`made`) the toolpaths shown aren't this setup's as it is now.
+pub(crate) fn fingerprint(app: &App, ci: usize, made: bool) -> Option<u64> {
+    app.ws.cams.get(ci)?;
+    let i = inputs(app, ci);
+    (!made || i.key == app.cam.key).then(|| fingerprint_of(&app.ws.cams, ci, &i))
+}
+
+/// Every triangle of the parts (`key` samples them), the setup, those it follows and the others of its job.
+fn fingerprint_of(cams: &[Cam], ci: usize, i: &Inputs) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (ci, i.key, &i.jaws_err, &i.chain_err).hash(&mut h);
+    cams[ci].stock.carried.map(|b| b.map(|p| p.map(f64::to_bits))).hash(&mut h);
+    i.input.hash_into(&mut h);
+    let mut chain: Vec<_> = i.chain.iter().collect();
+    chain.sort_by_key(|(k, _)| **k);
+    for (k, p) in chain {
+        k.hash(&mut h);
+        p.hash_into(&mut h);
+    }
+    for k in crate::cam_sheet::related(cams, ci) {
+        // the others' stock boxes are derived, and filled in when their tabs are opened
+        let mut c = cams[k].clone();
+        c.stock.carried = None;
+        serde_json::to_string(&c).unwrap_or_default().hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Keep the toolpaths up to date: start a background job when the setup or the parts change.
 fn refresh(app: &mut App, ctx: &egui::Context) {
     if let Some((k, rx)) = &app.cam.job {
@@ -326,26 +391,10 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
         }
     }
     let Some(ci) = cam_index(app) else { return };
-    let Some(c) = cam(app).cloned() else { return };
-    let input = part_input(app.studio_bodies(c.studio), app.studio_doc(c.studio), &crate::cam_jaws::input_bodies(&app.ws.cams, ci));
-    // a tab that machines soft jaws works on those jaws (a broken link shows as a warning)
-    let (input, jaws_err) = match crate::cam_jaws::input_for(&app.ws.cams, ci, input) {
-        Ok(i) => (i, None),
-        Err(e) => (PartInput::default(), Some(e)),
-    };
-    // the setups this one follows machine their own bodies
-    let mut inputs = std::collections::HashMap::new();
-    let mut chain_err = None;
-    for k in cam_paths::setup_chain(&app.ws.cams, ci).unwrap_or_default() {
-        let ik = part_input(app.studio_bodies(c.studio), app.studio_doc(c.studio), &crate::cam_jaws::input_bodies(&app.ws.cams, k));
-        match crate::cam_jaws::input_for(&app.ws.cams, k, ik) {
-            Ok(ik) => {
-                inputs.insert(k, ik);
-            }
-            Err(e) => chain_err = Some(e),
-        }
+    if cam(app).is_none() {
+        return;
     }
-    let key = input_key(&app.ws.cams, ci, &input) ^ jaws_err.is_some() as u64;
+    let Inputs { key, input, chain: inputs, jaws_err, chain_err } = inputs(app, ci);
     if key == app.cam.key || app.cam.job.as_ref().map(|j| j.0 == key).unwrap_or(false) {
         return;
     }
@@ -455,14 +504,14 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                 ui,
                 "camGcode",
                 "Send to rcnc",
-                "Load the G-code, its tools and its setup sheet in rcnc, the CNC controller, running on this computer",
+                "Load the G-code, its tools and its setup sheet in rcnc, the CNC controller, running on this computer. It is simulated first, and not sent if that finds a problem",
                 true,
                 false,
                 !app.cam.paths.is_empty(),
             )
             .clicked()
         {
-            send_to_rcnc(app);
+            crate::cam_save_ui::send_to_rcnc(app);
         }
         if app
             .tool_button(
@@ -2841,41 +2890,8 @@ fn library_window(app: &mut App, ctx: &egui::Context) {
 
 // ---------------------------------------------------------------- G-code
 
-pub(crate) fn send_to_rcnc(app: &mut App) {
-    let (Some(c), Some(part)) = (cam(app).cloned(), app.cam.part.clone()) else { return };
-    if app.cam.computing {
-        app.flash("Toolpaths are still being made", ToastKind::Info);
-        return;
-    }
-    // the Mach3 post probes and dwells on top of what rcnc's M6 and M3 already do, and posts G84
-    if c.post != "rcnc" {
-        app.flash("Set the controller to rcnc in the machine settings first", ToastKind::Error);
-        return;
-    }
-    let name: String = c.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_".contains(ch) { ch } else { '_' }).collect();
-    let text = crate::cam_export::gcode(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
-    let mut body = crate::rcnc::payload(&c, &app.cam.paths, &format!("{name}.nc"), text);
-    // rcnc shows the setup sheet beside the program
-    let sim = crate::cam_sheet::new_sim(&c, &part, &app.cam.paths, app.cam.stock_in.as_deref());
-    let mut vis = crate::cam_sheet::visuals(&c, &part, &app.cam.paths, Some(sim));
-    vis.others = sheet_others(app);
-    body["setup_sheet"] = crate::cam_sheet::html(&c, &part, &app.cam.paths, &vis).into();
-    match crate::rcnc::send(&body) {
-        Ok(msg) => {
-            // what the sheet's own simulation found, not whatever the Simulate tab last ran
-            let crashes = vis.events.len();
-            if crashes > 0 {
-                app.flash(format!("{msg} · the simulation found {crashes} problem(s)"), ToastKind::Error);
-            } else {
-                app.flash_info(msg, Some(std::time::Duration::from_secs(3)));
-            }
-        }
-        Err(e) => app.flash(e, ToastKind::Error),
-    }
-}
-
 /// The other setups of the open setup's job, for the setup sheet's load list.
-fn sheet_others(app: &App) -> Vec<crate::cam_sheet::SetupTools> {
+pub(crate) fn sheet_others(app: &App) -> Vec<crate::cam_sheet::SetupTools> {
     let Some(ci) = cam_index(app) else { return vec![] };
     crate::cam_sheet::related(&app.ws.cams, ci).into_iter().map(|i| crate::cam_sheet::SetupTools::from_ops(&app.ws.cams[i])).collect()
 }
@@ -3514,5 +3530,34 @@ mod tests {
         // taken names, among them the old fallback "Manufacture <count + 1>", no longer loop forever
         let c = cams(&["Manufacture 1", "Manufacture 1 side 2", "Manufacture 4"]);
         assert_eq!(side_name("Manufacture 1", &c), "Manufacture 1 side 3");
+    }
+
+    #[test]
+    fn a_fingerprint_sees_every_change_a_program_is_made_from() {
+        let part = |z: f64| PartInput { tris: (0..5000).map(|k| [DVec3::X * k as f64, DVec3::Y, DVec3::Z * if k == 4321 { z } else { 1.0 }]).collect(), ..Default::default() };
+        let of = |cams: &[Cam], z: f64, before: f64| {
+            let input = part(z);
+            let i = Inputs { key: input_key(cams, 1, &input), input, chain: [(0, part(before))].into(), jaws_err: None, chain_err: None };
+            fingerprint_of(cams, 1, &i)
+        };
+        let named = |n: &str, follows: &str| Cam { name: n.into(), follows: follows.into(), ..Default::default() };
+        let cams = vec![named("Op 1", ""), named("Op 2", "Op 1"), named("Op 3", "Op 2"), named("Other", "")];
+        let first = of(&cams, 1.0, 1.0);
+        assert_eq!(first, of(&cams, 1.0, 1.0));
+        // one triangle in thousands, of its own part or of the setup before
+        assert_ne!(first, of(&cams, 1.001, 1.0));
+        assert_ne!(first, of(&cams, 1.0, 1.001));
+        let changed = |k: usize, f: &dyn Fn(&mut Cam)| {
+            let mut c = cams.clone();
+            f(&mut c[k]);
+            of(&c, 1.0, 1.0)
+        };
+        for k in 0..3 {
+            assert_ne!(first, changed(k, &|c| c.clearance += 1.0), "{k}");
+        }
+        assert_ne!(first, changed(1, &|c| c.stock.carried = Some([[0.0; 3], [1.0; 3]])));
+        // a setup that has nothing to do with it, and a derived box filled in when another tab is opened
+        assert_eq!(first, changed(3, &|c| c.clearance += 1.0));
+        assert_eq!(first, changed(0, &|c| c.stock.carried = Some([[0.0; 3], [1.0; 3]])));
     }
 }
