@@ -666,7 +666,7 @@ class ProjectsTest(unittest.TestCase):
         st, d = self.req("GET", f"/api/doc/{did}")
         self.assertEqual(d["studios"], ["Lid"])
         self.assertEqual([c["id"] for c in d["chat_list"]], ["c1"])
-        self.assertEqual(d["chat_list"][0]["model"], "claude-sonnet-5-5")
+        self.assertEqual(d["chat_list"][0]["model"], "sonnet")
         st, c = self.req("GET", f"/api/doc/{did}/chats/c1")
         self.assertEqual((st, c["lines"][0]["text"]), (200, "Lid"))
         self.assertEqual(self.req("GET", f"/api/doc/{did}/chats/..%2Fx")[0], 404)
@@ -863,7 +863,7 @@ class ProjectsTest(unittest.TestCase):
         self.wait_job(res["job"])
         args = json.load(open(os.path.join(self.tmp, "chat-args.json")))["argv"]
         self.assertNotIn("--auth", args)
-        self.assertEqual(args[args.index("--model") + 1], "claude-haiku-5-5")
+        self.assertEqual(args[args.index("--model") + 1], "haiku")
 
     def test_new_project(self):
         st, res = self.req("POST", "/api/projects", {"name": "Hex tray"})

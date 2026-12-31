@@ -270,7 +270,7 @@ panel. You can draw on the model with the pencil (P) or attach files and picture
 mean. It connects through:
 
 - **Claude:** the Claude Code CLI (your Claude plan), an Anthropic API key, or a Claude Console account.
-  By default, Opus plans the work and hands the edits to Sonnet or Haiku.
+  By default, Opus plans the work and hands the edits to Sonnet or Haiku, always in their newest version.
 - **Gemini:** the Gemini CLI or Google's Antigravity CLI, with your Google account.
 - **Codex:** OpenAI's Codex CLI, with your ChatGPT plan.
 

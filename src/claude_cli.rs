@@ -289,6 +289,7 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     meta.model = settings.model.clone();
+    let asked = settings.model.clone();
     emit(json!({"type": "chat", "id": meta.id}));
     if let Some(t) = pulled {
         emit(json!({"type": "notice", "text": t}));
@@ -395,6 +396,8 @@ pub fn main(args: &[String]) -> i32 {
             FromWorker::Done { error } => break error,
         }
     };
+    // the version the request went to
+    meta.model = claude::models::used(&asked);
     if let Some(e) = &error {
         meta.lines.push(Line::Notice { text: e.clone(), error: true });
     }
