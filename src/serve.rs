@@ -444,6 +444,23 @@ fn query(url: &str) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+/// Where a document that isn't at `doc` any more is now, when its project was moved here.
+pub fn moved_to(doc: &Path) -> Option<PathBuf> {
+    for root in doc.ancestors().skip(1) {
+        let Some(moves) = std::fs::read(root.join(MOVES_FILE)).ok().and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok()) else { continue };
+        let mut rel = rel_of(root, doc)?;
+        // (as Server::resolve; a path never leads out of the folder)
+        for _ in 0..16 {
+            rel = moves.get(&rel)?.clone();
+            let p = std::fs::canonicalize(root.join(&rel)).ok().filter(|p| p.is_file() && std::fs::canonicalize(root).is_ok_and(|r| p.starts_with(r)));
+            if p.is_some() {
+                return p;
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------- the server
 
 impl Server {
