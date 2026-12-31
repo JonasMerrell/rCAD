@@ -43,6 +43,11 @@ pub struct ClaudeUi {
     /// A "Check" running off the UI thread.
     check: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     login_status: Option<Result<String, String>>,
+    /// The models of the sign-in in use, read each time the settings are opened: which sign-in
+    /// (and key) they are for, and the list once it is in.
+    models_for: Option<(Auth, String)>,
+    models: Option<Result<Vec<models::Choice>, String>>,
+    models_rx: Option<std::sync::mpsc::Receiver<Result<Vec<models::Choice>, String>>>,
     width: f32,
     /// Where the current model request's streamed text starts: entries, and the length of the
     /// last entry's text when the request continues it.
@@ -98,6 +103,9 @@ impl Default for ClaudeUi {
             login: None,
             check: None,
             login_status: None,
+            models_for: None,
+            models: None,
+            models_rx: None,
             width: 360.0,
             attempt: (0, None),
             after_hash: None,
@@ -262,6 +270,7 @@ fn header(app: &mut App, ui: &mut Ui) {
                 && ui.add(egui::Button::image(crate::icons::image("properties", 15.0).tint(theme::icon())).selected(c.settings_open)).on_hover_text("Account and model").clicked()
             {
                 c.settings_open = !c.settings_open;
+                c.models_for = None;
             }
             if !c.entries.is_empty() && !c.busy && ui.add(egui::Button::image(crate::icons::image("plus", 15.0).tint(theme::icon()))).on_hover_text("New chat").clicked() {
                 new_chat(c);
@@ -279,7 +288,7 @@ fn header(app: &mut App, ui: &mut Ui) {
 }
 
 /// Run a check that starts a program (and may wait on the network) without freezing the window.
-fn off_thread(ctx: &egui::Context, f: impl FnOnce() -> Result<String, String> + Send + 'static) -> std::sync::mpsc::Receiver<Result<String, String>> {
+fn off_thread<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> std::sync::mpsc::Receiver<Result<T, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -287,6 +296,24 @@ fn off_thread(ctx: &egui::Context, f: impl FnOnce() -> Result<String, String> + 
         ctx.request_repaint();
     });
     rx
+}
+
+/// Read the models of the sign-in in use, off the UI thread, when it isn't the one they were read for.
+fn read_models(c: &mut ClaudeUi, ctx: &egui::Context) {
+    let want = (c.settings.auth, c.settings.key().unwrap_or_default());
+    if c.models_for.as_ref() != Some(&want) {
+        c.models = None;
+        c.models_rx = None;
+        if crate::claude::Cli::of(want.0).is_none() && (want.0 != Auth::ApiKey || !want.1.is_empty()) {
+            let s = c.settings.clone();
+            c.models_rx = Some(off_thread(ctx, move || crate::claude::available_models(&s)));
+        }
+        c.models_for = Some(want);
+    }
+    if let Some(r) = c.models_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        c.models = Some(r);
+        c.models_rx = None;
+    }
 }
 
 fn settings(app: &mut App, ui: &mut Ui) {
@@ -395,6 +422,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
         if let Ok(r) = rx.try_recv() {
             c.login_status = Some(r);
             c.login = None;
+            c.models_for = None;
         }
     }
     if let Some(rx) = &c.check {
@@ -424,6 +452,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new("MODEL").family(theme::medium()).color(theme::muted()).size(10.5));
     ui.add_space(4.0);
     let mut changed = false;
+    read_models(c, ui.ctx());
     if let Some(cli) = crate::claude::Cli::of(c.settings.auth) {
         ui.horizontal(|ui| {
             theme::field_style(ui);
@@ -459,19 +488,42 @@ fn settings(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         theme::field_style(ui);
-        let label = models::label(&c.settings.model);
+        let known = models::known_choices();
+        let choices = match &c.models {
+            Some(Ok(l)) => l,
+            _ => &known,
+        };
+        let now = choices.iter().find(|m| m.setting == c.settings.model);
+        let label = now.map(|m| m.name.clone()).unwrap_or_else(|| models::label(&c.settings.model));
         egui::ComboBox::from_id_salt("claude-model").selected_text(label).width(170.0).show_ui(ui, |ui| {
-            for (line, ..) in models::LINES {
-                changed |= ui.selectable_value(&mut c.settings.model, line.to_string(), models::label(line)).changed();
+            let mut older = false;
+            for m in choices {
+                if m.older && !older {
+                    older = true;
+                    ui.separator();
+                    muted(ui, "Stay on one version");
+                }
+                if ui.selectable_value(&mut c.settings.model, m.setting.clone(), &m.name).changed() {
+                    changed = true;
+                    if !m.efforts.is_empty() && !m.efforts.contains(&c.settings.effort) {
+                        c.settings.effort = "high".into();
+                    }
+                }
             }
         });
         egui::ComboBox::from_id_salt("claude-effort").selected_text(format!("Effort: {}", c.settings.effort)).width(110.0).show_ui(ui, |ui| {
-            for e in EFFORTS {
+            for e in EFFORTS.iter().filter(|e| now.is_none_or(|m| m.efforts.is_empty() || m.efforts.iter().any(|x| x == *e))) {
                 changed |= ui.selectable_value(&mut c.settings.effort, e.to_string(), *e).changed();
             }
         });
+        if c.models_rx.is_some() {
+            ui.spinner().on_hover_text("Reading which models you have");
+        }
     });
-    muted(ui, "Always the newest version of the model you pick.");
+    if let Some(Err(e)) = &c.models {
+        muted(ui, &format!("{e}, so these are the ones rCAD knows of."));
+    }
+    muted(ui, "New versions are picked up by themselves, unless you choose to stay on one.");
     muted(ui, "Higher effort thinks longer and costs more; high suits most modelling.");
     if !c.settings.is_worker_model() {
         ui.add_space(6.0);

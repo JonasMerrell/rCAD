@@ -1,6 +1,7 @@
-//! Which Claude model a request goes to. The settings name a model line ("opus"), which always
-//! means its newest version: Claude Code resolves the name itself, and for the API the newest
-//! one is looked up in the account's own model list (`GET /v1/models`).
+//! Which Claude model a request goes to. The models to choose from are the ones the account
+//! has: Claude Code's own list, or the API's (`GET /v1/models`). The newest of a line is chosen
+//! by the line's name ("opus"), which always means its newest version: Claude Code resolves the
+//! name itself, and for the API it is looked up in the list. An older one is chosen by its id.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -8,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// The model lines to choose from: name, label, and the version used when the API's model list
-/// can't be read (also what Claude Code's choice is compared with, to tell when it is outdated).
+/// The model lines rCAD knows of itself, for when the account's list can't be read: name, label
+/// and version (also what Claude Code's choice is compared with, to tell when it is outdated).
 pub const LINES: &[(&str, &str, &str)] = &[
     ("opus", "Claude Opus", "claude-opus-5-6"),
     ("sonnet", "Claude Sonnet", "claude-sonnet-5-6"),
@@ -81,23 +82,75 @@ pub fn label(setting: &str) -> String {
     }
 }
 
-/// The newest version of each line in a reply of `GET /v1/models`, leaving out those on their
-/// way to retirement.
-fn newest(list: &Value) -> BTreeMap<&'static str, String> {
-    let mut best: BTreeMap<&'static str, (&str, &str)> = BTreeMap::new();
-    for m in list["data"].as_array().into_iter().flatten() {
-        let (Some(id), Some(line)) = (m["id"].as_str(), m["line"].as_str()) else { continue };
-        let Some(line) = LINES.iter().map(|l| l.0).find(|l| *l == line) else { continue };
-        if m["lifecycle"].as_str().is_some_and(|l| l != "active") {
+/// A model to choose in the settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    /// What the setting becomes: a line name for its newest version, an id for an older one.
+    pub setting: String,
+    pub name: String,
+    pub older: bool,
+    /// The effort levels it takes; empty when it has none.
+    pub efforts: Vec<String>,
+}
+
+/// The choices when the account's list isn't there.
+pub fn known_choices() -> Vec<Choice> {
+    LINES.iter().map(|l| Choice { setting: l.0.into(), name: label(l.0), older: false, efforts: super::EFFORTS.iter().map(|e| e.to_string()).collect() }).collect()
+}
+
+/// The models of Claude Code's `initialize` reply. Its "default" is left out: it is one of the others.
+pub fn claude_code_choices(reply: &Value) -> Vec<Choice> {
+    let mut out = vec![];
+    for m in reply["models"].as_array().into_iter().flatten() {
+        let (Some(value), Some(name)) = (m["value"].as_str(), m["displayName"].as_str()) else { continue };
+        if value == "default" {
             continue;
         }
+        let strings = |v: &Value| v.as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
+        out.push(Choice { setting: value.into(), name: format!("Claude {}", name.trim_start_matches("Claude ")), older: value.starts_with("claude-"), efforts: strings(&m["supportedEffortLevels"]) });
+        if let (false, Some(id)) = (value.starts_with("claude-"), m["resolvedModel"].as_str()) {
+            note_used(id);
+        }
+    }
+    out.sort_by_key(|c| c.older);
+    out
+}
+
+/// Whether a model in the API's list takes the requests rCAD sends and isn't being retired.
+fn usable(m: &Value) -> bool {
+    m["lifecycle"].as_str().is_none_or(|l| l == "active") && m["capabilities"]["thinking"]["types"]["adaptive"]["supported"] != false
+}
+
+/// The models of a `GET /v1/models` reply: the newest of each line, then the older ones.
+pub fn api_choices(list: &Value) -> Vec<Choice> {
+    let newest = newest(list);
+    let mut out = vec![];
+    for m in list["data"].as_array().into_iter().flatten().filter(|m| usable(m)) {
+        let Some(id) = m["id"].as_str() else { continue };
+        let line = m["line"].as_str().filter(|l| newest.get(*l).is_some_and(|n| n == id));
+        let effort = &m["capabilities"]["effort"];
+        let efforts = super::EFFORTS.iter().filter(|e| effort[**e]["supported"] != false).map(|e| e.to_string()).collect();
+        out.push(Choice { setting: line.unwrap_or(id).into(), name: m["display_name"].as_str().unwrap_or(id).into(), older: line.is_none(), efforts });
+        if line.is_some() {
+            note_used(id);
+        }
+    }
+    out.sort_by_key(|c| c.older);
+    out
+}
+
+/// The newest usable version of each line in a reply of `GET /v1/models`.
+fn newest(list: &Value) -> BTreeMap<String, String> {
+    let mut best: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for m in list["data"].as_array().into_iter().flatten().filter(|m| usable(m)) {
+        let (Some(id), Some(line)) = (m["id"].as_str(), m["line"].as_str()) else { continue };
         let at = m["created_at"].as_str().unwrap_or("");
         // (the list has the newest first, so the first of two released together stays)
         if best.get(line).is_none_or(|b| at > b.1) {
             best.insert(line, (id, at));
         }
     }
-    best.into_iter().map(|(l, (id, _))| (l, id.to_string())).collect()
+    best.into_iter().map(|(l, (id, _))| (l.to_string(), id.to_string())).collect()
 }
 
 /// The API's newest models, fetched when needed and kept for a while.
@@ -106,7 +159,7 @@ pub struct Latest {
     /// The account the list is for.
     account: String,
     checked: Option<(Instant, Duration)>,
-    ids: BTreeMap<&'static str, String>,
+    ids: BTreeMap<String, String>,
     /// Lines whose newest version refused rCAD's requests: they use the built-in one.
     refused: Vec<&'static str>,
 }
@@ -130,11 +183,11 @@ impl Latest {
 
     /// The model id for a setting: the newest version for a line name, a full id as it is.
     pub fn id(&self, setting: &str) -> String {
-        let Some(&(line, _, built_in)) = LINES.iter().find(|l| l.0 == setting) else { return setting.to_string() };
-        if self.refused.contains(&line) {
-            return built_in.to_string();
+        let known = built_in(setting);
+        match self.ids.get(setting) {
+            Some(id) if !self.refused.contains(&setting) => id.clone(),
+            _ => known.unwrap_or(setting).to_string(),
         }
-        self.ids.get(line).cloned().unwrap_or_else(|| built_in.to_string())
     }
 
     /// The built-in version to try when a model picked from the list refuses a request.
@@ -190,6 +243,7 @@ mod tests {
         assert_eq!(l.id("sonnet"), "claude-sonnet-5-5", "what this account has");
         assert_eq!(l.id("haiku"), "claude-haiku-5-5");
         assert_eq!(l.id("claude-opus-5-5"), "claude-opus-5-5", "a full id stays pinned");
+        assert_eq!(l.id("mythos"), "claude-mythos-7", "a line this rCAD doesn't know");
         l.refresh("a", || panic!("still fresh"));
         // a new model that can't take the requests gives way to the known one
         assert_eq!(l.instead_of("claude-opus-6"), Some("claude-opus-5-6"));
@@ -200,5 +254,47 @@ mod tests {
         l.refresh("b", || None);
         assert_eq!(l.id("opus"), "claude-opus-5-6");
         assert_eq!(l.id("sonnet"), "claude-sonnet-5-6");
+    }
+
+    #[test]
+    fn the_choices_are_the_accounts_models() {
+        let yes = json!({"supported": true});
+        let m = |id: &str, name: &str, line: &str, at: &str, adaptive: bool, max: bool| {
+            json!({"id": id, "display_name": name, "line": line, "created_at": at, "lifecycle": "active", "capabilities": {
+                "thinking": {"types": {"adaptive": {"supported": adaptive}}},
+                "effort": {"low": yes, "medium": yes, "high": yes, "xhigh": yes, "max": {"supported": max}}}})
+        };
+        let list = json!({"data": [
+            m("claude-nova-1", "Claude Nova 1", "nova", "2027-03-01", true, false),
+            m("claude-opus-5-5", "Claude Opus 5.5", "opus", "2026-09-21", true, true),
+            m("claude-opus-5-6", "Claude Opus 5.6", "opus", "2026-12-21", true, true),
+            m("claude-haiku-4-5", "Claude Haiku 4.5", "haiku", "2025-10-01", false, true),
+        ]});
+        let c = api_choices(&list);
+        let got: Vec<_> = c.iter().map(|c| (c.setting.as_str(), c.name.as_str(), c.older)).collect();
+        // one without adaptive thinking can't take rCAD's requests
+        assert_eq!(got, [("nova", "Claude Nova 1", false), ("opus", "Claude Opus 5.6", false), ("claude-opus-5-5", "Claude Opus 5.5", true)]);
+        assert_eq!(c[0].efforts, ["low", "medium", "high", "xhigh"]);
+
+        let reply = json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "supportedEffortLevels": ["low", "high"]},
+            {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"},
+            {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable 5.2"},
+        ]});
+        let c = claude_code_choices(&reply);
+        let got: Vec<_> = c.iter().map(|c| (c.setting.as_str(), c.name.as_str(), c.older)).collect();
+        assert_eq!(got, [("opus", "Claude Opus 5.6", false), ("fable", "Claude Fable 5.2", false), ("claude-opus-5-5", "Claude Opus 5.5", true)]);
+        assert_eq!(c[0].efforts, ["low", "high"]);
+    }
+
+    #[test]
+    #[ignore = "runs the installed Claude Code"]
+    fn claude_code_lists_its_models() {
+        let c = super::super::available_models(&super::super::Settings { auth: super::super::Auth::ClaudeCode, ..Default::default() }).unwrap();
+        for m in &c {
+            println!("{m:?}");
+        }
+        assert!(c.iter().any(|m| m.setting == "opus" && !m.older));
     }
 }

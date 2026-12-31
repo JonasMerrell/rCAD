@@ -86,9 +86,12 @@ pub enum Auth {
 pub struct Settings {
     pub auth: Auth,
     pub api_key: String,
-    /// The Claude model: a line of [`models::LINES`] ("opus") for its newest version, or a full
-    /// id to stay on one version (`rcad chat --model`).
+    /// The Claude model: a line ("opus") for its newest version, or a full id to stay on one.
     pub model: String,
+    /// Whether `model` was chosen that way. In settings saved before, it was an id only because
+    /// there was nothing else to choose.
+    #[serde(default)]
+    pub model_lines: bool,
     pub effort: String,
     /// The chosen model plans and hands the tool work to Sonnet or Haiku, which costs less.
     pub delegate: bool,
@@ -102,7 +105,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { auth: Auth::ApiKey, api_key: String::new(), model: models::LINES[0].0.into(), effort: "high".into(), delegate: true, gemini_model: String::new(), codex_model: String::new(), antigravity_model: String::new() }
+        Settings { auth: Auth::ApiKey, api_key: String::new(), model: models::LINES[0].0.into(), model_lines: true, effort: "high".into(), delegate: true, gemini_model: String::new(), codex_model: String::new(), antigravity_model: String::new() }
     }
 }
 
@@ -160,7 +163,10 @@ fn settings_path() -> Option<PathBuf> {
 
 pub fn load_settings() -> Settings {
     let mut s: Settings = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    s.model = latest_of(&s.model).to_string();
+    if !s.model_lines {
+        s.model = latest_of(&s.model).to_string();
+        s.model_lines = true;
+    }
     s
 }
 
@@ -321,6 +327,52 @@ fn fetch_models(agent: &ureq::Agent, base: &str, cred: &Cred) -> Option<Value> {
         Cred::Bearer(t) => req.set("anthropic-beta", "oauth-2025-04-20").set("authorization", &format!("Bearer {t}")),
     };
     serde_json::from_str(&req.call().ok()?.into_string().ok()?).ok()
+}
+
+/// The Claude models the chosen sign-in can use.
+pub fn available_models(s: &Settings) -> Result<Vec<models::Choice>, String> {
+    let list = if s.auth == Auth::ClaudeCode {
+        models::claude_code_choices(&claude_code_init()?)
+    } else {
+        let cred = credentials(s)?;
+        let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).try_proxy_from_env(true).build();
+        models::api_choices(&fetch_models(&http, &api_base(), &cred).ok_or("Could not read the list of models")?)
+    };
+    if list.is_empty() { Err("Could not read the list of models".into()) } else { Ok(list) }
+}
+
+/// What Claude Code says about itself when a program connects to it (its models among others);
+/// nothing is sent to a model.
+fn claude_code_init() -> Result<Value, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join("rcad-claude");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut child = claude_command()
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", "", "--no-session-persistence"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not run claude: {e}"))?;
+    // (stdin stays open until the answer is in)
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = writeln!(stdin, "{}", json!({"type": "control_request", "request_id": "rcad", "request": {"subtype": "initialize"}}));
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let reply = BufReader::new(stdout).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok()).find(|v| v["type"] == "control_response");
+        let _ = tx.send(reply);
+    });
+    let reply = rx.recv_timeout(Duration::from_secs(20)).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    reply.map(|v| v["response"]["response"].clone()).ok_or_else(|| "Claude Code didn't list its models".into())
+}
+
+fn api_base() -> String {
+    std::env::var("ANTHROPIC_BASE_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| API_URL.into())
 }
 
 /// Assemble a message from its server-sent events. A stream that ends before `message_stop`
@@ -631,7 +683,7 @@ impl Chat {
             .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["inputSchema"], "eager_input_streaming": true}))
             .collect();
         let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).timeout_read(Duration::from_secs(600)).try_proxy_from_env(true).build();
-        let base = std::env::var("ANTHROPIC_BASE_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| API_URL.into());
+        let base = api_base();
         Chat { session: None, seen: String::new(), seen_studio: 0, messages: vec![], tools: Value::Array(tools), http, stop, cc_session: None, bridge: None, planned: None, base, usage: vec![], recap: None, latest: models::Latest::default() }
     }
 
@@ -1850,7 +1902,10 @@ mod tests {
         assert!(!s.delegates());
         // settings saved before the option existed turn it on
         let old: Settings = serde_json::from_str(r#"{"auth":"api_key","api_key":"","model":"claude-opus-5-5","effort":"high"}"#).unwrap();
-        assert!(old.delegate);
+        assert!(old.delegate && !old.model_lines);
+        // while a version chosen from the list stays
+        let new: Settings = serde_json::from_str(&serde_json::to_string(&Settings { model: "claude-opus-5-5".into(), ..Settings::default() }).unwrap()).unwrap();
+        assert!(new.model_lines);
         let agents = claude_code_agents();
         assert_eq!(agents["cad-haiku"]["model"], "haiku");
         assert_eq!(agents["cad-sonnet"]["model"], "sonnet");
