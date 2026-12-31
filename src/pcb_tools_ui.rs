@@ -21,6 +21,8 @@ pub struct ToolsUi {
     assign_filter: String,
     pub hotkeys: bool,
     pub props: bool,
+    /// What to look at in JLCPCB's preview, after an export wrote a pick and place file.
+    pub placements: Option<crate::pcb_cpl::Check>,
 }
 
 fn index(app: &App) -> Option<usize> {
@@ -35,6 +37,7 @@ pub fn windows(app: &mut App, ctx: &egui::Context) {
     assign_window(app, ctx);
     hotkeys_window(app, ctx);
     props_window(app, ctx);
+    placements_window(app, ctx);
 }
 
 /// The sidebar's Tools section.
@@ -229,5 +232,27 @@ fn props_window(app: &mut App, ctx: &egui::Context) {
     });
     if !open {
         app.pcb.tools.props = false;
+    }
+}
+
+/// After an export: the placements to look at in JLCPCB's preview before ordering.
+fn placements_window(app: &mut App, ctx: &egui::Context) {
+    let Some(c) = &app.pcb.tools.placements else { return };
+    let mut open = true;
+    let mut done = false;
+    egui::Window::new("Check the placements before ordering").open(&mut open).default_size([460.0, 420.0]).show(ctx, |ui| {
+        ui.label(RichText::new(crate::pcb_cpl::MUST_CHECK).color(theme::warn()));
+        egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.6).show(ui, |ui| {
+            for (head, text) in c.sections() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(head).strong());
+                ui.label(text);
+            }
+        });
+        ui.add_space(6.0);
+        done = ui.button("Close").clicked();
+    });
+    if !open || done {
+        app.pcb.tools.placements = None;
     }
 }
