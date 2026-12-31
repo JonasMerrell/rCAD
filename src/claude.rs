@@ -17,11 +17,10 @@ use base64::Engine;
 
 mod clis;
 pub use clis::{Cli, version as cli_version};
+pub mod models;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const MODELS: &[(&str, &str)] =
-    &[("claude-opus-5-5", "Claude Opus 5.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-fable-5-2", "Claude Fable 5.2")];
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 const API_URL: &str = "https://api.anthropic.com";
@@ -34,8 +33,9 @@ const MAX_STEPS: usize = 80;
 const MAX_RESULT: usize = 60_000;
 /// Model round trips one delegated task may take.
 const WORKER_STEPS: usize = 40;
-/// The models a planner hands tool work to, by the name the delegate tool takes.
-pub const WORKERS: &[(&str, &str, &str)] = &[("sonnet", "claude-sonnet-5-5", "Sonnet"), ("haiku", "claude-haiku-5-5", "Haiku")];
+/// The model lines a planner hands tool work to (the names the delegate tool takes), and what
+/// they are called.
+pub const WORKERS: &[(&str, &str)] = &[("sonnet", "Sonnet"), ("haiku", "Haiku")];
 /// Tools that only look at the document, which the planner keeps; everything that changes the
 /// document goes through a worker.
 const PLANNER_TOOLS: &[&str] = &[
@@ -86,6 +86,8 @@ pub enum Auth {
 pub struct Settings {
     pub auth: Auth,
     pub api_key: String,
+    /// The Claude model: a line of [`models::LINES`] ("opus") for its newest version, or a full
+    /// id to stay on one version (`rcad chat --model`).
     pub model: String,
     pub effort: String,
     /// The chosen model plans and hands the tool work to Sonnet or Haiku, which costs less.
@@ -100,7 +102,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { auth: Auth::ApiKey, api_key: String::new(), model: MODELS[0].0.into(), effort: "high".into(), delegate: true, gemini_model: String::new(), codex_model: String::new(), antigravity_model: String::new() }
+        Settings { auth: Auth::ApiKey, api_key: String::new(), model: models::LINES[0].0.into(), effort: "high".into(), delegate: true, gemini_model: String::new(), codex_model: String::new(), antigravity_model: String::new() }
     }
 }
 
@@ -121,7 +123,12 @@ impl Settings {
     /// Whether requests are planned by the chosen model and carried out by cheaper ones: only
     /// when the chosen model is not already one of the workers.
     pub fn delegates(&self) -> bool {
-        self.delegate && Cli::of(self.auth).is_none() && !WORKERS.iter().any(|w| w.1 == self.model)
+        self.delegate && Cli::of(self.auth).is_none() && !self.is_worker_model()
+    }
+
+    /// Whether the chosen model is one a planner would hand work to.
+    pub fn is_worker_model(&self) -> bool {
+        models::line_of(&self.model).is_some_and(|l| WORKERS.iter().any(|w| w.0 == l))
     }
 
     pub fn cli_model(&self, cli: Cli) -> &str {
@@ -153,16 +160,14 @@ fn settings_path() -> Option<PathBuf> {
 
 pub fn load_settings() -> Settings {
     let mut s: Settings = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    s.model = current_model(&s.model).to_string();
+    s.model = latest_of(&s.model).to_string();
     s
 }
 
-/// A model id saved before its newer version replaced it in [`MODELS`], moved to the new one.
-fn current_model(id: &str) -> &str {
-    match id {
-        "claude-fable-5-1" => "claude-fable-5-2",
-        _ => id,
-    }
+/// Settings saved before the model was a line held the id of one version: they move to the line,
+/// so to its newest version.
+fn latest_of(model: &str) -> &str {
+    models::line_of(model).unwrap_or(model)
 }
 
 /// Save the settings (with the API key) readable by the user only.
@@ -306,6 +311,16 @@ fn stream_message(agent: &ureq::Agent, base: &str, cred: &Cred, body: &Value, be
         Err(e) => return Err(Failure { message: format!("Could not reach the Claude API: {e}"), retry: Some(Duration::from_secs(3)), status: None, refused: false }),
     };
     read_stream(BufReader::new(resp.into_reader()), stop, on)
+}
+
+/// The models this account can use (`GET /v1/models`), or `None` when the list can't be read.
+fn fetch_models(agent: &ureq::Agent, base: &str, cred: &Cred) -> Option<Value> {
+    let req = agent.get(&format!("{}/v1/models?limit=1000", base.trim_end_matches('/'))).timeout(Duration::from_secs(8)).set("anthropic-version", API_VERSION);
+    let req = match cred {
+        Cred::Key(k) => req.set("x-api-key", k),
+        Cred::Bearer(t) => req.set("anthropic-beta", "oauth-2025-04-20").set("authorization", &format!("Bearer {t}")),
+    };
+    serde_json::from_str(&req.call().ok()?.into_string().ok()?).ok()
 }
 
 /// Assemble a message from its server-sent events. A stream that ends before `message_stop`
@@ -521,6 +536,8 @@ struct Chat {
     /// reply), sent with a request when its full context isn't there to continue: a saved
     /// conversation that is gone, or a switch to another program partway through a chat.
     recap: Option<String>,
+    /// The newest version of each model line, from the API.
+    latest: models::Latest,
 }
 
 /// One model working through a conversation with tools until it stops calling them.
@@ -615,7 +632,7 @@ impl Chat {
             .collect();
         let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).timeout_read(Duration::from_secs(600)).try_proxy_from_env(true).build();
         let base = std::env::var("ANTHROPIC_BASE_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| API_URL.into());
-        Chat { session: None, seen: String::new(), seen_studio: 0, messages: vec![], tools: Value::Array(tools), http, stop, cc_session: None, bridge: None, planned: None, base, usage: vec![], recap: None }
+        Chat { session: None, seen: String::new(), seen_studio: 0, messages: vec![], tools: Value::Array(tools), http, stop, cc_session: None, bridge: None, planned: None, base, usage: vec![], recap: None, latest: models::Latest::default() }
     }
 
     /// The planner's tools: the ones that look, and delegate.
@@ -733,10 +750,18 @@ impl Chat {
 
     fn api_turn(&mut self, cred: &Cred, settings: &Settings, stop: &AtomicBool, send: &dyn Fn(FromWorker)) -> Result<(), Failure> {
         let delegates = settings.delegates();
+        // the account's list, so a new version is used as soon as it is out
+        let account = match cred {
+            Cred::Key(k) => k.as_str(),
+            Cred::Bearer(_) => "console",
+        };
+        let (http, base) = (&self.http, &self.base);
+        self.latest.refresh(account, || fetch_models(http, base, cred));
+        let model = self.latest.id(&settings.model);
         let run = if delegates {
-            Run { model: &settings.model, effort: &settings.effort, system: json!([{"type": "text", "text": planner_text()}]), tools: self.planner_tools(), max_steps: MAX_STEPS, planner: true, worker: false }
+            Run { model: &model, effort: &settings.effort, system: json!([{"type": "text", "text": planner_text()}]), tools: self.planner_tools(), max_steps: MAX_STEPS, planner: true, worker: false }
         } else {
-            Run { model: &settings.model, effort: &settings.effort, system: system_prompt(), tools: self.tools.clone(), max_steps: MAX_STEPS, planner: false, worker: false }
+            Run { model: &model, effort: &settings.effort, system: system_prompt(), tools: self.tools.clone(), max_steps: MAX_STEPS, planner: false, worker: false }
         };
         self.usage.clear();
         let mut messages = std::mem::take(&mut self.messages);
@@ -759,8 +784,11 @@ impl Chat {
     /// out of steps (false).
     fn run_loop(&mut self, messages: &mut Vec<Value>, run: &Run, cred: &Cred, stop: &AtomicBool, send: &dyn Fn(FromWorker)) -> Result<bool, Failure> {
         let mut betas = vec![];
+        let mut model = run.model.to_string();
+        // the newest model's refusal of the first request, while the known version is tried
+        let mut refused: Option<Failure> = None;
         let mut body = json!({
-            "model": run.model,
+            "model": model,
             "max_tokens": 64000,
             "stream": true,
             "system": run.system,
@@ -769,7 +797,7 @@ impl Chat {
             "output_config": {"effort": run.effort},
             "cache_control": {"type": "ephemeral"},
         });
-        if run.model != "claude-haiku-5-5" {
+        if models::line_of(run.model) != Some("haiku") {
             // a safety classifier's false positive is answered by another model instead of a refusal
             body["fallbacks"] = json!("default");
             betas.push("server-side-fallback-2026-07-01");
@@ -791,7 +819,22 @@ impl Chat {
                 };
                 send(FromWorker::Attempt);
                 match stream_message(&self.http, &self.base, cred, &body, &betas, stop, &mut on) {
-                    Ok(m) => break m,
+                    Ok(m) => {
+                        if refused.take().is_some() {
+                            self.latest.refuse(run.model);
+                        }
+                        models::note_used(&model);
+                        break m;
+                    }
+                    // a model newer than this rCAD may not take its requests: use the one it was written for
+                    Err(f) if matches!(f.status, Some(400 | 404)) && model == run.model && self.latest.instead_of(&model).is_some() => {
+                        let known = self.latest.instead_of(&model).unwrap();
+                        send(FromWorker::Rewind);
+                        send(FromWorker::Notice(format!("{} didn't take the request ({}); trying {}", models::short_name(&model), f.message, models::short_name(known))));
+                        model = known.to_string();
+                        body["model"] = json!(model);
+                        refused = Some(f);
+                    }
                     Err(Failure { message, retry: Some(wait), .. }) if tries < 3 && !stop.load(Ordering::Relaxed) => {
                         tries += 1;
                         send(FromWorker::Rewind);
@@ -802,11 +845,11 @@ impl Chat {
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     }
-                    Err(f) => return Err(f),
+                    Err(f) => return Err(refused.take().unwrap_or(f)),
                 }
             };
             let msg = reply.msg;
-            self.count_usage(run.model, &msg["usage"]);
+            self.count_usage(&model, &msg["usage"]);
             let stop_reason = msg["stop_reason"].as_str().unwrap_or("").to_string();
             if stop_reason == "refusal" {
                 let cat = msg["stop_details"]["category"].as_str().map(|c| format!(" ({c})")).unwrap_or_default();
@@ -854,7 +897,8 @@ impl Chat {
     /// every tool. Its report and its last render go back to the planner.
     fn delegate(&mut self, input: &Value, cred: &Cred, stop: &AtomicBool, send: &dyn Fn(FromWorker)) -> (String, Option<Vec<u8>>, bool) {
         let task = input["task"].as_str().unwrap_or("").trim().to_string();
-        let &(_, model, label) = WORKERS.iter().find(|w| Some(w.0) == input["model"].as_str()).unwrap_or(&WORKERS[0]);
+        let &(line, label) = WORKERS.iter().find(|w| Some(w.0) == input["model"].as_str()).unwrap_or(&WORKERS[0]);
+        let model = &self.latest.id(line);
         let effort = input["effort"].as_str().filter(|e| EFFORTS.contains(e)).unwrap_or("medium");
         send(FromWorker::ToolStart { name: format!("delegate to {label}"), detail: short(&task, 600) });
         if task.is_empty() {
@@ -1079,7 +1123,7 @@ fn usage_line(usage: &[(String, u64, u64, u64)]) -> String {
     let parts: Vec<String> = usage
         .iter()
         .map(|(m, input, cached, output)| {
-            let name = MODELS.iter().find(|x| x.0 == m).map(|x| x.1.trim_start_matches("Claude ")).unwrap_or(m);
+            let name = models::short_name(m);
             format!("{name} {} in ({} cached), {} out", k(*input), k(*cached), k(*output))
         })
         .collect();
@@ -1250,14 +1294,15 @@ fn claude_command() -> std::process::Command {
 /// inherit the cad tools.
 fn claude_code_agents() -> Value {
     let mut agents = serde_json::Map::new();
-    for &(short, model, label) in WORKERS {
+    for &(short, label) in WORKERS {
         let when = if short == "haiku" { "simple, fully specified steps (set variables, one feature with given refs, an export)" } else { "work that needs judgement (a multi-feature part, fixing errors, assemblies, CAM)" };
         agents.insert(
             format!("cad-{short}"),
             json!({
                 "description": format!("{label}: carries out one fully specified rCAD task on the open document with the mcp__cad tools and reports back. Use it for {when}."),
                 "prompt": format!("{}\n\nThe tools are the cad MCP server's (mcp__cad__describe and so on).", worker_text()),
-                "model": model,
+                // Claude Code's own name for the newest one
+                "model": short,
             }),
         );
     }
@@ -1380,6 +1425,7 @@ impl Chat {
         if delegates {
             cmd.arg("--agents").arg(claude_code_agents().to_string());
         }
+        let new_chat = self.cc_session.is_none();
         if let Some(id) = &self.cc_session {
             cmd.args(["--resume", id]);
         }
@@ -1442,6 +1488,14 @@ impl Chat {
                             let cad = v["mcp_servers"].as_array().and_then(|a| a.iter().find(|m| m["name"] == "cad").cloned());
                             if let Some(st) = cad.as_ref().and_then(|m| m["status"].as_str()).filter(|st| *st != "connected" && *st != "pending") {
                                 send(FromWorker::Notice(format!("Claude Code could not start the cad tools ({st})")));
+                            }
+                            // which version Claude Code took the name for depends on how new it is
+                            if let Some(m) = v["model"].as_str() {
+                                models::note_used(m);
+                                if new_chat && models::line_of(&settings.model) == Some(settings.model.as_str()) && models::outdated(m) {
+                                    let newest = models::built_in(&settings.model).map(models::short_name).unwrap_or_default();
+                                    send(FromWorker::Notice(format!("Claude Code is using {}, but {newest} is out. Run claude update to get it.", models::short_name(m))));
+                                }
                             }
                         }
                         "assistant" => {
@@ -1642,10 +1696,22 @@ mod tests {
                     if let Some(h) = text.find("\r\n\r\n") {
                         let len = text[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
                         if buf.len() >= h + 4 + len {
+                            if text.starts_with("GET /v1/models?") {
+                                break json!(null);
+                            }
                             break serde_json::from_slice::<Value>(&buf[h + 4..h + 4 + len]).unwrap();
                         }
                     }
                 };
+                if body.is_null() {
+                    let list = json!({"data": [
+                        {"id": "claude-opus-7", "line": "opus", "created_at": "2028-01-01T00:00:00Z", "lifecycle": "active"},
+                        {"id": "claude-opus-5-5", "line": "opus", "created_at": "2026-09-21T00:00:00Z", "lifecycle": "active"},
+                        {"id": "claude-haiku-6", "line": "haiku", "created_at": "2028-01-01T00:00:00Z", "lifecycle": "active"},
+                    ]});
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{list}");
+                    continue;
+                }
                 let model = body["model"].as_str().unwrap_or("").to_string();
                 let n = {
                     let mut l = log.lock().unwrap();
@@ -1653,6 +1719,10 @@ mod tests {
                     l.iter().filter(|b| b["model"] == model.as_str()).count() - 1
                 };
                 let events = script(&model, n);
+                if events.is_empty() {
+                    let _ = write!(conn, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n{}", json!({"error": {"message": "no such setting"}}));
+                    continue;
+                }
                 let _ = write!(conn, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}", sse(&events));
             }
         });
@@ -1683,12 +1753,12 @@ mod tests {
     #[test]
     fn the_planner_delegates_edits_to_a_worker() {
         let (base, seen) = mock_api(|model, n| match (model, n) {
-            ("claude-opus-5-5", 0) => mock_reply("Setting the width.", Some(("set_variable", json!({"name": "w", "expr": "40"}))), (2000, 50)),
-            ("claude-opus-5-5", 1) => mock_reply("Delegating.", Some(("delegate", json!({"task": "Create the variable w = 40.", "model": "haiku", "effort": "low"}))), (2100, 60)),
-            ("claude-opus-5-5", _) => mock_reply("Added w = 40 mm.", None, (2500, 20)),
+            ("claude-opus-7", 0) => mock_reply("Setting the width.", Some(("set_variable", json!({"name": "w", "expr": "40"}))), (2000, 50)),
+            ("claude-opus-7", 1) => mock_reply("Delegating.", Some(("delegate", json!({"task": "Create the variable w = 40.", "model": "haiku", "effort": "low"}))), (2100, 60)),
+            ("claude-opus-7", _) => mock_reply("Added w = 40 mm.", None, (2500, 20)),
             // (tools that rebuild need the kernel worker process, which a test binary can't start)
-            ("claude-haiku-5-5", 0) => mock_reply("", Some(("describe", json!({}))), (9000, 40)),
-            ("claude-haiku-5-5", _) => mock_reply("Created variable w = 40.", None, (9100, 15)),
+            ("claude-haiku-6", 0) => mock_reply("", Some(("describe", json!({}))), (9000, 40)),
+            ("claude-haiku-6", _) => mock_reply("Created variable w = 40.", None, (9100, 15)),
             _ => panic!("unexpected model {model}"),
         });
         let mut chat = Chat::new(Arc::new(AtomicBool::new(false)));
@@ -1696,7 +1766,7 @@ mod tests {
         chat.http = ureq::AgentBuilder::new().build();
         chat.session = Some(crate::agent::Session::new());
         chat.messages.push(json!({"role": "user", "content": [{"type": "text", "text": "add a width variable of 40"}]}));
-        let settings = Settings { model: "claude-opus-5-5".into(), ..Settings::default() };
+        let settings = Settings::default();
         assert!(settings.delegates());
         let events = std::sync::Mutex::new(vec![]);
         let send = |e: FromWorker| {
@@ -1714,7 +1784,7 @@ mod tests {
 
         let reqs = seen.lock().unwrap().clone();
         let models: Vec<&str> = reqs.iter().map(|b| b["model"].as_str().unwrap()).collect();
-        assert_eq!(models, ["claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5"]);
+        assert_eq!(models, ["claude-opus-7", "claude-opus-7", "claude-haiku-6", "claude-haiku-6", "claude-opus-7"]);
         // the planner only has the looking tools and delegate; the worker has every tool but delegate
         let planner = tool_names(&reqs[0]);
         assert!(planner.contains(&"delegate".to_string()) && planner.contains(&"describe".to_string()) && planner.contains(&"render".to_string()));
@@ -1741,7 +1811,27 @@ mod tests {
         // the worker's text is folded away as notes, the planner's shows as the reply
         assert!(ev.contains(&"notes Created variable w = 40.".to_string()) && ev.contains(&"text Added w = 40 mm.".to_string()), "{ev:?}");
         let usage = ev.iter().find(|e| e.starts_with("notice Tokens:")).unwrap_or_else(|| panic!("{ev:?}"));
-        assert!(usage.contains("Opus 5.5 6.6k in (30 cached), 130 out") && usage.contains("Haiku 5.5 18.1k in (20 cached), 55 out"), "{usage}");
+        assert!(usage.contains("Opus 7 6.6k in (30 cached), 130 out") && usage.contains("Haiku 6 18.1k in (20 cached), 55 out"), "{usage}");
+    }
+
+    #[test]
+    fn a_new_model_that_refuses_the_request_gives_way_to_the_known_one() {
+        let (base, seen) = mock_api(|model, _| match model {
+            "claude-opus-7" => vec![],
+            "claude-opus-5-6" => mock_reply("Hello.", None, (10, 5)),
+            _ => panic!("unexpected model {model}"),
+        });
+        let mut chat = Chat::new(Arc::new(AtomicBool::new(false)));
+        chat.base = base;
+        chat.http = ureq::AgentBuilder::new().build();
+        let settings = Settings { delegate: false, ..Settings::default() };
+        for _ in 0..2 {
+            chat.messages.push(json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}));
+            assert!(chat.api_turn(&Cred::Key("k".into()), &settings, &AtomicBool::new(false), &|_| {}).is_ok());
+        }
+        // the second request goes straight to the version that works
+        let models: Vec<String> = seen.lock().unwrap().iter().map(|b| b["model"].as_str().unwrap().to_string()).collect();
+        assert_eq!(models, ["claude-opus-7", "claude-opus-5-6", "claude-opus-5-6"]);
     }
 
     #[test]
@@ -1752,16 +1842,18 @@ mod tests {
         assert!(!s.delegates());
         s.model = "claude-fable-5-2".into();
         assert!(s.delegates());
-        assert_eq!(current_model("claude-fable-5-1"), "claude-fable-5-2");
-        assert_eq!(current_model("claude-opus-5-5"), "claude-opus-5-5");
+        // a version saved by an older rCAD moves to its line, so to the newest one
+        assert_eq!(latest_of("claude-fable-5-1"), "fable");
+        assert_eq!(latest_of("claude-opus-5-5"), "opus");
+        assert_eq!(latest_of("my-proxy-model"), "my-proxy-model");
         s.delegate = false;
         assert!(!s.delegates());
         // settings saved before the option existed turn it on
         let old: Settings = serde_json::from_str(r#"{"auth":"api_key","api_key":"","model":"claude-opus-5-5","effort":"high"}"#).unwrap();
         assert!(old.delegate);
         let agents = claude_code_agents();
-        assert_eq!(agents["cad-haiku"]["model"], "claude-haiku-5-5");
-        assert_eq!(agents["cad-sonnet"]["model"], "claude-sonnet-5-5");
+        assert_eq!(agents["cad-haiku"]["model"], "haiku");
+        assert_eq!(agents["cad-sonnet"]["model"], "sonnet");
     }
 
     #[test]

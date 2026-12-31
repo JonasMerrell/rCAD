@@ -3,7 +3,7 @@
 use egui::{Align, Frame, Key, Layout, Margin, RichText, ScrollArea, Ui};
 
 use crate::app::App;
-use crate::claude::{Auth, EFFORTS, FromWorker, MODELS, Settings, ToWorker, Worker};
+use crate::claude::{Auth, EFFORTS, FromWorker, Settings, models, ToWorker, Worker};
 use crate::claude_chats::{self, Line};
 use crate::theme;
 
@@ -459,10 +459,10 @@ fn settings(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         theme::field_style(ui);
-        let label = MODELS.iter().find(|m| m.0 == c.settings.model).map(|m| m.1).unwrap_or(c.settings.model.as_str()).to_string();
+        let label = models::label(&c.settings.model);
         egui::ComboBox::from_id_salt("claude-model").selected_text(label).width(170.0).show_ui(ui, |ui| {
-            for (id, name) in MODELS {
-                changed |= ui.selectable_value(&mut c.settings.model, id.to_string(), *name).changed();
+            for (line, ..) in models::LINES {
+                changed |= ui.selectable_value(&mut c.settings.model, line.to_string(), models::label(line)).changed();
             }
         });
         egui::ComboBox::from_id_salt("claude-effort").selected_text(format!("Effort: {}", c.settings.effort)).width(110.0).show_ui(ui, |ui| {
@@ -471,10 +471,11 @@ fn settings(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+    muted(ui, "Always the newest version of the model you pick.");
     muted(ui, "Higher effort thinks longer and costs more; high suits most modelling.");
-    if !crate::claude::WORKERS.iter().any(|w| w.1 == c.settings.model) {
+    if !c.settings.is_worker_model() {
         ui.add_space(6.0);
-        let name = MODELS.iter().find(|m| m.0 == c.settings.model).map(|m| m.1.trim_start_matches("Claude ")).unwrap_or("This model").to_string();
+        let name = models::short_name(&c.settings.model);
         changed |= ui.checkbox(&mut c.settings.delegate, format!("{name} plans, Sonnet and Haiku do the work")).changed();
         muted(ui, &format!("{name} looks at the document and writes exact steps; cheaper models make the edits. Costs much less than {name} doing every tool call."));
     }
@@ -652,7 +653,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     None => {
-                        let model = MODELS.iter().find(|m| m.0 == c.settings.model).map(|m| m.1).unwrap_or("");
+                        let model = models::label(&c.settings.model);
                         let workers = if c.settings.delegates() { " + Sonnet/Haiku" } else { "" };
                         format!("{model}{workers} · {}", c.settings.effort)
                     }
@@ -1089,7 +1090,7 @@ fn save_chat(app: &mut App) {
         title: String::new(),
         created: c.chat_created,
         updated: 0,
-        model: c.settings.model.clone(),
+        model: models::used(&c.settings.model),
         lines: c.entries.iter().map(line_of).collect(),
     };
     if let Err(e) = claude_chats::save(&doc, &mut meta, &c.context) {

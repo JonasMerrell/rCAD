@@ -147,7 +147,8 @@ SHOWN_PARAMS = ("depth", "radius", "distance", "thickness", "angle", "count", "c
 PHONE_TRIANGLES = 750_000
 # pages at least this big go out gzipped (a big assembly's page is half the size)
 GZIP_MIN = 64 * 1024
-MODELS = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+# the phone's choice of Claude model: names rcad takes as "the newest version of"
+MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"}
 # Gemini through Google's Antigravity CLI (agy, signed in on netdash with a Google account): the
 # phone's choice -> agy model id ("" its default). The Gemini CLI no longer takes personal accounts.
 ANTIGRAVITY_MODELS = {"agy": "", "agy-neon": "gemini-4-neon-high", "agy-flash": "gemini-3.8-flash-medium"}
