@@ -31,16 +31,24 @@ fn api(var: &'static str, meanwhile: impl Fn() + Send + 'static) -> (String, Arc
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
             let (mut buf, mut chunk) = (vec![], [0u8; 65536]);
+            // (null for a request without a body: the list of models)
             let body: Value = loop {
                 let n = conn.read(&mut chunk).unwrap();
                 buf.extend_from_slice(&chunk[..n]);
                 let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
                 let head = String::from_utf8_lossy(&buf[..h]).to_lowercase();
+                if head.starts_with("get ") {
+                    break Value::Null;
+                }
                 let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap();
                 if buf.len() >= h + 4 + len {
                     break serde_json::from_slice(&buf[h + 4..h + 4 + len]).unwrap();
                 }
             };
+            if body.is_null() {
+                let _ = write!(conn, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                continue;
+            }
             let answered = body["messages"].as_array().unwrap().last().unwrap().to_string().contains("tool_result");
             log.lock().unwrap().push(body);
             let mut ev = vec![json!({"type": "message_start", "message": {"role": "assistant", "content": [], "usage": {}}})];
