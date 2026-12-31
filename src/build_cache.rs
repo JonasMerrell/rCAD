@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::doc::{BoolOp, BooleanKind, Document, EndType, Op};
+use crate::doc::{BoolOp, BooleanKind, Document, EndType, Op, Ref};
 use crate::kernel::RebuildResult;
 
 /// Bump when the kernel's output changes in a way the app version doesn't capture.
@@ -136,6 +136,11 @@ fn revisions(doc: &Document) -> String {
     // 1: a shell that makes invalid geometry is an error
     if doc.features.iter().any(|f| matches!(f.op, Op::Shell { .. })) {
         out += "\nshell 1";
+    }
+    // 1: a sketch on a face that points down has x along +X, or as saved
+    let down = |op: &Op| matches!(op, Op::Sketch { plane: Ref::Face { normal, .. }, frame, .. } if normal[2] < -0.98 || frame.normal[2] < -0.98);
+    if doc.features.iter().any(|f| down(&f.op)) {
+        out += "\nsketch facing down 1";
     }
     out
 }
@@ -570,6 +575,23 @@ mod tests {
         assert_eq!(keys(&[d.clone(), a2])[0], keys(&[d.clone(), b2.clone()])[0]);
         set(&mut b2, &|fr| fr.x[1] = 0.01);
         assert_ne!(keys(&[d.clone(), a.clone()])[0], keys(&[d, b2])[0]);
+    }
+
+    /// Sketches on faces that point down build differently than they did: only studios with one get new keys.
+    #[test]
+    fn sketches_facing_down_get_new_keys() {
+        let on = |z: f64, frame| {
+            let mut d = studio("10");
+            let plane = Ref::Face { point: [0.0; 3], normal: [0.0, 0.0, z], name: Default::default() };
+            d.insert("Sketch 1".into(), Op::Sketch { plane, sketch: Default::default(), frame });
+            d
+        };
+        let top = crate::sketch::Frame::TOP;
+        assert_eq!(revisions(&on(1.0, top)), "");
+        assert_eq!(revisions(&on(0.0, crate::sketch::Frame::FRONT)), "");
+        assert_ne!(revisions(&on(-1.0, top)), "");
+        let down = crate::kernel::sketch_frame(glam::DVec3::ZERO, -glam::DVec3::Z, None);
+        assert_ne!(key(&on(-1.0, down), String::new), key(&on(-1.0, crate::kernel::plane_frame(glam::DVec3::ZERO, -glam::DVec3::Z)), String::new));
     }
 
     /// A studio with a feature that builds differently than it did isn't given what an earlier build made of

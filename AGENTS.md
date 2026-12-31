@@ -252,7 +252,7 @@ operation, tap to read µm) and `export_setup_sheet`.
 | `describe` | features with full params, variables, parts, errors |
 | `set_variable` | create or change a variable |
 | `set_rollback` | move the rollback bar: build only the first `at` features (null: all); describe gives `rollback` |
-| `create_sketch` | sketch on `top`, `front`, `right` or a planar face ref |
+| `create_sketch` | sketch on `top`, `front`, `right` or a planar face ref; returns the frame. On a face flat to within 8 degrees the sketch's x is world +X, facing up or down (so y is about -Y on one facing down); on a steeper one x runs level along the face (world Z cross its normal). Sketches on downward faces saved by 0.24 or earlier keep the x along -X they have |
 | `sketch_add` | points, lines, polylines, rectangles, circles, arcs, ellipses, splines, polygons, text |
 | `sketch_constrain` | geometric constraints and dimensions (values can be expressions) |
 | `sketch_info` | points, curves, degrees of freedom, regions |
